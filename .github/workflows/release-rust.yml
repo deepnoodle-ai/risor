@@ -23,6 +23,11 @@ jobs:
   release:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    permissions:
+      contents: read
+      # Trusted publishing: crates.io exchanges this OIDC token for a
+      # short-lived publish token. No stored secret.
+      id-token: write
     defaults:
       run:
         working-directory: rust
@@ -94,15 +99,20 @@ jobs:
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
         run: cargo publish --workspace --dry-run --all-features
 
+      - name: Authenticate with crates.io
+        id: crates-io-auth
+        if: ${{ github.ref_type == 'tag' && (github.event_name == 'push' || !inputs.dry_run) }}
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+
       - name: Publish risor-derive and risor
         if: ${{ github.ref_type == 'tag' && (github.event_name == 'push' || !inputs.dry_run) }}
         env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          CARGO_REGISTRY_TOKEN: ${{ steps.crates-io-auth.outputs.token }}
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           set -eu
           if [ -z "${CARGO_REGISTRY_TOKEN:-}" ]; then
-            echo "CARGO_REGISTRY_TOKEN secret is not set" >&2
+            echo "crates.io trusted publishing returned no token" >&2
             exit 1
           fi
 

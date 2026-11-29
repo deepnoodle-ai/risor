@@ -276,7 +276,9 @@ the tag `rust-v<version>`: set the version with `./rust/scripts/version.sh
 <version>`, merge that, then push the tag. `.github/workflows/release-rust.yml`
 verifies the tag and workspace versions, runs fmt/clippy/test/doc, publishes
 `risor-derive` first, waits for crates.io index propagation, and publishes
-`risor` using the `CARGO_REGISTRY_TOKEN` secret. After changing any
+`risor`. It signs in through crates.io trusted publishing, so no token is
+stored: each crate's settings on crates.io name this repository and
+`release-rust.yml` as a trusted publisher. After changing any
 `suite/library*.json`, `suite/messages*.json`, `suite/casemap.json`,
 `suite/foreign-names.json`, or `LICENSE`, run `./rust/scripts/sync-data.sh` to
 update the bundled copies in `rust/data/`. See `docs/versioning.md` for the
