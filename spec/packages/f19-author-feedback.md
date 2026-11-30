@@ -166,16 +166,25 @@ The rows:
 | `pop` | method of a list | `values never change: use xs.last() and xs.slice(...)` |
 | `shift` | method of a list | `values never change: use xs.first() and xs.slice(1)` |
 | `concat` | method of a list | `use spread: [...xs, ...ys]` |
+| `Number` | name | `Risor has no Number object: use x is int, int(...) or float(...)` |
+| `structuredClone` | function | `values never change, so a value needs no copy` |
+| `hasOwnProperty` | method of a map | `use the operator in: key in m` |
+| `charAt` | method of a string | `index the string: s[i]` |
+| `localeCompare` | method of a string | `compare strings with < and >` |
+| `match` | method of a string | `Risor has no regular expressions: use in, indexOf or split` |
+| `splice` | method of a list | `values never change: build a new list with slice and spread` |
 
 1. A row of the table that names several texts is one row of the file for
-   each: 21 rows in all.
+   each: 28 rows in all.
 2. **A row names only offered entries.** A row applies only when the
    environment offers every entry of its `entries`, so a fix never names a
    removed entry (`03-host.md` 3.3.1 item 6). The rows with `entries` are
    `Math` (`round`, `floor`), `Object` (`map.keys`, `map.values`,
-   `map.entries`), `Array.isArray` (`type`), `pop` (`list.last`, `list.slice`) and `shift`
-   (`list.first`, `list.slice`). So with `map.keys` removed, `Object.keys(m)`
-   is `Object is not defined`, with no fix.
+   `map.entries`), `Array.isArray` (`type`), `pop` (`list.last`,
+   `list.slice`), `shift` (`list.first`, `list.slice`), `Number` (`float`,
+   `int`), `match` (`string.indexOf`, `string.split`) and `splice`
+   (`list.slice`). So with `map.keys` removed, `Object.keys(m)` is `Object is
+   not defined`, with no fix.
 3. The written text of a row of place `name` or `function` is never the name
    of an entry of a library table, and that of a row of place `method` never
    the name of a method of the row's kinds. So a row never hides an entry.
@@ -254,6 +263,7 @@ The other parameters are those of the template it stands for: `name` of
 | `keys(m)` | `no function is named keys; use x.keys(...)` |
 | `console.log(x)` | `console is not defined; Risor has no console: a program's only output is its value` |
 | `Number(s)` | `no function is named Number; use float(...) or use int(...)` |
+| `Number.isInteger(x)` | `Number is not defined; Risor has no Number object: use x is int, int(...) or float(...)` |
 | `xs.at(0)`, xs a list | `a value of type int[] has no method at; use x.first(...) or use x.last(...)` |
 
 ## 4. Targeted parse codes

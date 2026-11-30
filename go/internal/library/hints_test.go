@@ -10,7 +10,7 @@ import (
 
 // F19 3.3: a fix is at most 64 code points, and a row never hides an entry.
 func TestForeignRows(t *testing.T) {
-	assert.Equal(t, len(foreign), 21)
+	assert.Equal(t, len(foreign), 28)
 	for _, r := range foreign {
 		assert.True(t, utf8.RuneCountInString(r.Fix) <= 64, r.Written)
 		for _, n := range r.Entries {
