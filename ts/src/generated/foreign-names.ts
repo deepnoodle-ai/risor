@@ -160,5 +160,66 @@ export const FOREIGN_NAMES: ForeignRow[] = [
       "list"
     ],
     "fix": "use spread: [...xs, ...ys]"
+  },
+  {
+    "written": "Number",
+    "place": "name",
+    "entries": [
+      "float",
+      "int"
+    ],
+    "fix": "Risor has no Number object: use x is int, int(...) or float(...)"
+  },
+  {
+    "written": "structuredClone",
+    "place": "function",
+    "fix": "values never change, so a value needs no copy"
+  },
+  {
+    "written": "hasOwnProperty",
+    "place": "method",
+    "kinds": [
+      "map"
+    ],
+    "fix": "use the operator in: key in m"
+  },
+  {
+    "written": "charAt",
+    "place": "method",
+    "kinds": [
+      "string"
+    ],
+    "fix": "index the string: s[i]"
+  },
+  {
+    "written": "localeCompare",
+    "place": "method",
+    "kinds": [
+      "string"
+    ],
+    "fix": "compare strings with < and >: they order by code point"
+  },
+  {
+    "written": "match",
+    "place": "method",
+    "kinds": [
+      "string"
+    ],
+    "entries": [
+      "string.indexOf",
+      "string.split"
+    ],
+    "fix": "Risor has no regular expressions: use in, indexOf or split"
+  },
+  {
+    "written": "splice",
+    "place": "method",
+    "kinds": [
+      "list"
+    ],
+    "entries": [
+      "list.slice"
+    ],
+    "fix": "values never change: build a new list with slice and spread"
   }
 ];
