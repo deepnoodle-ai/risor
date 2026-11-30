@@ -198,4 +198,4 @@ The three CodeRabbit threads that were open on #643 concerned prefetch,
 | --- | --- | --- |
 | D59 | Write the scope of section 1 into `AGENTS.md` and `00-overview.md` as a constraint | **Settled (2026-11-25, #696).** Written into `AGENTS.md` and `00-overview.md` section 1 |
 | D60 | Keep the name "Risor v3", or rename v3 as expr's successor | **Settled (2026-11-25, #697).** Keep the name "Risor v3"; do not rename |
-| — | Plans for the explanation (2.5) and `glob` (2.6) | Write them in track F, the explanation first |
+| — | A plan for `glob` (2.6) | Write it in track F. The explanation (2.5) is dropped (D68) |
