@@ -241,7 +241,7 @@ no specification text, no suite case, nothing in TypeScript or Rust.
 | --- | --- |
 | A first parameter `*risor.Call` or `context.Context` | Not a parameter. It receives the call handle, or its context |
 | Each other parameter | A parameter, its type by F1 6.2 |
-| A variadic `...T` | `bad-type` for the derived signature. A written signature whose last parameter is rest declares it, and the rest arguments reach `...T` (R346) |
+| A variadic `...T` | A rest parameter `...aN: T'[]`, `T'` the type of `T` by F1 6.2 (R409). A written signature whose last parameter is rest also declares it, and the rest arguments reach `...T` (R346) |
 | Results `()`, `(R)` | `=> null`, `=> R` |
 | Results `(error)`, `(R, error)` | `=> null !`, `=> R !` |
 | Any other results | `bad-type` |
