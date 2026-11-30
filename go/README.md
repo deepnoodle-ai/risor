@@ -70,8 +70,9 @@ env, err := risor.NewEnv(
 | A method of `Methods[T]` | Its Go name with the first word in lower case: `Text` gives `text`, `URL` `url`, `HTTPStatus` `httpStatus`, `UserID` `userID`. `risor.Rename` and `risor.Skip` change the set |
 
 - **Errors.** A Go type with no derived type (a channel, a function, other
-  results) is a declaration error that `NewEnv` reports: `bad-type`, or `bad-signature` for a function parameter, wrong
-  `Params` and two methods with one name.
+  results) is a declaration error that `NewEnv` reports: `bad-type`, or
+  `bad-signature` for a function parameter, wrong `Params` and two methods
+  with one name.
 - **Go interfaces.** A parameter or result of a Go interface type other than
   `any` is refused with `bad-type`, so that a later feature can give
   interfaces a meaning. To use one now, write the signature in the
