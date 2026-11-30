@@ -197,7 +197,7 @@ export const FOREIGN_NAMES: ForeignRow[] = [
     "kinds": [
       "string"
     ],
-    "fix": "compare strings with < and >"
+    "fix": "compare strings with < and >: they order by code point"
   },
   {
     "written": "match",

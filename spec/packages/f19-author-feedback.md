@@ -170,7 +170,7 @@ The rows:
 | `structuredClone` | function | `values never change, so a value needs no copy` |
 | `hasOwnProperty` | method of a map | `use the operator in: key in m` |
 | `charAt` | method of a string | `index the string: s[i]` |
-| `localeCompare` | method of a string | `compare strings with < and >` |
+| `localeCompare` | method of a string | `compare strings with < and >: they order by code point` |
 | `match` | method of a string | `Risor has no regular expressions: use in, indexOf or split` |
 | `splice` | method of a list | `values never change: build a new list with slice and spread` |
 

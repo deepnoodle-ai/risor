@@ -414,7 +414,7 @@ produces a compile diagnostic pointing straight to the v3 spelling:
 | `await f()` | `f()` — host calls are synchronous and return values directly |
 | `m.hasOwnProperty(k)` | `k in m` |
 | `s.charAt(i)` | `s[i]` |
-| `a.localeCompare(b)` | `a < b`, `a > b` |
+| `a.localeCompare(b)` | `a < b`, `a > b` (code-point order, not locale order) |
 | `s.match(re)` | No regular expressions — use `in`, `s.indexOf(...)` or `s.split(...)` |
 | `xs.splice(i, n)` | Lists are immutable — build a new list with `slice` and spread |
 | `Number.isInteger(x)` / `Number(s)` | `x is int` / `int(s)` or `float(s)` |
