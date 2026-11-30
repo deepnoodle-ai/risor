@@ -448,12 +448,12 @@ const sumBy = (xs: any[], f: (x: any) => float): float => xs.map(f).sum();
 Its sites are `dynamic`, and a host that rejects the class `dynamic` refuses
 it.
 
-**Planned follow-up, a recommendation the owner has not settled.** A lambda
-that is not recursive may use type variables in its annotations. Each call
-solves them by the rules that library signatures already use (`05-types.md`
-13.4 to 13.6), and the body is checked at each use (13.9), as an unannotated
-lambda is today. It only adds: a type variable in an annotation is an error
-until then. It is not in track E.
+**Dropped by the owner on 2026-11-30 (D69); kept for reference.** The
+recommendation was: A lambda that is not recursive may use type variables in its
+annotations. Each call solves them by the rules that library signatures already
+use (`05-types.md` 13.4 to 13.6), and the body is checked at each use (13.9), as
+an unannotated lambda is today. It only adds: a type variable in an annotation
+is an error until then. It is not in track E.
 
 ## 8. Frames
 
@@ -544,7 +544,7 @@ Safari and Firefox were not measured.
 | 18-15 | The codes of 7.1 rules 3 and 8, and the templates of 7.2 | **Taken (R282, R281):** `arg-mismatch` and `lambda-to-lambda`; the template of rule 8 names the callee | New static codes. Each costs a row in every count |
 | 18-16 | A lambda argument to a user lambda charges 1 step | **Taken (R289)** (7.4) | Charge nothing. Then it differs from a library call |
 | 18-17 | Per-call frames as the reference path | **Ruling (2026-11-19)** (section 8) | Frames only where the text needs them. Two paths in each evaluator, and the second is wrong once `Fn` parameters exist |
-| 18-18 | Type variables in a non-recursive lambda's annotations | Recommendation, not settled (7.6). Additive; not in track E | Leave `Fn` monomorphic. Reusable helpers then use `any` |
+| 18-18 | Type variables in a non-recursive lambda's annotations | **Dropped** by the owner, 2026-11-30 (D69, 7.6) | Leave `Fn` monomorphic. Reusable helpers then use `any` |
 
 ## 11. What changes in other documents
 

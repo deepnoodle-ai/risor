@@ -10,7 +10,8 @@ First drafted on 2026-11-15, from the discussion on PR #643.
 | The scope statement and its two tests (section 1) | **Settled** by the owner on 2026-11-25 (D59, #696); written into `AGENTS.md` and `00-overview.md` section 1 |
 | Whether to keep the name "Risor v3" | **Settled** by the owner on 2026-11-25 (D60, #697): keep the name "Risor v3" |
 | What #643 keeps and drops (section 3) | **Settled** by the owner on 2026-11-19, as `00` section 4 records it. Where this draft first said otherwise, the owner's choice stands |
-| Explaining a result (2.5) and `glob` (2.6) | **Settled** as the next wave, in track F of `14` 5.3. Their designs below are sketches; each needs a plan of its own |
+| `glob` (2.6) | **Settled** as the next wave, in track F of `14` 5.3. Its design below is a sketch; it needs a plan of its own |
+| Explaining a result (2.5) | **Dropped** by the owner on 2026-11-30 (D68, #699): no host has asked for it. The sketch is kept for reference |
 | A guide off expr (2.7) and a measurement against expr (2.8) | In track F. Not started |
 
 ## 1. Scope
@@ -107,6 +108,8 @@ host that caches on it says so (`19` 5.1). No language change.
 
 ### 2.5 Explaining a result
 
+**Dropped** (D68). The sketch below is kept for reference.
+
 A rules engine or a workflow screen is asked "why was this false?" all the
 time. F8 4's trace covers a failed run: the calls in progress. Nothing covers
 a run that succeeds (searched `spec/packages/`; I).
@@ -195,4 +198,4 @@ The three CodeRabbit threads that were open on #643 concerned prefetch,
 | --- | --- | --- |
 | D59 | Write the scope of section 1 into `AGENTS.md` and `00-overview.md` as a constraint | **Settled (2026-11-25, #696).** Written into `AGENTS.md` and `00-overview.md` section 1 |
 | D60 | Keep the name "Risor v3", or rename v3 as expr's successor | **Settled (2026-11-25, #697).** Keep the name "Risor v3"; do not rename |
-| — | Plans for the explanation (2.5) and `glob` (2.6) | Write them in track F, the explanation first |
+| — | A plan for `glob` (2.6) | Write it in track F. The explanation (2.5) is dropped (D68) |

@@ -118,7 +118,7 @@ The design is in `experiments/v3/design/`. Read `00-overview.md` first.
 | `14-implementation-plan.md` | Core and the follow-on packages, the milestones, the rules of the work |
 | `15-build-rulings.md` | Every ruling made while building: decisions taken, design rules changed, new rules |
 | `17` to `20` | One feature each, from the review of issues #640, #641 and #644: entry points and annotations; recursion, function parameters and `match` guards; host calls and opaque values; feedback to authors |
-| `21-scope.md` | The scope of v3 (settled, D59) and name (settled, D60), and sketches of the next expression features: explaining a result, `glob`, moving off expr |
+| `21-scope.md` | The scope of v3 (settled, D59) and name (settled, D60), and sketches of the next expression features: `glob`, moving off expr |
 
 A plan (`07` to `13`, `17` to `20`) is the authority for its feature. `02` to
 `06` carry its rules and cite it. There is no `16`: regular expressions were
