@@ -187,12 +187,13 @@ func (c *funcConfig) typeOf(b *derivation) string {
 // converted by the rules of Decode (F10 6.4). The rest arguments of a
 // variadic fn are passed to its ...T, none as an empty slice. An argument
 // that does not convert fails the call with function-error, whose message
-// names the argument by its place in the call; catch catches it. An error fn returns fails the call with
-// function-error, and a panic with function-panic. The result is returned
-// to the run as a host value (03-host.md 3.4), so an integer past
-// 2^53 - 1 fails the run with number-range where it is read. An adapted
-// function charges nothing beyond the step of its call; one that takes
-// *Call charges through it, as a hand-written Native does.
+// names the argument by its place in the call; catch catches it. An
+// error fn returns fails the call with function-error, and a panic with
+// function-panic. The result is returned to the run as a host value
+// (03-host.md 3.4), so an integer past 2^53 - 1 fails the run with
+// number-range where it is read. An adapted function charges nothing
+// beyond the step of its call; one that takes *Call charges through it, as
+// a hand-written Native does.
 //
 // The adapter uses no reflection when fn has one of these shapes, where
 // each parameter type is string, int, int64, float64, bool or any, and T
