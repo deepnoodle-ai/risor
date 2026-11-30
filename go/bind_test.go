@@ -205,7 +205,8 @@ func TestFuncDeclareErrors(t *testing.T) {
 	}{
 		{risor.Func("f", 42), "bad-type", "f: int is not a Go function"},
 		{risor.Func("f", nil), "bad-type", "f: nil is not a Go function"},
-		{risor.Func("f", fmt.Sprintf), "bad-type", "f: func(string, ...interface {}) string is variadic, and a variadic Go function has no derived signature: write one whose last parameter is rest, with risor.Signature"},
+		{risor.Func("f", func(xs ...fmt.Stringer) {}), "bad-type", "f: the Go interface type fmt.Stringer has no derived type: write the signature in Type"},
+		{risor.Func("f", func(xs ...chan int) {}), "bad-type", "f: parameter 1: []chan int: no rule of the binding covers chan int"},
 		{risor.Func("f", func() (int, int, error) { return 0, 0, nil }), "bad-type", "f: func() (int, int, error) has more than two results"},
 		{risor.Func("f", func() (int, int) { return 0, 0 }), "bad-type", "f: func() (int, int) has two results, and the second is not error"},
 		{risor.Func("f", func(ch chan int) {}), "bad-type", "f: parameter 1: chan int: no rule of the binding covers chan int"},
@@ -336,11 +337,9 @@ func TestFuncVariadic(t *testing.T) {
 	assert.Equal(t, bindOutcome(t, env, `concat([1], [2], "x")`, vars, true),
 		`function-error host: argument 3 of concat: expected any[], found "x" {1 4}`)
 
-	// Derived, the signature is refused; written, its last parameter must be
-	// rest.
+	// A written signature's last parameter must be rest.
 	f := risor.Func("f", func(xs ...int) int { return len(xs) })
-	assert.Equal(t, f.Type, "")
-	assert.Equal(t, declareErr(t, f).Code, "bad-type")
+	assert.Equal(t, f.Type, "(...a1: int[]) => int")
 	for sig, msg := range map[string]string{
 		"(xs: int[]) => int":            "f: the Go function is variadic, and the last parameter, xs, is not rest",
 		"() => int":                     "f: the Go function is variadic, and the signature has no rest parameter",
@@ -351,6 +350,98 @@ func TestFuncVariadic(t *testing.T) {
 		assert.Equal(t, d.Code, "bad-signature", sig)
 		assert.Equal(t, d.Message, msg)
 	}
+}
+
+// book is an opaque type with a variadic method.
+type book struct{}
+
+func (book) OpaqueType() string { return "Book" }
+func (book) Total(label string, cents ...int64) string {
+	var n int64
+	for _, c := range cents {
+		n += c
+	}
+	return fmt.Sprintf("%s %d %d", label, len(cents), n)
+}
+
+// A variadic Go function derives a rest parameter: its last parameter ...T
+// is ...aN: T'[], T' the type of T by the rule of any other parameter.
+func TestFuncVariadicDerived(t *testing.T) {
+	maxOf := risor.Func("maxOf", func(xs ...float64) float64 {
+		m := math.Inf(-1)
+		for _, x := range xs {
+			m = math.Max(m, x)
+		}
+		return m
+	})
+	join := risor.Func("join", func(sep string, parts ...string) string { return strings.Join(parts, sep) })
+	count := risor.Func("count", func(xs ...any) int { return len(xs) })
+	sum := risor.Func("sum", func(c *risor.Call, xs ...int) (int, error) {
+		n := 0
+		for _, x := range xs {
+			n += x
+		}
+		return n, nil
+	})
+	since := risor.Func("since", func(ctx context.Context, xs ...int) int { return len(xs) })
+	named := risor.Func("named", func(sep string, parts ...string) string { return strings.Join(parts, sep) },
+		risor.Params("sep", "parts"))
+	for _, c := range []struct {
+		f   risor.Function
+		typ string
+	}{
+		{maxOf, "(...a1: float[]) => float"},
+		{join, "(a1: string, ...a2: string[]) => string"},
+		{count, "(...a1: any[]) => int"},
+		{sum, "(...a1: int[]) => int !"},
+		{since, "(...a1: int[]) => int"},
+		{named, "(sep: string, ...parts: string[]) => string"},
+		{risor.Func("f", fmt.Sprintf), "(a1: string, ...a2: any[]) => string"},
+		{risor.Func("f", func(xs ...[]int) {}), "(...a1: int[][]) => null"},
+	} {
+		assert.Equal(t, c.f.Type, c.typ)
+		assert.True(t, c.f.Reflective(), c.typ)
+		assert.NotNil(t, c.f.Impl, c.typ)
+	}
+	env := newEnv(t, maxOf, join, count, sum, since, named)
+	expectAll(t, map[string]string{
+		`maxOf(3, 9, 4)`:           `9 {1 0}`,
+		`maxOf(2)`:                 `2 {1 0}`,
+		`count()`:                  `0 {1 0}`,
+		`count(1, "a", null)`:      `3 {1 0}`,
+		`join("-")`:                `"" {1 0}`,
+		`join("-", "a")`:           `"a" {1 0}`,
+		`join("-", "a", "b", "c")`: `"a-b-c" {1 0}`,
+		`sum()`:                    `0 {1 0}`,
+		`sum(1, 2, 3)`:             `6 {1 0}`,
+		`since(1, 2)`:              `2 {1 0}`,
+		`named(", ", "x", "y")`:    `"x, y" {1 0}`,
+	}, func(src string) string { return bindOutcome(t, env, src, nil, false) })
+	// The checker refuses a rest argument of the wrong type; a program not
+	// checked reaches the adapter, which names the argument by its place.
+	assert.True(t, strings.HasPrefix(bindOutcome(t, env, `join("-", "a", 5)`, nil, false), "compile: "))
+	assert.Equal(t, bindOutcome(t, env, `join("-", "a", 5)`, nil, true),
+		`function-error host: argument 3 of join: expected string, found 5 {1 0}`)
+	assert.Equal(t, bindOutcome(t, env, `sum(1, "x")`, nil, true),
+		`function-error host: argument 2 of sum: expected int, found "x" {1 0}`)
+
+	// Params counts the rest parameter as one.
+	d := declareErr(t, risor.Func("f", func(sep string, parts ...string) {}, risor.Params("sep")))
+	assert.Equal(t, d.Message, "f: Params gives 1 names, and the Go function takes 2 parameters")
+
+	// A variadic method of Methods derives a rest parameter too.
+	ob := risor.Methods[book]("Book", risor.ForMethod("Total", risor.Params("label", "cents")))
+	assert.Equal(t, ob.Methods["total"].Type, "(label: string, ...cents: int[]) => string")
+	assert.True(t, ob.Methods["total"].Reflective())
+	benv := newEnv(t, ob, risor.Var("b", "Book"))
+	vars := risor.Map{"b": book{}}
+	expectAll(t, map[string]string{
+		`b.total("x")`:       `"x 0 0" {1 0}`,
+		`b.total("x", 5)`:    `"x 1 5" {1 0}`,
+		`b.total("x", 1, 2)`: `"x 2 3" {1 0}`,
+	}, func(src string) string { return bindOutcome(t, benv, src, vars, false) })
+	assert.Equal(t, bindOutcome(t, benv, `b.total("x", 1, "y")`, vars, true),
+		`function-error host: argument 3 of method total: expected int, found "y" {1 0}`)
 }
 
 // The fast adapters and the adapters by reflection give the same outcome:

@@ -65,12 +65,12 @@ env, err := risor.NewEnv(
 | --- | --- |
 | A first `*risor.Call` or `context.Context` | Not a parameter. The function gets the call handle, to charge steps and units, or the run's context |
 | Each other parameter | A parameter whose type is `TypeOf` of its Go type. Go keeps no parameter names, so they are `a1`, `a2`, ... unless `risor.Params` names them |
+| A last parameter `...T` | A rest parameter `...aN: T'[]`, where `T'` is `TypeOf` of `T`. `func(sep string, parts ...string) string` gives `(a1: string, ...a2: string[]) => string` |
 | No result, `R`, `error`, `(R, error)` | `=> null`, `=> R`, `=> null !`, `=> R !` |
 | A method of `Methods[T]` | Its Go name with the first word in lower case: `Text` gives `text`, `URL` `url`, `HTTPStatus` `httpStatus`, `UserID` `userID`. `risor.Rename` and `risor.Skip` change the set |
 
-- **Errors.** A Go type with no derived type (a channel, a function, a
-  variadic function, other results) is a declaration error that `NewEnv`
-  reports: `bad-type`, or `bad-signature` for a function parameter, wrong
+- **Errors.** A Go type with no derived type (a channel, a function, other
+  results) is a declaration error that `NewEnv` reports: `bad-type`, or `bad-signature` for a function parameter, wrong
   `Params` and two methods with one name.
 - **Go interfaces.** A parameter or result of a Go interface type other than
   `any` is refused with `bad-type`, so that a later feature can give

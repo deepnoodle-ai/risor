@@ -47,8 +47,7 @@ func (signatureOption) funcOption() {}
 
 // Signature gives the signature as type text in place of the derived one,
 // as assigning Type after Func does: risor.Signature("(options: T[]) => T").
-// fn then supplies only the implementation. It is the way to declare a
-// variadic Go function: the signature's last parameter is rest.
+// fn then supplies only the implementation.
 func Signature(text string) FuncOption { return signatureOption(text) }
 
 type forMethodOption struct {
@@ -155,6 +154,8 @@ func (c *funcConfig) typeOf(b *derivation) string {
 //	each other parameter              a parameter, its type TypeOf of its
 //	                                  Go type (F1 6.2), named a1, a2, ...
 //	                                  unless Params names it
+//	a last parameter ...T             a rest parameter ...aN: T'[], T' the
+//	                                  type of T by the same rule
 //	no result, R                      => null, => R
 //	error, (R, error)                 => null !, => R !
 //
@@ -164,8 +165,8 @@ func (c *funcConfig) typeOf(b *derivation) string {
 //   - bad-type: a value that is not a Go function, other results, a *Call
 //     that is not first, a Go type that no row of F1 6.2 covers, and a Go
 //     interface type other than any, at any depth (error is the failure
-//     mark only as the last result); a variadic function or an interface
-//     type only when the signature is derived;
+//     mark only as the last result); an interface type only when the
+//     signature is derived;
 //   - bad-signature: a parameter of a Go function type (03-host.md 3.5.1
 //     item 3), and Params with the wrong count or a name that is not a
 //     Name.
@@ -183,9 +184,10 @@ func (c *funcConfig) typeOf(b *derivation) string {
 // At a call, each argument is converted to its Go parameter type: a value
 // of that Go type is passed as it is, an opaque value among them; an any
 // parameter takes the value as the run has it; every other value is
-// converted by the rules of Decode (F10 6.4). An argument that does not
-// convert fails the call with function-error, whose message names the
-// argument; catch catches it. An error fn returns fails the call with
+// converted by the rules of Decode (F10 6.4). The rest arguments of a
+// variadic fn are passed to its ...T, none as an empty slice. An argument
+// that does not convert fails the call with function-error, whose message
+// names the argument by its place in the call; catch catches it. An error fn returns fails the call with
 // function-error, and a panic with function-panic. The result is returned
 // to the run as a host value (03-host.md 3.4), so an integer past
 // 2^53 - 1 fails the run with number-range where it is read. An adapted
@@ -479,11 +481,9 @@ const (
 // receiver.
 func derive(b *derivation, a *adapter, ft reflect.Type, cfg funcConfig) {
 	if ft.IsVariadic() {
-		// Only the derived signature fails, like an interface type: a
-		// written signature with a rest parameter declares it.
+		// The last parameter, of Go type []T, derives a rest parameter of
+		// type T'[], T' by the rule of any other parameter.
 		b.variadic, a.variadic = true, true
-		b.ifaceErrs = append(b.ifaceErrs, bindErr{diag.CodeBadType, fmt.Sprintf(
-			"%v is variadic, and a variadic Go function has no derived signature: write one whose last parameter is rest, with risor.Signature", ft)})
 	}
 	n := ft.NumIn()
 	i := a.first
@@ -592,6 +592,9 @@ func derive(b *derivation, a *adapter, ft reflect.Type, cfg funcConfig) {
 	for i, p := range params {
 		if i > 0 {
 			s.WriteString(", ")
+		}
+		if b.variadic && i == len(params)-1 {
+			s.WriteString("...")
 		}
 		s.WriteString(names[i])
 		s.WriteString(": ")
