@@ -448,12 +448,12 @@ const sumBy = (xs: any[], f: (x: any) => float): float => xs.map(f).sum();
 Its sites are `dynamic`, and a host that rejects the class `dynamic` refuses
 it.
 
-**Planned follow-up, a recommendation the owner has not settled.** A lambda
-that is not recursive may use type variables in its annotations. Each call
-solves them by the rules that library signatures already use (`05-types.md`
-13.4 to 13.6), and the body is checked at each use (13.9), as an unannotated
-lambda is today. It only adds: a type variable in an annotation is an error
-until then. It is not in track E.
+**Dropped by the owner on 2026-11-30 (D69); kept for reference.** The
+recommendation was: A lambda that is not recursive may use type variables in its
+annotations. Each call solves them by the rules that library signatures already
+use (`05-types.md` 13.4 to 13.6), and the body is checked at each use (13.9), as
+an unannotated lambda is today. It only adds: a type variable in an annotation
+is an error until then. It is not in track E.
 
 ## 8. Frames
 

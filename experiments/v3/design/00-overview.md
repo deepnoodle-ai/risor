@@ -56,7 +56,9 @@ Ninth revision. On 2026-11-25, the owner ratified all remaining 3.0 decisions
 in section 4 (`22-ratification-brief.md`, issues #696 and #697): D2 (build
 order historical), D8, D10 to D27, D31, D37, D38 (condition-form `match`
 dropped, matching Core), D59 (the scope statement and its two tests, added to
-section 1 and `AGENTS.md`), and D60 (keep the name "Risor v3").
+section 1 and `AGENTS.md`), and D60 (keep the name "Risor v3"). On 2026-11-30
+the owner dropped explaining a result (D68) and type variables in a lambda's
+annotations (D69).
 
 Each decision has a status:
 
@@ -368,7 +370,8 @@ settled on 2026-11-24, and D23, D66 and D67 on 2026-11-25. Also on 2026-11-25
 (`22-ratification-brief.md`, issues #696 and #697), the owner ratified every
 remaining 3.0 decision: D2 (build order historical), D8, D10 to D22, D24 to
 D27, D31, D37, D38 (condition-form `match` dropped), D59 (scope constraint) and
-D60 (keep the name "Risor v3").
+D60 (keep the name "Risor v3"). On 2026-11-30 the owner dropped D68 and
+D69.
 
 ### 4.1 Strategy
 
@@ -462,6 +465,8 @@ tracks A to F.
 | D65 | What the suite pins, and two rules relaxed to match | **Settled by the owner, 2026-11-24.** The suite pins what an author or a host sees: values, the first diagnostic's code and span, and run failures. It does not pin every combination of errors, and no implementation does extra work to agree on one nobody meets. Two rules are relaxed. (1) A declaration whose name is refused and whose type text is also bad: whether the text is parsed and its error reported is unspecified. `reserved-namespace` and `bad-name` are always reported; with `name-clash`, at least one of the two errors is (`03-host.md` 3.3.4 item 4). A `declare` case that expects a name error is compared with any one reported diagnostic; one that expects another code still needs exactly one (3.10.7 item 6). (2) A library entry whose result creates no new text and is no larger than a constant times its receiver, such as `groupBy`, may build its result before it charges the units, with the same charges, failure and callback order. An entry whose result can outgrow its input, such as `range` or `repeat`, still charges first (`02-evaluation.md` 6.2 item 3). Fixes #648 and #653 |
 | D66 | `indexOf` and `findIndex` return null on a miss (#640, friction 7) | **Settled by the owner, 2026-11-25.** Three Core entries: `s.indexOf(t)`, the position in code points of the first occurrence of `t` in `s`; `xs.indexOf(x)`, the index of the first element `==` to `x`; and `xs.findIndex(f)`, the index of the first element for which `f` is true, stopping there as `find` does. Each gives null where JavaScript gives `-1`, so the result type is `int \| null` and the checker makes the author handle a miss, as with `find`. With `slice` they take a value out of text without regular expressions (D9, D52). Reverses the row of `06` 2.8, "Deliberately absent", that left them out. `04-library.md` 5.3.14, 5.4.23 and 5.4.24; R386 to R390 |
 | D67 | A host call can read the run's remaining budget (#640) | **Settled by the owner, 2026-11-25.** The call handle gives `remaining()`: each of the step and allocation limits less what the run has charged, with the call's own step, or no count for a limit that is off, in the form each binding turns a limit off (`03-host.md` 3.5.2 items 7 to 9). It gives no time: the deadline and cancellation travel on the signal. A host function that runs another program runs it with what is left and charges back its usage, so a nested run cannot pass the caller's budget (`03-host.md` 3.2.5). Go also gets `risor.Budget`, since a zero field of `Limits` keeps the default. Host callbacks stay out. Rulings R391 to R395 |
+| D68 | Explaining a result (`21` 2.5, #699) | **Settled by the owner, 2026-11-30: dropped.** No host has asked for it, and it would add evaluator changes and host API in all three implementations. It may come back if a host asks, with a plan of its own |
+| D69 | Type variables in a lambda's annotations (`18` 7.6, #700) | **Settled by the owner, 2026-11-30: dropped.** Speculative: no host has asked for it. A reusable helper such as `sumBy(xs, f)` keeps `any`. It would only add, so it may come back if a host asks, with a plan of its own |
 
 **The evidence for D58** (measured 2026-11-19, `main` `aeaaf1fd`). Chains of
 `const` lambdas, compiled without the type rules, at depth limit 1,000. Each

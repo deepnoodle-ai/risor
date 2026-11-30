@@ -422,10 +422,8 @@ Two things to record with track E:
   200 allows roughly 66 to 100 levels (`18` 3.3).
 - **A known gap.** An `Fn` type has no type variable, because one-letter type
   names stay reserved, so a reusable `sumBy(xs, f)` uses `any`, and a host
-  that rejects `dynamic` sites refuses it. The planned answer is additive and
-  not settled: type variables in a non-recursive lambda's annotations, solved
-  at each call by `05-types.md` 13.4 to 13.6, with the body checked at each
-  use (13.9). A recommendation (`18` 7.6); not in track E.
+  that rejects `dynamic` sites refuses it. Type variables in a lambda's
+  annotations (`18` 7.6) were dropped (D69): no host has asked for them.
 
 **Track D2: `export const` entry points and the Call stage** (F16, second
 slice; `17` 3.3, 3.5). **Built (R399 to R406):** `spec/packages/f16-entry-points.md`
@@ -465,10 +463,10 @@ slice; `17` 3.3, 3.5). **Built (R399 to R406):** `spec/packages/f16-entry-points
    **Built** in all three implementations, with the data and the JSON
    `cause` of a host error that is a Risor diagnostic
    (`spec/packages/f19-author-feedback.md`; `15` R351 to R359).
-2. **Expression features** (`21` 2.5 to 2.8): an explanation of a result
-   ("why was this false?"), `glob(text, pattern)`, a guide for moving off
-   expr, and compile and run benchmarks against expr. Each new feature needs
-   a short plan of its own first, and takes its package number then.
+2. **Expression features** (`21` 2.6 to 2.8): `glob(text, pattern)`, a guide
+   for moving off expr, and compile and run benchmarks against expr. Each new
+   feature needs a short plan of its own first, and takes its package number
+   then. An explanation of a result (`21` 2.5) is dropped (D68).
 3. **Host opaque interfaces** (`19-12`, F18): advance the design against the
    fynerisor scene prototype of #641, with `interfaces` and `implements` as
    top-level keys of the description. No source-level `interface`: a program
@@ -488,7 +486,7 @@ three sides.
 | Raising a caught error again unchanged; a pattern in `catch ( )` | `10` | `throw` |
 | Structural patterns and bindings in `match` | D10. Guards come in F17 (D54) | — |
 | Regular expressions | D9; D52 withdrawn | the `regexp` namespace |
-| Type variables in a lambda's annotations | `18` 7.6: a recommendation, not settled | the one-letter type names |
+| Type variables in a lambda's annotations | D69: dropped (`18` 7.6) | the one-letter type names |
 | A function passed to a host function; a callback that outlives its run | S3, kept by D55 (`19` 4) and D57 | — |
 | What D55 and D56 dropped | `19` 8 and `20` 6: not planned. Each would only add, except the run code `suspended`, which cannot be added after 3.0 (`03-host.md` 3.7.4 item 4) | — |
 | An asynchronous run in TypeScript | D18 | — |
