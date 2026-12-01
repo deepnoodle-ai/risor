@@ -34,6 +34,12 @@ func Shrink(c *gen.Case, sig string, test Test, opt Options) *gen.Case {
 		opt.Batch = 400
 	}
 	cur := c
+	if cur.Shape != nil {
+		// The text changes from here on, so it is no longer built from the
+		// shape.
+		cur = cur.Clone()
+		cur.Shape = nil
+	}
 	size := len(cur.JSON())
 	for range opt.Rounds {
 		var cands []*gen.Case

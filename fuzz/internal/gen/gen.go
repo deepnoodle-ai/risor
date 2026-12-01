@@ -50,6 +50,13 @@ type Options struct {
 	NoD2 bool
 	// Exclude names library entries not to call, by name.
 	Exclude map[string]bool
+	// ScaledShare is the share of cases, in percent, made by the generator
+	// of scaled shapes (scaled.go). Zero means none, and draws nothing, so
+	// the other cases are the same as without it.
+	ScaledShare int
+	// Families names the families of scaled shapes to draw from; empty
+	// means all.
+	Families []string
 }
 
 type lamSig struct {
@@ -119,6 +126,9 @@ func Seed(seed uint64, round, index int) *rand.Rand {
 // Generate makes the case with the given index of the given round.
 func Generate(lib *Library, opts Options, seed uint64, round, index int) *Case {
 	r := Seed(seed, round, index)
+	if opts.ScaledShare > 0 && r.IntN(100) < opts.ScaledShare {
+		return GenerateScaled(r, fmt.Sprintf("r%d-c%d", round, index), opts.Families, opts.NoCheckShare)
+	}
 	g := &Gen{r: r, lib: lib, opts: opts}
 	for _, e := range lib.Functions {
 		if !opts.Exclude[e.Name] {

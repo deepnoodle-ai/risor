@@ -10,9 +10,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/deepnoodle-ai/risor/fuzz/internal/gen"
 	"github.com/deepnoodle-ai/risor/fuzz/internal/impl"
@@ -43,9 +45,16 @@ type config struct {
 	lacks      bool // the probe found an entry that an implementation lacks
 	onlyRound  int
 	onlyIndex  int
+	until      time.Duration // stop starting rounds after this long; 0 for no limit
 }
 
 func main() {
+	// Scaled cases and their outcome lines are large; a soft limit keeps
+	// the fuzzer's own heap from doubling past what it holds (GOMEMLIMIT
+	// in the environment overrides it).
+	if os.Getenv("GOMEMLIMIT") == "" {
+		debug.SetMemoryLimit(512 << 20)
+	}
 	os.Exit(run())
 }
 
@@ -82,9 +91,24 @@ func run() int {
 		noE3       = flag.Bool("noe3", false, "leave out the function parameters of package F17, step E3")
 		noD2       = flag.Bool("nod2", false, "leave out the export const entry points and Call stage of package F16, slice D2")
 		soundMode  = flag.Bool("sound", false, "the soundness mode: test the promise of 05-types.md 18.4 (-cases is programs a round)")
+		scaled     = flag.Int("scaled", -1, "percent of cases made by the generator of scaled shapes; -1 means 100 in the cost mode and 0 otherwise")
+		familyList = flag.String("families", "", "families of scaled shapes to draw from, comma separated; empty for all")
 		only       = flag.String("case", "", "R:I: make and run only case I of round R (with -seed and the mode weights)")
 		verbose    = flag.Bool("v", false, "print each round, and the outcomes by code")
 		noBuild    = flag.Bool("nobuild", false, "do not build; run the programs built before")
+		until      = flag.Duration("for", 0, "start no round after this long; 0 for no limit")
+		maxRSS     = flag.Int64("maxrss", 2048, "memory guard of every run of an outcome command, in MB; 0 for none")
+		costMode   = flag.Bool("cost", false, "the cost mode: measure time and memory, one case in one process")
+		budget     = flag.Duration("budget", time.Second, "cost mode: the time budget of one case, net of the trivial case")
+		budgetMem  = flag.Int64("budgetmem", 300, "cost mode: the memory budget of one case in MB, net of the trivial case")
+		ratio      = flag.Float64("ratio", 20, "cost mode: an implementation this many times costlier than the cheapest is a finding")
+		floor      = flag.Duration("floor", 500*time.Millisecond, "cost mode: the least time the ratio and charge rules look at")
+		floorMem   = flag.Int64("floormem", 200, "cost mode: the least memory in MB the ratio and charge rules look at")
+		rate       = flag.Duration("rate", defaultRate, "cost mode: the time allowed for each unit of work (code point, host byte, step, unit)")
+		memRate    = flag.Int64("memrate", defaultMemRate, "cost mode: the memory in bytes allowed for each unit of work")
+		costKill   = flag.Duration("costkill", 5*time.Second, "cost mode: the time guard of one case alone")
+		costBatch  = flag.Int("costbatch", 50, "cost mode: cases in one batch of the screen; 1 runs every case alone")
+		costLog    = flag.String("costlog", "", "cost mode: write each case's numbers to this file, one JSON line a case")
 		cmds       multiFlag
 		builds     multiFlag
 	)
@@ -123,6 +147,18 @@ func run() int {
 		}
 		cfg.rounds = cfg.onlyRound + 1
 	}
+	cfg.until = *until
+	if cfg.opts.ScaledShare = *scaled; *scaled < 0 {
+		cfg.opts.ScaledShare = 0
+		if *costMode {
+			cfg.opts.ScaledShare = 100
+		}
+	}
+	for _, n := range strings.Split(*familyList, ",") {
+		if n = strings.TrimSpace(n); n != "" {
+			cfg.opts.Families = append(cfg.opts.Families, n)
+		}
+	}
 	for _, n := range strings.Split(*exclude, ",") {
 		if n = strings.TrimSpace(n); n != "" {
 			cfg.opts.Exclude[n] = true
@@ -159,6 +195,7 @@ func run() int {
 			fmt.Fprintf(os.Stderr, "fuzz: no implementation %q\n", n)
 			return 2
 		}
+		defs[n].MaxRSS = *maxRSS * mb
 		cfg.impls = append(cfg.impls, defs[n])
 	}
 	for _, im := range cfg.impls {
@@ -187,6 +224,13 @@ func run() int {
 	}
 	if *soundMode {
 		return soundness(cfg)
+	}
+	if *costMode {
+		return costFuzz(cfg, &costConfig{
+			budget: *budget, budgetMem: *budgetMem * mb, ratio: *ratio, floor: *floor,
+			floorMem: *floorMem * mb, charge: *floor, rate: *rate, memRate: *memRate,
+			kill: *costKill, maxRSS: *maxRSS * mb, batch: max(*costBatch, 1), logPath: *costLog,
+		})
 	}
 	return fuzz(cfg)
 }
@@ -290,37 +334,16 @@ func runAll(cfg *config, cases []*gen.Case) [][]res {
 // signature names a difference: for each pair of implementations, the
 // first field where their lines differ. It is "" when all agree.
 func signature(cfg *config, rs []res) string {
-	var parts []string
-	any := false
-	for i := range rs {
-		for j := i + 1; j < len(rs); j++ {
-			d := ""
-			switch {
-			case rs[i].fail != "" || rs[j].fail != "":
-				if rs[i].fail != "" {
-					d = "fail:" + failKind(rs[i].fail)
-				}
-				if rs[j].fail != "" {
-					d += "/fail:" + failKind(rs[j].fail)
-				}
-			default:
-				d = outcome.Diff(rs[i].line, rs[j].line)
-			}
-			if d != "" {
-				any = true
-			}
-			parts = append(parts, cfg.impls[i].Name+"-"+cfg.impls[j].Name+"="+d)
-		}
+	names := make([]string, len(cfg.impls))
+	for i, im := range cfg.impls {
+		names[i] = im.Name
 	}
-	if !any {
-		return ""
-	}
-	return strings.Join(parts, " ")
+	return signatureOf(names, rs)
 }
 
 func failKind(f string) string {
 	switch {
-	case f == "timeout", f == "missing line":
+	case f == "timeout", f == "missing line", f == "memory":
 		return f
 	case strings.HasPrefix(f, "bad line"):
 		return "bad-line"
@@ -420,7 +443,12 @@ func fuzz(cfg *config) int {
 		fmt.Fprintln(os.Stderr, "fuzz:", err)
 		return 2
 	}
+	start := time.Now()
 	for round := range cfg.rounds {
+		if cfg.until > 0 && time.Since(start) > cfg.until {
+			fmt.Printf("stopped after %v, before round %d\n", cfg.until.Round(time.Second), round)
+			break
+		}
 		cases := generateRound(cfg, round)
 		if len(cases) == 0 {
 			continue
@@ -468,22 +496,7 @@ func fuzz(cfg *config) int {
 			}
 			small := c
 			if cfg.shrink {
-				small = shrink.Shrink(c, sig, func(cands []*gen.Case) []string {
-					for j, k := range cands {
-						k.Name = fmt.Sprintf("s%d", j)
-					}
-					rr := runAll(cfg, cands)
-					out := make([]string, len(cands))
-					for j := range cands {
-						row := make([]res, len(cfg.impls))
-						for k := range cfg.impls {
-							row[k] = rr[k][j]
-						}
-						out[j] = signature(cfg, row)
-					}
-					return out
-				}, shrink.Options{})
-				small.Name = c.Name
+				small = shrinkDiff(cfg, c, sig)
 			}
 			final := runAll(cfg, []*gen.Case{small})
 			row := make([]res, len(cfg.impls))
@@ -543,6 +556,38 @@ func fuzz(cfg *config) int {
 		return 1
 	}
 	return 0
+}
+
+// sigTest runs a batch of candidates and gives each one's signature.
+func sigTest(cfg *config) shrink.Test {
+	return func(cands []*gen.Case) []string {
+		for j, k := range cands {
+			k.Name = fmt.Sprintf("s%d", j)
+		}
+		rr := runAll(cfg, cands)
+		out := make([]string, len(cands))
+		for j := range cands {
+			row := make([]res, len(cfg.impls))
+			for k := range cfg.impls {
+				row[k] = rr[k][j]
+			}
+			out[j] = signature(cfg, row)
+		}
+		return out
+	}
+}
+
+// shrinkDiff makes a case smaller while it shows the difference sig. A
+// scaled case is shrunk by its sizes first, since its text may be a
+// mebibyte; then a text under 4,096 code points is shrunk as a tree or text.
+func shrinkDiff(cfg *config, c *gen.Case, sig string) *gen.Case {
+	test := sigTest(cfg)
+	small := shrink.Sizes(c, func(k *gen.Case) bool { return test([]*gen.Case{k})[0] == sig }, 40, 0)
+	if utf8.RuneCountInString(small.Text()) <= 4096 {
+		small = shrink.Shrink(small, sig, test, shrink.Options{})
+	}
+	small.Name = c.Name
+	return small
 }
 
 func oneLine(s string, n int) string {
@@ -630,7 +675,7 @@ func replayFile(cfg *config, path string) int {
 			fmt.Fprintln(os.Stderr, "fuzz:", err)
 			return 2
 		}
-		fmt.Printf("== %s\n%s", im.Name, r.Stdout)
+		fmt.Printf("== %s (%.2fs, %dMB)\n%s", im.Name, r.Wall.Seconds(), r.PeakRSS>>20, r.Stdout)
 		if r.Failed() {
 			fmt.Printf("(%s)\n", r.Describe())
 			status = 1

@@ -1,11 +1,15 @@
 # The fuzzers
 
-This directory holds two fuzzers of Risor v3, in one command.
+This directory holds three fuzzers of Risor v3, in one command.
 
 - The **differential** fuzzer makes programs, runs each one in every
   implementation, and reports each difference.
 - The **soundness** fuzzer (`-sound`) tests the promise of the checker,
   `spec/core/05-types.md` 18.4, in each implementation on its own.
+- The **cost** fuzzer (`-cost`) measures the time and memory each
+  implementation spends on each case, one case in one process, and reports a
+  case that is too costly. Its generator of scaled shapes makes small sources
+  that cost a lot. It compares outcomes too.
 
 The language promises exact agreement. Two implementations give the same value,
 or the same failure with the same code, span, class and message. They charge the
@@ -28,7 +32,7 @@ none on any implementation. It is not in `go.work`. Run Go here with
 3. **Compare.** The lines for one case are compared as `suite/README.md` says:
    equal apart from the spelling of a number, across every field written on the
    line. That covers `description`, `type`, `sites` (in order, with their
-   spans), `phase`, `value`, every diagnostic and its fields (`code`, `span`,
+   spans), `phase`, `value`, `large`, every diagnostic and its fields (`code`, `span`,
    `class`, `message`, `path`, `trace`, and any extra field), `steps`, `units`,
    `analysis`, conform fields (including `conforms`, `path`, `message`, `agree`
    and full `failures` lists), render fields (`line`, `detail`, `json`), runner
@@ -37,8 +41,15 @@ none on any implementation. It is not in `go.work`. Run Go here with
    doubles, so `2` and `2.0` agree. For a run failure of class `limit`, only the
    fixed fields (`code`, `class`, `message`) are compared: `span`, `trace`,
    `steps` and `units` are not fixed (`03-host.md` 3.6.1, 3.6.3;
-   `f08-errors.md` 8). A crash, a timeout, a status other than 0 and a missing
-   line are differences too.
+   `f08-errors.md` 8). A `declare` failure is compared by its codes, not by
+   their count: for an environment with several bad types, `03-host.md`
+   3.3.4 lets an implementation report one `bad-type` for each component or
+   one for each named type. A line with `"large": true` (a value too large to
+   write, `suite/README.md`) agrees only with another such line. A field
+   longer than 64 KB (a large value, or the sites and the analysis of a large
+   program) is compared by a digest of its text with its numbers spelled
+   alike, and not decoded. A crash, a timeout, a run past the memory guard, a
+   status other than 0 and a missing line are differences too.
 4. **Shrink.** Each difference is made smaller while it stays the same
    difference, and written to `findings/`.
 
@@ -217,6 +228,11 @@ The status is 1 when there was any finding, else 0.
 | `-build name=command` | A command run once before the first file |
 | `-nobuild` | Build nothing. Go runs with `go run`; Rust runs the program built before |
 | `-timeout D` | The time one command may take on one file, 60s by default |
+| `-maxrss MB` | The memory guard of every run of an `outcome` command: a run whose resident memory passes it is stopped, and counts as `fail:memory`. 2048 by default; 0 for none |
+| `-for D` | Start no round (in the cost mode, no batch) after this long; 0, the default, for no limit |
+| `-scaled P` | The percent of cases made by the generator of scaled shapes (below). By default 100 in the cost mode and 0 otherwise |
+| `-families a,b` | The families of scaled shapes to draw from; all by default |
+| `-cost` | The cost mode (below) |
 | `-noshrink`, `-max N` | Do not shrink; write at most N findings for each distinct difference |
 | `-noprobe` | Do not probe which library entries each implementation has |
 | `-emit DIR` | Write the case files to DIR and run nothing |
@@ -296,6 +312,122 @@ violation that every implementation shares points at the chapter or at this
 fuzzer; a violation in one implementation points at that implementation. The
 summary keeps the two apart.
 
+## The cost mode
+
+```
+GOWORK=off go run ./cmd/fuzz -cost -seed 1 -cases 100 -rounds 20 -for 10m
+```
+
+The differential mode compares outcomes and never looks at what a case cost.
+A case can agree everywhere and still take seconds or gigabytes: a small
+source the checker spends quadratic time on, or a cheap run whose value is
+huge. The cost mode measures that.
+
+For each case and each implementation it records the wall time and the peak
+resident memory of the process (from the child's resource usage), net of what
+the implementation spends on a trivial case, which it measures at start-up as
+the median of five runs. That baseline is node's start for TypeScript, so the
+budget is the same for every implementation and nothing is hard-coded. It also
+records the size of the source and the steps and units the outcome reports.
+
+A case is a finding when, after it is measured again (below):
+
+| Rule | When | Default |
+| --- | --- | --- |
+| `budget:time`, `budget:memory` | An implementation passes the budget, or the guard stopped it | 1 s and 300 MB (`-budget`, `-budgetmem`) |
+| `ratio:time`, `ratio:memory` | An implementation spends far more than the cheapest on the same case, above a floor that keeps noise out | 20 times (`-ratio`), above 500 ms and 200 MB (`-floor`, `-floormem`) |
+| `charge:time`, `charge:memory` | The cost is far out of line with the work the case asks for: its code points, the bytes of its host values, and the steps and units of its run. Seconds of time for a few thousand steps and a small source | 5 µs and 4 KB a unit of work (`-rate`, `-memrate`), above the floors |
+
+The outcomes are compared as in the differential mode, among the
+implementations the guard did not stop; a difference is a finding too.
+
+**One case in one process.** Most cases are cheap, and node takes a tenth of a
+second to start, so the cases are first run in batches of `-costbatch` (50).
+A batch that stays under the screen, half the least threshold of any rule,
+clears every case in it: a case alone costs no more than the batch it is in.
+A batch over the screen is stopped and split in two, down to single cases,
+which are measured alone; when one implementation is over the screen alone,
+the others are measured alone too, so the ratio rule compares numbers of one
+case. So every number in a finding belongs to one case in one process. Runs
+alone go one at a time, so a heavy run shares neither its numbers nor the
+machine's memory with another heavy run. A number within twice its limit is measured twice more,
+and the least of the three is kept: a number noise can explain does not make a
+finding.
+
+**Guards.** Every run of an `outcome` command, in every mode, has a time guard
+and a memory guard (`-maxrss`): the fuzzer reads the child's resident memory
+every 100 ms (`/proc` on Linux, `ps` on macOS) and stops it when it passes.
+A run alone in the cost mode is stopped after `-costkill` (5 s); a batch, as
+soon as it passes the screen. A run stopped by a guard is over budget. A
+run's standard output is capped at 256 MB.
+
+**Shrinking.** A finding is shrunk while it still breaks its rule in the same
+implementation. A scaled case is shrunk by its sizes: each part it can do
+without is left out, and each size is searched on a log scale to within a
+fifth, in at most 24 tests, each stopped as soon as it is surely over (at the
+budget plus the start, for `budget:time`). Each size is then kept a fourth
+above the least size that was over, so that the case is still over when it is
+measured again. A part's choices hang on its own seed, so a case without one
+of its parts is the same program with less in it. A case whose source is then under 4,096 code points is
+shrunk further by its text or tree, as in the differential mode. At most
+`-max` findings of each kind are shrunk and written.
+
+**Flags of the cost mode.**
+
+| Flag | Meaning |
+| --- | --- |
+| `-budget D`, `-budgetmem MB` | The budget of one case, net of the trivial case: 1s and 300 |
+| `-ratio X`, `-floor D`, `-floormem MB` | The ratio rule: 20, above 500ms and 200 |
+| `-rate D`, `-memrate B` | The charge rule: the time and memory allowed for a unit of work, 5µs and 4096. Its floors are `-floor` and `-floormem` |
+| `-costkill D` | The time guard of one case alone, 5s |
+| `-costbatch N` | Cases in a batch of the screen, 50; 1 runs every case alone |
+| `-costlog FILE` | Write each case's numbers to FILE, one JSON line a case. A number with `"alone": false` is its batch's, an upper bound |
+
+At the end it prints the baseline, the count of cases, for each
+implementation the cases measured alone and the five costliest, each distinct
+finding with its count (by its rule, the implementations and the families of
+the case as generated), and the findings written, grouped by the shape left
+after shrinking, where composed shapes with one cause meet. The status is 1
+when there was any finding.
+
+### Scaled shapes
+
+The generator of scaled shapes makes the kinds of program that the review of
+#752 found by hand: small sources that took seconds or gigabytes, and cheap
+runs whose values were huge. A case is one part (six in ten), two or three.
+Each part is a family with one or more sizes and its own random choices, and a
+later part may take the value of an earlier one as its operand, so the
+families compose: a spine whose operands are a shared record, a list of
+references to a long string, a union whose arms read a doubled value. The
+families:
+
+| Family | Sizes | What it makes |
+| --- | --- | --- |
+| `spine` | terms, 4 to 32,000 | An operator spine: `&&`, `\|\|`, `??`, `? :`, a mix of `&&` and `\|\|`, or a chain of `is`. The operands are string, number, record (`{a7: 1}`, so a join of all of them has thousands of optional keys), tagged record, list, `null`, member reads, an earlier part's value, or tests: `c`, `m.a7 != null`, `m.a7 == null`, `v is {tag: "t7"}`, `w != "a7"`, `y is "a7"`. A `??` or `\|\|` spine starts at a nullable variable of the operands' type. `{a7: 1}` and the `is` test of a record are drawn three times as often as the other operands |
+| `literal` | items, 4 to 60,000 | A large literal or a long form of many parts: a list, a map, a map of spreads or of computed keys, a `match` of n arms on a string or a number, an `if` chain, n `const` lines, a template, a test of `in` |
+| `union` | variants, 2 to 4,000 | A tagged union, declared by a type line or the case field `types`, whose variants share a field, have one each, or give the field four kinds; narrowed by an exhaustive `match`, a `match` with `_`, an `if` chain of tag tests, a test of `\|\|`, a chain of `!=` joined by `&&`, an `if` chain of `is`, or `in`, then a field read |
+| `doubling` | depth 2 to 30, uses 1 to 2,000, leaf 1 to 65,536 | A record or list type built by doubling (`const a1 = {l: a0, r: a0}`), with leaves of several kinds, a long string among them, and then joined (`c ? a : b`), listed, tested with `is`, spread, given to `as`, compared with `==` against a twin, printed in a diagnostic, read down in a template, given to `string`, `json.stringify` or `fail`, or made the result |
+| `chain` | links, 16 to 200,000 | A long chain of member reads or indexes, plain, `?.` or mixed, under a fact about another value or about the chain itself |
+| `rectype` | variants or types 2 to 400, depth 1 to 120 | Recursive types: a union whose variants give one field different types (a reference, a list of it, a type of another kind; or a record or a map beside the reference, which is `circular-type`); a recursive type with `any` inside; n recursive types of one shape under `is` and `\|\|` and joined; a cycle of n types; a JSON-like type. A host value nested to the depth is read with `as`, `is`, a typed recursive lambda, `match`, or joined |
+| `longstr` | length 16 to 262,144, references 2 to 20,000 | One long string, of ASCII, two-byte or astral characters, written as a literal, made with `repeat`, or given as host data, referenced many times: in a list, through `join`, `repeat`, `split`, `replaceAll`, `startsWith`, `indexOf`, `sort`, `unique`, `groupBy`, `json.stringify`, in templates and `+`, as a map key, compared by `==` with an equal string built apart, in `in`, against a literal arm of `match` |
+| `shared` | depth 4 to 40, leaf 1 to 4,096 | A value built by doubling, by `const` lines or at run time by a typed callback of `reduce`, made the result, the data of `fail`, caught as an error, a field of the result, or the subject of `json.stringify`, `string` or a template, so that what writes the result is measured |
+
+**Sizes.** Each size is drawn from its range on a log scale bent toward the
+low end (the uniform draw is raised to the power 1.5), so most cases are cheap
+and some are near the top: about half the sources are under 2,000 code
+points, and one in ten is over 100,000. The sizes are not tuned to the shapes
+known to be slow. After the draw, the largest size is halved until the source
+fits the source limit of 1,048,576 code points and the host values a
+mebibyte.
+
+Other fields of a scaled case: one in four has the case field `jsonLimit`
+(`spec/packages/f06-groups.md` 11.2 item 6), from 0 to 5,000,000 units, so the
+`outcome` command writes `"large": true` at several sizes; one in ten has a
+small step or unit limit; and `-nocheck` applies. The result field
+`jsonFails` is part of an expectation, which the `outcome` command ignores,
+so the fuzzer does not write it. A case remembers its shape, and its source
+is built from it, so that shrinking can change a size and build it again.
+
 ## Reading a finding
 
 A finding is `findings/<seed>-<n>.json`. The directory is ignored by git.
@@ -308,13 +440,34 @@ A finding is `findings/<seed>-<n>.json`. The directory is ignored by git.
 | `lines` | Each implementation's line for the shrunk case, or `{"failure": ...}` |
 | `original` | The case as it was generated |
 
-The fields of a difference are `phase`, `value`, `diagnostics.count`,
-`diagnostics.code`, `diagnostics.span`, `diagnostics.class`,
-`diagnostics.message`, `steps` and `units`. A failure is `fail:status`,
-`fail:timeout`, `fail:missing line` or `fail:bad-line`.
+The fields of a difference are `phase`, `large`, `value`,
+`diagnostics.count`, `diagnostics.code`, `diagnostics.span`,
+`diagnostics.class`, `diagnostics.message`, `steps` and `units`. A failure is
+`fail:status`, `fail:timeout`, `fail:memory`, `fail:missing line` or
+`fail:bad-line`.
 
 The one-line summary names the file, the mode, the start of the program, and
 what each implementation gave: `value`, or the phase and the code.
+
+A finding of the cost mode is `findings/cost-<seed>-<round>-<index>.json`
+(`-outcome.json` for a difference of outcomes, which reads as above):
+
+| Field | Holds |
+| --- | --- |
+| `finding` | The worst rule the case broke, as generated: the rule, the implementation, the number and its limit, as `budget:time rust 5.00s > 1.00s` |
+| `rules`, `confirmed` | Every rule the shrunk case breaks when it is measured again, and whether the worst one is among them |
+| `shape`, `source_size` | The shrunk case's families, choices and sizes, and its code points |
+| `cost` | For each implementation, the shrunk case measured alone: `ms` and `mb` net of the baseline, `killed` when a guard stopped it, the outcome, `steps` and `units` |
+| `original_shape`, `original_source_size`, `original_rules`, `original_cost` | The same for the case as generated |
+| `baseline` | Each implementation's time and memory on a trivial case |
+| `lines` | Each implementation's line for the shrunk case; a line over 2,000 bytes as `{"cut": text}`, its first 2,000 bytes |
+| `case` | The shrunk case, as a case of a case file |
+
+The case as generated is not written, since it may be a mebibyte; `-case R:I`
+with the same seed and flags makes it again. The one-line summary names the
+file, the worst rule and the shrunk shape. `-replay` runs the case of a
+finding, as for the differential mode, and prints each implementation's time
+and peak memory (not net of the baseline).
 
 ## Replaying
 
@@ -343,12 +496,19 @@ GOWORK=off go test ./...
 
 The tests cover the printer (hand-made trees, 20,000 random trees read back by a
 small parser written from the grammar, and the spans of nodes), the comparer on
-canned lines, the reducer on a fake difference, that one seed gives one file,
-type text read and printed and the conformance of values (18.1), that every
-value set conforms, and the judge of the promise on canned lines.
+canned lines (`large`, `declare` codes and digests of long fields among them),
+the reducer on a fake difference, the reducer by sizes, that one seed gives
+one file, that every family of scaled shapes builds at both ends of its sizes
+within the source limit, type text read and printed and the conformance of
+values (18.1), that every value set conforms, the judge of the promise on
+canned lines, the rules of the cost mode on canned numbers, and the time and
+memory guards on a child that sleeps or takes memory.
 
 ## Campaign records
 
 - [CAMPAIGN.md](CAMPAIGN.md) — Pre-3.0 freeze differential and checker-soundness
   campaign (#703): 50,500 differential cases, 35,000 soundness programs
   (175,000 runs), full suite replay, and all 9 findings fixed.
+- [CAMPAIGN.md, cost campaign](CAMPAIGN.md#cost-campaign-755) — the first
+  cost-mode campaign (#755): 600 scaled cases, 37 findings, the join of record
+  types and the narrowing of large unions among them.

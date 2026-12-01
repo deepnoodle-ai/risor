@@ -59,6 +59,12 @@ func JudgeEntry(l *outcome.Line, nodes []ast.NodeSpan, entryCall bool, wantType 
 		return Verdict{}
 	}
 	v := Verdict{Clean: true}
+	if l.Phase == "" && l.Large {
+		// A value too large to write (suite/README.md) cannot be held to
+		// its type here; the run gave a value, which the promise allows.
+		v.Outcome = "large"
+		return v
+	}
 	if l.Phase == "" {
 		v.Outcome = "value"
 		tyText := l.Type

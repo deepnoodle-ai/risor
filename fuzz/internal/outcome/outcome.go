@@ -4,11 +4,14 @@ package outcome
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // Line is one line of an outcome command.
@@ -22,7 +25,10 @@ type Line struct {
 	HasPhase bool
 	Value    any
 	HasValue bool
-	Diags    []map[string]any
+	// Large is set when the line has "large": true: the run gave a value too
+	// large to write, and the line has no value (suite/README.md, item 4).
+	Large bool
+	Diags []map[string]any
 	// Description (package F1) and Analysis (package F2), when the
 	// implementation writes them; Has* is false when it does not.
 	Description, Analysis       any
@@ -35,6 +41,18 @@ type Line struct {
 	Fields map[string]any
 	Raw    string
 }
+
+// BigField is the size in bytes past which a field of a line is not
+// decoded. A value can be 64 MB, the most the default text limit lets an
+// outcome command write (03-host.md 3.2.4 item 2), and the sites and the
+// analysis of a large program take tens of megabytes as decoded values. Such
+// a field is kept as a digest of its text, with the spelling of its numbers
+// made the same, so 2 and 2.0 still agree; and the line's Raw is cut. The
+// diagnostics are always decoded.
+const BigField = 64 << 10
+
+// Big is the digest of a field longer than BigField.
+type Big string
 
 // nonPhaseKeys are top-level keys that identify valid outcome lines without a
 // phase field: render (F8), runner (F9), and successful tools cases (F12).
@@ -51,7 +69,17 @@ func Parse(raw string) (*Line, error) {
 		return nil, fmt.Errorf("text after the object")
 	}
 	l := &Line{Fields: make(map[string]any, len(m)), Raw: raw}
+	if len(raw) > BigField {
+		l.Raw = Cut(raw, 2000)
+	}
 	for k, v := range m {
+		if len(v) > BigField && k != "diagnostics" {
+			if !json.Valid(v) {
+				return nil, fmt.Errorf("%s: not valid JSON", k)
+			}
+			l.Fields[k] = bigDigest(v)
+			continue
+		}
 		var val any
 		if err := json.Unmarshal(v, &val); err != nil {
 			return nil, fmt.Errorf("%s: %w", k, err)
@@ -71,17 +99,20 @@ func Parse(raw string) (*Line, error) {
 	if _, ok := m["name"]; !ok {
 		return nil, fmt.Errorf("no name")
 	}
-	if v, ok := m["type"]; ok {
+	if v, ok := l.Fields["type"]; ok {
 		l.HasType = true
-		if err := json.Unmarshal(v, &l.Type); err != nil {
-			return nil, fmt.Errorf("type: %w", err)
+		switch t := v.(type) {
+		case string:
+			l.Type = t
+		case Big:
+			l.Type = string(t)
+		default:
+			return nil, fmt.Errorf("type: not a string")
 		}
 	}
-	if v, ok := m["sites"]; ok {
+	if v, ok := l.Fields["sites"]; ok {
 		l.HasSites = true
-		if err := json.Unmarshal(v, &l.Sites); err != nil {
-			return nil, fmt.Errorf("sites: %w", err)
-		}
+		l.Sites, _ = v.([]any)
 	}
 	var phase *string
 	if err := get("phase", &phase); err != nil {
@@ -104,26 +135,25 @@ func Parse(raw string) (*Line, error) {
 			return nil, fmt.Errorf("no phase")
 		}
 	}
-	if v, ok := m["value"]; ok {
+	if v, ok := l.Fields["value"]; ok {
 		l.HasValue = true
-		if err := json.Unmarshal(v, &l.Value); err != nil {
-			return nil, fmt.Errorf("value: %w", err)
+		l.Value = v
+	}
+	if v, ok := m["large"]; ok {
+		if err := json.Unmarshal(v, &l.Large); err != nil {
+			return nil, fmt.Errorf("large: %w", err)
 		}
 	}
 	if err := get("diagnostics", &l.Diags); err != nil {
 		return nil, fmt.Errorf("diagnostics: %w", err)
 	}
-	if v, ok := m["description"]; ok {
+	if v, ok := l.Fields["description"]; ok {
 		l.HasDescription = true
-		if err := json.Unmarshal(v, &l.Description); err != nil {
-			return nil, fmt.Errorf("description: %w", err)
-		}
+		l.Description = v
 	}
-	if v, ok := m["analysis"]; ok {
+	if v, ok := l.Fields["analysis"]; ok {
 		l.HasAnalysis = true
-		if err := json.Unmarshal(v, &l.Analysis); err != nil {
-			return nil, fmt.Errorf("analysis: %w", err)
-		}
+		l.Analysis = v
 	}
 	if err := get("steps", &l.Steps); err != nil {
 		return nil, err
@@ -132,6 +162,20 @@ func Parse(raw string) (*Line, error) {
 		return nil, err
 	}
 	return l, nil
+}
+
+// Cut gives a long line as a JSON object {"cut": text} that holds its first
+// n bytes, ending at a whole character; a line of n bytes or fewer is given
+// as it is.
+func Cut(raw string, n int) string {
+	if len(raw) <= n {
+		return raw
+	}
+	for n > 0 && !utf8.RuneStart(raw[n]) {
+		n--
+	}
+	j, _ := json.Marshal(map[string]string{"cut": raw[:n]})
+	return string(j)
 }
 
 // ParseAll reads the standard output of one run of a command.
@@ -174,9 +218,13 @@ func (l *Line) Code() string {
 	return c
 }
 
-// Kind names the outcome: "value", or the phase and the first code.
+// Kind names the outcome: "value", "large" for a value too large to write,
+// or the phase and the first code.
 func (l *Line) Kind() string {
 	if l.Phase == "" {
+		if l.Large {
+			return "large"
+		}
 		return "value"
 	}
 	return l.Phase + ":" + l.Code()
@@ -216,23 +264,30 @@ func Diff(a, b *Line) string {
 	if a.HasPhase != b.HasPhase || a.Phase != b.Phase {
 		return "phase"
 	}
+	if !sameField(a.Fields, b.Fields, "large") {
+		return "large"
+	}
 	if a.HasValue != b.HasValue || !Equal(a.Value, b.Value) {
 		return "value"
 	}
 	diagA, hasDiagsA := a.Fields["diagnostics"]
 	diagB, hasDiagsB := b.Fields["diagnostics"]
-	if hasDiagsA != hasDiagsB || (diagA == nil) != (diagB == nil) || len(a.Diags) != len(b.Diags) {
+	da, db := a.Diags, b.Diags
+	if a.Phase == "declare" && b.Phase == "declare" {
+		da, db = distinct(da), distinct(db)
+	}
+	if hasDiagsA != hasDiagsB || (diagA == nil) != (diagB == nil) || len(da) != len(db) {
 		return "diagnostics.count"
 	}
 	limit := a.IsLimit() || b.IsLimit()
-	for i := range a.Diags {
-		if d := diffDiag(a.Diags[i], b.Diags[i], limit); d != "" {
+	for i := range da {
+		if d := diffDiag(da[i], db[i], limit); d != "" {
 			return "diagnostics." + d
 		}
 	}
 	checked := map[string]bool{
 		"name": true, "description": true, "type": true, "sites": true,
-		"phase": true, "value": true, "diagnostics": true,
+		"phase": true, "value": true, "large": true, "diagnostics": true,
 		"steps": true, "units": true, "analysis": true,
 	}
 	for _, k := range canonicalExtraTopFields {
@@ -272,6 +327,28 @@ func Diff(a, b *Line) string {
 		}
 	}
 	return ""
+}
+
+// distinct gives the diagnostics of a declare failure with each repeat of
+// an equal diagnostic left out. For an environment with several bad types,
+// 03-host.md 3.3.4 allows one bad-type for each component or one for each
+// named type ("one or more"), so the count of one code is not compared.
+// The diagnostics are sorted by code, so the order of the rest is fixed.
+func distinct(ds []map[string]any) []map[string]any {
+	var out []map[string]any
+	for _, d := range ds {
+		dup := false
+		for _, e := range out {
+			if Equal(d, e) {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			out = append(out, d)
+		}
+	}
+	return out
 }
 
 func sameField(a, b map[string]any, k string) bool {
@@ -323,6 +400,9 @@ func diffDiag(a, b map[string]any, limit bool) string {
 // and 2.0 are equal, and so are 0 and -0; keys compare as sets.
 func Equal(a, b any) bool {
 	switch a := a.(type) {
+	case Big:
+		y, ok := b.(Big)
+		return ok && a == y
 	case nil:
 		return b == nil
 	case bool:
@@ -359,6 +439,51 @@ func Equal(a, b any) bool {
 		return true
 	}
 	return false
+}
+
+// bigDigest gives the digest of a long JSON text with each number written
+// as strconv writes the double it reads as, and no white space outside
+// strings.
+func bigDigest(s []byte) Big {
+	h := sha256.New()
+	var num []byte
+	inString := false
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		switch {
+		case inString:
+			h.Write(s[i : i+1])
+			if ch == '\\' && i+1 < len(s) {
+				i++
+				h.Write(s[i : i+1])
+			} else if ch == '"' {
+				inString = false
+			}
+		case ch == '"':
+			inString = true
+			h.Write(s[i : i+1])
+		case ch == '-' || ch >= '0' && ch <= '9':
+			j := i + 1
+			for j < len(s) && strings.IndexByte("0123456789.eE+-", s[j]) >= 0 {
+				j++
+			}
+			f, err := strconv.ParseFloat(string(s[i:j]), 64)
+			switch {
+			case err != nil:
+				num = append(num[:0], s[i:j]...)
+			case f == 0:
+				num = append(num[:0], '0')
+			default:
+				num = strconv.AppendFloat(num[:0], f, 'g', -1, 64)
+			}
+			h.Write(num)
+			i = j - 1
+		case ch == ' ' || ch == '\n' || ch == '\t' || ch == '\r':
+		default:
+			h.Write(s[i : i+1])
+		}
+	}
+	return Big(fmt.Sprintf("sha256:%x", h.Sum(nil)))
 }
 
 var noMethod = regexp.MustCompile(`has no method (\w+)$`)

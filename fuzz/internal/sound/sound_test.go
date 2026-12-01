@@ -37,6 +37,8 @@ func TestJudge(t *testing.T) {
 			`{"name":"a","type":"int | null","sites":[],"phase":null,"value":null,"steps":0,"units":0}`, 0, false},
 		{"a value that does not conform",
 			`{"name":"a","type":"int","sites":[],"phase":null,"value":1.5,"steps":0,"units":0}`, 4, true},
+		{"a value too large to write has no value to hold to its type",
+			`{"name":"a","type":"int[]","sites":[],"phase":null,"large":true,"steps":0,"units":0}`, 0, false},
 		{"a class that disagrees with the site",
 			`{"name":"a","type":"any","sites":[{"class":"dynamic","span":[1,1,1,4]}],"phase":"run","diagnostics":[{"code":"null-operand","span":[1,1,1,8],"class":"environment","message":"m"}],"steps":1,"units":0}`, 0, true},
 	}
