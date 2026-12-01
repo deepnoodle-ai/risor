@@ -5,7 +5,7 @@ import { basename, dirname, join } from "node:path";
 import { JsonError, isObject, readJson } from "./json.ts";
 import type { Json, JsonObject } from "./json.ts";
 import { parseType } from "../types/typetext.ts";
-import { MAX_DEPTH } from "../host/env.ts";
+import { COUNT_LIMITS, MAX_DEPTH } from "../host/env.ts";
 import { SOURCE_LIMIT } from "../syntax/source.ts";
 
 export type LineSpan = [number, number, number, number];
@@ -177,7 +177,7 @@ export interface Case {
   facts?: string[][];
   vars?: JsonObject;
   /** `source` is the source limit of the parse (03 3.6.1 item 5, 3.10.3). */
-  limits?: { steps?: number; allocation?: number; depth?: number; source?: number };
+  limits?: { steps?: number; allocation?: number; depth?: number; chain?: number; variants?: number; merges?: number; source?: number };
   precondition?: boolean;
   /** 03 3.10.3: library entries the environment removes (`len`, `string.repeat`). */
   removed?: string[];
@@ -423,6 +423,9 @@ function checkShared(o: JsonObject, where: string): void {
         if (!isInt(v, 0)) fail(`${where}: limits.${k} is not a whole number of 0 or more`);
       } else if (k === "depth") {
         if (!isInt(v, 1) || v > MAX_DEPTH) fail(`${where}: limits.depth is not from 1 to ${MAX_DEPTH}`);
+      } else if (k === "chain" || k === "variants" || k === "merges") {
+        const { min, max } = COUNT_LIMITS[k];
+        if (!isInt(v, min) || v > max) fail(`${where}: limits.${k} is not from ${min} to ${max}`);
       } else if (k === "source") {
         if (!isInt(v, 0) || v > SOURCE_LIMIT) fail(`${where}: limits.source is not from 0 to ${SOURCE_LIMIT}`);
       } else fail(`${where}: limits has a field ${k}`);

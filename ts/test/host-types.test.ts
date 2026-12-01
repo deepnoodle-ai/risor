@@ -36,7 +36,7 @@ describe("f01 5.3, 5.4: descriptions", () => {
     assert.equal(
       descriptionText(e1.describe()),
       '{"functions":{"geo.distance":"(a: T, b: T) => float where T: ordered","rate":"(code: string) => float !"},' +
-        '"limits":{"allocation":null,"depth":10,"steps":500},"opaque":{"Time":{"format":"(layout: string) => string"}},' +
+        '"limits":{"allocation":null,"chain":256,"depth":10,"merges":32,"steps":500,"variants":256},"opaque":{"Time":{"format":"(layout: string) => string"}},' +
         '"reject":["constant-condition","dynamic"],"removed":[],"variables":{"n":"int","order":"{id: int, note?: string, ...}","t":"Time | null"},"version":"3.0"}',
     );
   });
@@ -61,7 +61,7 @@ describe("f01 5.3, 5.4: descriptions", () => {
     assert.equal(declareCode(() => Env.fromDescription({ ...base, variables: { f: "int" }, functions: { f: "() => int" } })), "name-clash");
     assert.equal(declareCode(() => Env.fromDescription({ ...base, reject: ["nope"] })), "bad-class");
     assert.equal(declareCode(() => Env.fromDescription({ ...base, version: "9.9" })), "unsupported-version");
-    assert.equal(declareCode(() => Env.fromDescription({ ...base, limits: { steps: -1, allocation: null, depth: 200 } })), "bad-limit");
+    assert.equal(declareCode(() => Env.fromDescription({ ...base, limits: { ...base.limits, steps: -1, allocation: null } })), "bad-limit");
   });
   test("a value that is not a description is the binding's own error (5.4 item 2)", () => {
     const base = createEnv({}).describe();

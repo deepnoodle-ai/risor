@@ -25,6 +25,7 @@ import {
 } from "./type.ts";
 import type { Alts, Field, Fit, Rec, Type, Union } from "./type.ts";
 import { CATALOG } from "../generated/messages.ts";
+import { MAX_LINKS, overChain } from "../syntax/chains.ts";
 import { CheckStop, tick, tickNode, tickNow, ticks } from "./budget.ts";
 import type { StopTemplate } from "./budget.ts";
 
@@ -62,6 +63,12 @@ export interface CheckEnv {
   reject: ReadonlySet<string>;
   /** Package F14: the host facts someNotNull, each the list of its members (f14 2). */
   facts?: readonly (readonly string[])[];
+  /**
+   * The three counts of 20.9 (03 3.6.1): the most links of one chain, variants
+   * of one union a program makes, and merges of one map literal. Absent, the
+   * defaults: 256, 256 and 32.
+   */
+  counts?: { chain: number; variants: number; merges: number };
 }
 
 export interface Site {
@@ -341,6 +348,16 @@ export function check(program: A.Program, res: Resolution, env: CheckEnv, expect
   try {
     // 05 20.8 item 5: the first test is made before any node, so a deadline of zero fails every check.
     tick();
+    // 05 20.9: a chain past a host's lower limit is tested before any other rule of the check, and it is the
+    // only diagnostic: no site, and the program has no type. The parse applied 256 already.
+    const chain = env.counts?.chain ?? MAX_LINKS;
+    if (chain < MAX_LINKS) {
+      const n = overChain([program], chain);
+      if (n !== null) {
+        const d: Diagnostic = { phase: "check", code: "check-limit", span: sp(n.span), message: catalogMessage("check-limit", "chain", { limit: chain }) };
+        return { type: NEVER, sites: [], diagnostics: [d], dynamicSpans: new Set(), hostSpans: new Set(), valueSpans: new Set(), types: c.typesOf(), slotTypes: c.slotTypesOf(), entryTypes: c.entryTypesOf() };
+      }
+    }
     t = c.program(program, expected, entryExpected);
     // The result is made inside the stop's bounds, each loop tested, and the last test is made after it: a
     // stop that comes while it is made still fails the check (05 20.8 item 4).
@@ -920,7 +937,7 @@ class Checker {
           // the variants it takes are those of A and B, and Join makes no union (f05 2.6 item 5).
           const o = this.factTypes.get(other[0])!;
           const u = pastBound<Type | null>(() => unite(tf.type, o.type), () => null);
-          if (u !== null && (isAny(u) || u.union === undefined || u.union.variants.length <= VARIANT_LIMIT)) out.push(this.typeFact("=", tf.path, u, tf.field || o.field));
+          if (u !== null && (isAny(u) || u.union === undefined || u.union.variants.length <= (this.env.counts?.variants ?? VARIANT_LIMIT))) out.push(this.typeFact("=", tf.path, u, tf.field || o.field));
         }
         continue;
       }
@@ -1397,8 +1414,9 @@ class Checker {
     let merges = 0;
     for (const en of e.entries) if (en.kind === "Spread" || en.key.kind === "expr") merges++;
     ticks(e.entries.length);
-    if (merges > MERGE_LIMIT) {
-      this.say("check-limit", e.span, "merges");
+    const limit = this.env.counts?.merges ?? MERGE_LIMIT;
+    if (merges > limit) {
+      this.say("check-limit", e.span, "merges", { limit });
       return NEVER;
     }
     let r: Rec = { fields: new Map(), rest: NEVER };

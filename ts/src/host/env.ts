@@ -33,12 +33,25 @@ export interface Limits {
   steps: number | null; // null: off
   allocation: number | null;
   depth: number;
+  /** The links of one chain the check allows (03 3.6.1, 05 20.9): 1 to 256. */
+  chain: number;
+  /** The variants of one union in a program type (03 3.6.1, f05 2.6): 1 to 256. */
+  variants: number;
+  /** The spreads and computed keys of one map literal (03 3.6.1, 05 20.9): 0 to 32. */
+  merges: number;
 }
 
-export const DEFAULT_LIMITS: Limits = { steps: 1_000_000, allocation: 1_000_000, depth: 200 };
+export const DEFAULT_LIMITS: Limits = { steps: 1_000_000, allocation: 1_000_000, depth: 200, chain: 256, variants: 256, merges: 32 };
 
 /** The largest depth limit a host may set (03 3.6.1). */
 export const MAX_DEPTH = 400;
+
+/** The range a host may set for each of the three counts of 05 20.9 (03 3.6.1): the default is the most. */
+export const COUNT_LIMITS: Readonly<Record<"chain" | "variants" | "merges", { min: number; max: number }>> = {
+  chain: { min: 1, max: 256 },
+  variants: { min: 1, max: 256 },
+  merges: { min: 0, max: 32 },
+};
 
 /**
  * The names a signature's type text is read against: the opaque type names
@@ -200,6 +213,11 @@ export function declare(d: Declarations, library: ReadonlySet<string>): DeclareR
     if (k === "depth") {
       if (typeof v !== "number" || !Number.isSafeInteger(v) || v < 1 || v > MAX_DEPTH) {
         errs.push(diag("bad-limit", `the depth limit must be a whole number from 1 to ${MAX_DEPTH}`));
+      }
+    } else if (k === "chain" || k === "variants" || k === "merges") {
+      const { min, max } = COUNT_LIMITS[k];
+      if (typeof v !== "number" || !Number.isSafeInteger(v) || v < min || v > max) {
+        errs.push(diag("bad-limit", `the ${k} limit must be a whole number from ${min} to ${max}`));
       }
     } else if (v !== null && (typeof v !== "number" || !Number.isSafeInteger(v) || v < 0)) {
       errs.push(diag("bad-limit", `the ${k} limit must be a whole number of 0 or more, or off`));

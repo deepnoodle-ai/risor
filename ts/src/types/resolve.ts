@@ -3,7 +3,7 @@
 
 import type { Span } from "../syntax/source.ts";
 import type { TypeNode } from "./typetext.ts";
-import { depth, findTag, fromNode, isAny, PairLimit, SIZE_LIMIT, typeSize, TypeError as RuleError, unionParts, variantsOf, variantsOver } from "./type.ts";
+import { depth, findTag, fromNode, isAny, PairLimit, SIZE_LIMIT, typeSize, TypeError as RuleError, unionParts, VARIANT_LIMIT, variantsOf, variantsOver } from "./type.ts";
 import type { FromContext, Type } from "./type.ts";
 
 /** The type names of an environment: opaque types and named types (f04 3.3). */
@@ -46,11 +46,11 @@ export function undefinedNames(node: TypeNode, spans: ReadonlyMap<TypeNode, Span
 }
 
 /** Resolve a program type; the diagnostics of f04 6.1, in source order. */
-export function resolveProgramType(node: TypeNode, typeSpan: Span, spans: ReadonlyMap<TypeNode, Span>, names: TypeNames): Resolved {
+export function resolveProgramType(node: TypeNode, typeSpan: Span, spans: ReadonlyMap<TypeNode, Span>, names: TypeNames, variants: number = VARIANT_LIMIT): Resolved {
   // 1. Names.
   const undef = undefinedNames(node, spans, (n) => names.opaque.has(n) || names.named.has(n));
   if (undef.length > 0) return { ok: false, diagnostics: undef };
-  return resolveText(node, typeSpan, spans, { opaque: names.opaque, named: names.named });
+  return resolveText(node, typeSpan, spans, { opaque: names.opaque, named: names.named }, variants);
 }
 
 /**
@@ -58,7 +58,7 @@ export function resolveProgramType(node: TypeNode, typeSpan: Span, spans: Readon
  * records, then depth and size. A computation past the bound of f17 12.5
  * item 7 is `check-limit`, template `pairs`, on the program type.
  */
-export function resolveText(node: TypeNode, typeSpan: Span, spans: ReadonlyMap<TypeNode, Span>, ctx: FromContext): Resolved {
+export function resolveText(node: TypeNode, typeSpan: Span, spans: ReadonlyMap<TypeNode, Span>, ctx: FromContext, variants: number = VARIANT_LIMIT): Resolved {
   try {
     // 2. Records (f05 3.2): each Type from the innermost out; one that holds an error is not tested again.
     const unions: TypeDiag[] = [];
@@ -94,7 +94,7 @@ export function resolveText(node: TypeNode, typeSpan: Span, spans: ReadonlyMap<T
     // item 4). A reference has depth 0 and size 1 (f17 12.6).
     const t = fromNode(node, ctx);
     if (depth(t, 70) > 64) return { ok: false, diagnostics: [{ code: "check-limit", span: typeSpan, template: "depth", params: {} }] };
-    if (variantsOver(t)) return { ok: false, diagnostics: [{ code: "check-limit", span: typeSpan, template: "variants", params: {} }] };
+    if (variantsOver(t, variants)) return { ok: false, diagnostics: [{ code: "check-limit", span: typeSpan, template: "variants", params: { limit: variants } }] };
     if (typeSize(t) > SIZE_LIMIT) return { ok: false, diagnostics: [{ code: "check-limit", span: typeSpan, template: "size", params: {} }] };
     return { ok: true, type: t };
   } catch (e) {

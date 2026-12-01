@@ -49,7 +49,7 @@ const NO_SPANS: ReadonlyMap<TypeNode, Span> = new Map();
  * i's text names (12.2 item 1): its index, -1 for a type of `outer`, or null
  * for a name that names nothing.
  */
-export function resolveList(items: readonly ListItem[], lookup: (name: string, at: number) => number | null, outer: { opaque: ReadonlySet<string>; named: ReadonlyMap<string, Type> }): ListResult {
+export function resolveList(items: readonly ListItem[], lookup: (name: string, at: number) => number | null, outer: { opaque: ReadonlySet<string>; named: ReadonlyMap<string, Type> }, variants?: number): ListResult {
   const n = items.length;
   const uses: Use[][] = items.map((it, i) => (it.node === undefined ? [] : usesOf(it.node, (name) => lookup(name, i))));
   const edges = uses.map((us) => us.filter((u) => u.j !== null && u.j >= 0).map((u) => u.j!));
@@ -85,7 +85,7 @@ export function resolveList(items: readonly ListItem[], lookup: (name: string, a
         return refs[j]!.def;
       },
     };
-    return resolveText(items[i].node!, items[i].typeSpan ?? NO_SPAN, items[i].spans ?? NO_SPANS, ctx);
+    return resolveText(items[i].node!, items[i].typeSpan ?? NO_SPAN, items[i].spans ?? NO_SPANS, ctx, variants);
   };
 
   for (const comp of components(n, edges)) {

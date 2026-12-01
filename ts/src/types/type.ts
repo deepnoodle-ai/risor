@@ -2123,44 +2123,52 @@ function depth0(t: Alts, limit: number): number {
 /** The most variants of one tagged union (f05 2.6 item 3). */
 export const VARIANT_LIMIT = 256;
 
-const variantsOverMemo = new WeakMap<object, boolean>();
+/** For each limit of variants, whether a type or record is over it. */
+const variantsOverMemos = new Map<number, WeakMap<object, boolean>>();
 
 /**
- * Whether a tagged union in t, at any depth, has more than 256 variants
- * (f05 2.6 item 3). Each union is counted alone. A reference is not followed:
+ * Whether a tagged union in t, at any depth, has more than `limit` variants
+ * (f05 2.6 item 3): 256 by default, or a host's lower limit for a program
+ * type (03 3.6.1). Each union is counted alone. A reference is not followed:
  * its definition is tested where it is declared. Tested after the depth, so
  * the walk is at most 65 levels deep.
  */
-export function variantsOver(t: Type): boolean {
+export function variantsOver(t: Type, limit: number = VARIANT_LIMIT): boolean {
+  let memo = variantsOverMemos.get(limit);
+  if (memo === undefined) variantsOverMemos.set(limit, (memo = new WeakMap()));
+  return typeOver(t, limit, memo);
+}
+
+function typeOver(t: Type, limit: number, memo: WeakMap<object, boolean>): boolean {
   if (isAny(t) || (t.list === undefined && t.map === undefined)) return false;
-  const m = variantsOverMemo.get(t);
+  const m = memo.get(t);
   if (m !== undefined) return m;
   let out = false;
-  if (t.list !== undefined) out = variantsOver(t.list);
+  if (t.list !== undefined) out = typeOver(t.list, limit, memo);
   if (!out && t.union !== undefined) {
-    out = t.union.variants.length > VARIANT_LIMIT;
+    out = t.union.variants.length > limit;
     for (const v of t.union.variants) {
       if (out) break;
       tick();
-      out = recVariantsOver(v);
+      out = recOver(v, limit, memo);
     }
-  } else if (!out && t.map !== undefined) out = recVariantsOver(t.map);
-  variantsOverMemo.set(t, out);
+  } else if (!out && t.map !== undefined) out = recOver(t.map, limit, memo);
+  memo.set(t, out);
   return out;
 }
 
-function recVariantsOver(r: Rec): boolean {
-  const m = variantsOverMemo.get(r);
+function recOver(r: Rec, limit: number, memo: WeakMap<object, boolean>): boolean {
+  const m = memo.get(r);
   if (m !== undefined) return m;
-  let out = variantsOver(r.rest);
+  let out = typeOver(r.rest, limit, memo);
   if (!out) for (const f of r.fields.values()) {
     tick();
-    if (variantsOver(f.type)) {
+    if (typeOver(f.type, limit, memo)) {
       out = true;
       break;
     }
   }
-  variantsOverMemo.set(r, out);
+  memo.set(r, out);
   return out;
 }
 
