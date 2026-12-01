@@ -225,12 +225,7 @@ pub(crate) fn opaque_names(t: &Ty, out: &mut BTreeSet<String>, seen: &mut BTreeS
                 stack.push(e.as_ref().clone());
             }
         }
-        let recs: Vec<&crate::check::ty::Rec> = match (&t.variants, &t.map) {
-            (Some(vs), _) => vs.iter().collect(),
-            (None, Some(r)) => vec![r.as_ref()],
-            (None, None) => Vec::new(),
-        };
-        for r in recs {
+        for r in t.variants() {
             if seen.insert(r as *const crate::check::ty::Rec as usize) {
                 stack.push(r.rest.clone());
                 stack.extend(r.fields.values().map(|f| f.ty.clone()));

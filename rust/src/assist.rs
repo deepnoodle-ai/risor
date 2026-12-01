@@ -1260,9 +1260,9 @@ fn strings_at(env: &Env, parsed: &Expr, expected: &Want, span: Range, q: char) -
         match &t.str {
             Some(Strs::Lits(set)) => set
                 .iter()
-                .filter(|s| !skip.contains(s))
+                .filter(|s| !skip.iter().any(|k| k == s))
                 .map(|s| Candidate {
-                    label: s.clone(),
+                    label: s.to_string(),
                     kind: "literal",
                     detail: None,
                     insert: escape(s, q),
