@@ -107,11 +107,97 @@ func newUnion(recs []*Record) (*Union, bool) {
 // flatOf is flat(U) (2.3): the Join of the variants as records, folded from
 // the left, each Join of the fold a computation of its own (F17 12.5).
 func flatOf(vs []*Record) *Record {
+	if r, ok := flatPlain(vs); ok {
+		return r
+	}
 	r := vs[0]
 	for _, v := range vs[1:] {
 		r = joinRec(r, v)
 	}
 	return r
+}
+
+// flatPlain is the fold of flatOf, key by key, for exact records with no
+// fill and no reference at any depth, when there are two or more. Then a
+// step of the fold joins the types of each key apart: a key in both has the
+// Join of its two types and is optional when either is; a key in one only
+// keeps its type and is optional; the rest is the second's never; and no
+// step is closable. With no reference no Join enters a pair, so each Join
+// is the same in any computation. The Joins of a key whose types are all
+// literal sets are one union of sets: a fold of Joins of literal sets gives
+// the set of all their strings once its two sides are two types. Then a
+// union of N variants told apart by a key of literal sets costs N log N,
+// not a set of each size from 1 to N.
+func flatPlain(vs []*Record) (*Record, bool) {
+	if len(vs) < 2 {
+		return nil, false
+	}
+	for _, v := range vs {
+		if !v.Rest.IsNever() || v.Closable {
+			return nil, false
+		}
+		for _, f := range v.Fields {
+			if f.Fill != nil || hasDeepRefs(f.Type) {
+				return nil, false
+			}
+		}
+	}
+	type acc struct {
+		t    *Type
+		lits []string // when set, the strings of the Join so far, unsorted
+		n    int      // the variants that have the key
+		opt  bool
+	}
+	keys := map[string]*acc{}
+	var order []string
+	lit := func(t *Type) bool { return litOnly(t) && len(t.lits) > 0 }
+	for _, v := range vs {
+		for _, f := range v.Fields {
+			a := keys[f.Key]
+			if a == nil {
+				keys[f.Key] = &acc{t: f.Type, n: 1, opt: f.Optional}
+				order = append(order, f.Key)
+				continue
+			}
+			a.n++
+			a.opt = a.opt || f.Optional
+			switch {
+			case a.lits != nil && lit(f.Type):
+				a.lits = append(a.lits, f.Type.lits...)
+			case a.lits != nil:
+				a.t = Join(&Type{str: strLits, lits: sortedSet(a.lits)}, f.Type)
+				a.lits = nil
+			case a.t != f.Type && lit(a.t) && lit(f.Type):
+				// Two types, so the Join is a new set, not either one.
+				a.lits = append(append([]string(nil), a.t.lits...), f.Type.lits...)
+			default:
+				a.t = Join(a.t, f.Type)
+			}
+		}
+	}
+	sort.Strings(order)
+	fs := make([]Field, len(order))
+	for i, k := range order {
+		a := keys[k]
+		t := a.t
+		if a.lits != nil {
+			t = &Type{str: strLits, lits: sortedSet(a.lits)}
+		}
+		fs[i] = Field{Key: k, Type: t, Optional: a.opt || a.n < len(vs)}
+	}
+	return &Record{Fields: fs, Rest: vs[len(vs)-1].Rest}, true
+}
+
+// sortedSet sorts strings and drops repeats, in place.
+func sortedSet(ss []string) []string {
+	sort.Strings(ss)
+	out := ss[:0]
+	for _, s := range ss {
+		if len(out) == 0 || s != out[len(out)-1] {
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 // MapOfVariants is "the type of V" (4.5 item 2) for records that form a
@@ -247,7 +333,17 @@ func uniteMap(j, a, b *Type) *Type {
 		return j
 	}
 	var vs []*Record
-	for _, v := range append(append([]*Record(nil), variants(a)...), variants(b)...) {
+	todo := append(append([]*Record(nil), variants(a)...), variants(b)...)
+	if !hasDeepRefs(a) {
+		// a's own variants are not the same as one another: a union's tag
+		// sets are disjoint, and a record is one variant. With no reference
+		// in them, a test of two of them enters no pair and cannot pass the
+		// bound, so it is false, and is not made. Then a chain of Unites
+		// that adds one variant at a time tests each new one only.
+		vs = append(vs, variants(a)...)
+		todo = todo[len(vs):]
+	}
+	for _, v := range todo {
 		dup := false
 		for _, w := range vs {
 			if sameRec(v, w) {

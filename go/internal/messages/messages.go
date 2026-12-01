@@ -177,6 +177,11 @@ func find(ps []Param, name string) Param {
 	return Param{Name: name, Text: "?"}
 }
 
+// CutRead is how many code points of a parameter's text decide its cut: a
+// text of more than 64 shows its first 61 and "...", so its first 65 code
+// points give the same cut as the whole text.
+const CutRead = 65
+
 // render renders a parameter by its kind (03-host.md 3.8.3), cut at 64
 // code points.
 func render(kind string, p Param) string {

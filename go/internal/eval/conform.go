@@ -72,7 +72,8 @@ func (f *cfail) params() []messages.Param {
 		if f.number {
 			found = messages.Word("found", "number")
 		}
-		return []messages.Param{messages.Word("expected", f.expected.String()), found}
+		// The message cuts the type: only its start is printed.
+		return []messages.Param{messages.Word("expected", types.CutText(f.expected)), found}
 	}
 	return []messages.Param{messages.Val("key", f.key)}
 }

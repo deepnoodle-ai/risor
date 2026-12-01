@@ -51,7 +51,7 @@ loop:
 	// A path matters only where a fact is in force (10.4).
 	var p path
 	isPath := false
-	if len(fs) > 0 {
+	if fs != nil {
 		p, isPath = c.pathOf(x)
 	}
 	// The last step of a coalesced read under ?? reads a record by the
@@ -97,7 +97,7 @@ loop:
 			}
 			cur = c.readKey(cur, s.Name, s.NameSpan, rs, keyOptional, isPath && fs.covers(p))
 			if isPath {
-				cur = fs.apply(cur, p)
+				cur = fs.apply(cur, false, p)
 			}
 		case *syntax.Index:
 			idx := c.synth(s.Index, fs)
@@ -107,7 +107,7 @@ loop:
 				}
 				cur = c.readKey(cur, str.Value, s.Index.Span(), rs, keyOptional, isPath && fs.covers(p))
 				if isPath { // a fact applies to a path only (10.4)
-					cur = fs.apply(cur, p)
+					cur = fs.apply(cur, false, p)
 				}
 			} else {
 				isPath = false
@@ -1085,10 +1085,7 @@ func (c *checker) narrowed(l *syntax.Lambda, q *types.Type) *types.Type {
 		t = q
 	}
 	tf, _ := c.factsOf(l.Body)
-	if tf.covers(path{root: slot}) {
-		t = types.Nonnull(t)
-	}
-	return tf.apply(t, path{root: slot}) // F4 6.5
+	return tf.apply(t, tf.covers(path{root: slot}), path{root: slot}) // F4 6.5
 }
 
 type formKind uint8

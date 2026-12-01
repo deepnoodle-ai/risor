@@ -6,7 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"runtime"
+	"runtime/metrics"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -559,4 +563,121 @@ func TestAdversarialTypedStringEquality(t *testing.T) {
 	assert.Equal(t, v, any([]any{0.0, 2000.0}))
 	t.Logf("typed ==: %v", d)
 	assert.True(t, d < 250*time.Millisecond)
+}
+
+// Issue #752: no limit applies to a check, so the checker's own cost must
+// not grow much faster than the source. Each program below took from 6 s to
+// over 30 s, or from 500 MB to 1.1 GB, to check on an M-series Mac before;
+// each now takes milliseconds to a few hundred, and tens of megabytes. The
+// bounds are loose so that a loaded machine does not fail them. checkCost
+// gives the time and the peak growth of the heap while f runs.
+func checkCost(f func()) (time.Duration, uint64) {
+	runtime.GC()
+	s := []metrics.Sample{{Name: "/memory/classes/heap/objects:bytes"}}
+	metrics.Read(s)
+	base := s[0].Value.Uint64()
+	var peak atomic.Uint64
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		s := []metrics.Sample{{Name: "/memory/classes/heap/objects:bytes"}}
+		for {
+			metrics.Read(s)
+			if v := s[0].Value.Uint64(); v > base && v-base > peak.Load() {
+				peak.Store(v - base)
+			}
+			select {
+			case <-done:
+				return
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+	}()
+	t0 := time.Now()
+	f()
+	d := time.Since(t0)
+	close(done)
+	wg.Wait()
+	return d, peak.Load()
+}
+
+func TestAdversarialCheckCost(t *testing.T) {
+	gen := func(n int, f func(i int) string, sep string) string {
+		parts := make([]string, n)
+		for i := range parts {
+			parts[i] = f(i)
+		}
+		return strings.Join(parts, sep)
+	}
+	dag := func(leaf string, n int) string {
+		var b strings.Builder
+		fmt.Fprintf(&b, "const a0 = {l: %s, r: %s}; ", leaf, leaf)
+		for k := 1; k <= n; k++ {
+			fmt.Fprintf(&b, "const a%d = {l: a%d, r: a%d}; ", k, k-1, k-1)
+		}
+		return b.String()
+	}
+	union := func(n int) string {
+		return "type Un = " + gen(n, func(i int) string { return fmt.Sprintf(`{k: "a%d", v: int}`, i) }, " | ") + "; const u = x as Un; "
+	}
+	members := gen(2000, func(i int) string { return fmt.Sprintf("v%d", i) }, ",")
+	factDecls := []risor.Decl{risor.SomeNotNull(strings.Split(members, ",")...)}
+	for _, m := range strings.Split(members, ",") {
+		factDecls = append(factDecls, risor.Var(m, "int | null"))
+	}
+	for _, tc := range []struct {
+		name  string
+		decls []risor.Decl
+		src   string
+		hover bool // hover at the start, which keeps the types of nodes
+	}{
+		// The facts of a left spine of && and || were gathered again at
+		// each step: 28 s for 2,000 terms.
+		{"and chain", []risor.Decl{risor.Var("c", "bool")}, "c" + strings.Repeat("&&c", 2000), false},
+		{"or and chain", []risor.Decl{risor.Var("c", "bool")}, "c" + strings.Repeat("&&c||c", 1000), false},
+		// Each test of a path searched every fact: 21 s.
+		{"not-null and chain", []risor.Decl{risor.Var("m", "any")}, gen(2000, func(i int) string { return fmt.Sprintf("m.a%d!=null", i) }, "&&"), false},
+		// Each read of a narrowed path replayed every fact, and each
+		// union of the || was made from all variants: over 30 s.
+		{"or of is", []risor.Decl{risor.Var("v", "any")}, "if (" + gen(500, func(i int) string { return fmt.Sprintf(`v is {tag: "t%d"}`, i) }, " || ") + ") { v.tag } else { 2 }", false},
+		{"match of a tag", []risor.Decl{risor.Var("x", "any")}, union(200) + "match u.k {" + gen(200, func(i int) string { return fmt.Sprintf(`"a%d" => u.v`, i) }, ", ") + "}", false},
+		{"else-if of a tag", []risor.Decl{risor.Var("x", "any")}, union(300) + gen(300, func(i int) string { return fmt.Sprintf(`if (u.k == "a%d") { u.v } else `, i) }, "") + "{ 0 }", false},
+		// The duplicate arms were found by comparing each pair: 12 s.
+		{"match of strings", []risor.Decl{risor.Var("x", "string")}, "match x {" + gen(32000, func(i int) string { return fmt.Sprintf(`"a%d"=>1,`, i) }, "") + "_=>0}", false},
+		// The record was copied and sorted for each key: over 30 s.
+		{"map literal", nil, "{" + gen(32000, func(i int) string { return fmt.Sprintf("a%d:1", i) }, ",") + "}", false},
+		{"map of spreads", nil, "{" + gen(16000, func(i int) string { return fmt.Sprintf("...{a%d: 1}", i) }, ",") + "}", false},
+		// Each diagnostic copied the whole text of its span: 21 s.
+		{"is any chain", []risor.Decl{risor.Var("x", "any")}, "x" + strings.Repeat(" is any", 32000), false},
+		// A ?? over the members of a host fact read the whole fact: 19 s.
+		{"?? over a host fact", factDecls, strings.ReplaceAll(members, ",", " ?? "), false},
+		// The whole type was printed before the message cut it: 1.1 GB.
+		{"diagnostic of a large type", nil, `const a0 = {l: "` + strings.Repeat("x", 65536) + `", r: 1}; ` + dag("a0", 12)[len("const a0 = {l: a0, r: a0}; "):] + "a12 + 1", false},
+		// Join kept no memo, so a shared type was expanded: 503 MB.
+		{"join of shared types", []risor.Decl{risor.Var("c", "bool")}, dag("1", 13) + strings.ReplaceAll(dag(`"s"`, 13), "const a", "const b") + gen(50, func(i int) string { return fmt.Sprintf("const j%d = c ? a13 : b13; ", i) }, "") + "1", false},
+		// Each node of a ?? chain of literals kept its type: 1 GB.
+		{"?? chain of literals", []risor.Decl{risor.Var("x", `"q" | null`)}, "x" + gen(8000, func(i int) string { return fmt.Sprintf(` ?? "a%d"`, i) }, ""), false},
+		{"hover on a ?? chain of literals", []risor.Decl{risor.Var("x", `"q" | null`)}, "x" + gen(8000, func(i int) string { return fmt.Sprintf(` ?? "a%d"`, i) }, ""), true},
+	} {
+		env, err := risor.NewEnv(tc.decls...)
+		assert.NoError(t, err, tc.name)
+		var code string
+		d, peak := checkCost(func() {
+			if tc.hover {
+				h := env.Hover(tc.src, risor.Pos{Line: 1, Column: 1})
+				assert.True(t, h != nil, tc.name)
+				return
+			}
+			x, err := risor.Parse(tc.src)
+			assert.NoError(t, err, tc.name)
+			if _, err := env.Check(x); err != nil {
+				code = risorErrCode(t, err)
+			}
+		})
+		t.Logf("%s: %v, %d MB, %q", tc.name, d, peak>>20, code)
+		assert.True(t, d < 5*time.Second, tc.name)
+		assert.True(t, peak < 300<<20, tc.name)
+	}
 }

@@ -33,7 +33,7 @@ func (c *checker) nullFacts(p path) facts {
 		return nil
 	}
 	if v, ok := memberVar(p); ok && c.isMember(v) {
-		return facts{{p: p, kind: factNull}}
+		return mkFacts(fact{p: p, kind: factNull})
 	}
 	return nil
 }
@@ -59,8 +59,28 @@ func (c *checker) nullOf(n syntax.Node) facts {
 
 // someNotNull is the effect of 5.1: some host fact that has variable v as
 // a member has every other member under null in the facts in force.
+//
+// A fact with more other members than the facts in force have null paths
+// cannot have them all under null, and is not scanned; nor is the rest of a
+// fact once one other member is not under null. So a chain of ?? over the
+// members of one large fact reads each member once, not the whole fact.
 func (c *checker) someNotNull(v int, fs facts) bool {
-	for _, f := range c.env.Facts {
+	if c.factSizes == nil {
+		c.factSizes = make([]int, len(c.env.Facts))
+		for i, f := range c.env.Facts {
+			seen := map[int]bool{}
+			for _, m := range f {
+				seen[m] = true
+			}
+			c.factSizes[i] = len(seen)
+		}
+	}
+	nulls := fs.nullCount()
+	for i, f := range c.env.Facts {
+		// The other members are the distinct members less v, when v is one.
+		if nulls < c.factSizes[i]-1 {
+			continue
+		}
 		has, all := false, true
 		for _, m := range f {
 			if m == v {
@@ -69,19 +89,10 @@ func (c *checker) someNotNull(v int, fs facts) bool {
 			}
 			if !fs.isNull(path{root: -1 - m}) {
 				all = false
+				break
 			}
 		}
 		if has && all {
-			return true
-		}
-	}
-	return false
-}
-
-// isNull reports whether null(p) is in force.
-func (f facts) isNull(p path) bool {
-	for _, q := range f {
-		if q.kind == factNull && q.p.equal(p) {
 			return true
 		}
 	}
