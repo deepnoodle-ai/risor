@@ -541,3 +541,82 @@ describe("adversarial: one step of work for a long string or a large host map", 
     assert.deepEqual(env.compile(parse("[len(ho), len(hm), ho == hm]")).run({ ho, hm }), [n, n, true]);
   });
 });
+
+// Issue #752: no limit applies to a check, so its work must not grow faster
+// than the source. Each program below took seconds, or gigabytes, to check
+// before; the fixed checker needs a small part of each bound.
+describe("adversarial: the cost of a check", () => {
+  function timed<T>(fn: () => T): [T, number] {
+    const t0 = performance.now();
+    const v = fn();
+    return [v, performance.now() - t0];
+  }
+
+  /** The type text of a checked program, or the code and message of its first diagnostic. */
+  function check(varRecord: string, src: string): string {
+    try {
+      return String(createEnv({ varRecord }).compile(parse(src)).checkResult!.type);
+    } catch (e) {
+      if (e instanceof RisorError) return `${e.diagnostics[0].code}: ${e.diagnostics[0].message}`;
+      throw e;
+    }
+  }
+
+  function within(varRecord: string, src: string, want: string, ms: number, what: string): void {
+    const [got, took] = timed(() => check(varRecord, src));
+    assert.equal(got, want, what);
+    assert.ok(took < ms, `${what} took ${took} ms`);
+  }
+
+  const ands = (n: number, f: (i: number) => string, op: string) => Array.from({ length: n }, (_, i) => f(i)).join(op);
+  const union = (n: number, more = (_: number) => "") => "type Un = " + ands(n, (i) => `{k: "a${i}", v: int${more(i)}}`, " | ") + "; const u = x as Un; ";
+
+  test("a type in a message is written only as far as the cut", () => {
+    // A record of 2^12 copies of a 64 KB string. Before: each message wrote the
+    // whole type first; 3 to 8 s and 2 GB, then a RangeError or no memory.
+    const dag = `const a0 = {l: "${"x".repeat(65_536)}", r: 1}; ` + ands(12, (i) => `const a${i + 1} = {l: a${i}, r: a${i}};`, " ") + " ";
+    const cut = "{l: {l: {l: {l: {l: {l: {l: {l: {l: {l: {l: {l: {l: \"xxxxxxxx...";
+    within("{}", dag + "a12 + 1", `kind: + cannot take a value of type ${cut}`, 2_000, "kind");
+    within("{}", dag + "a12 == 1", `never-equal: a value of type ${cut} is never equal to a value of type int`, 2_000, "never-equal");
+    within("{c: bool}", dag + "const b = c ? a12 : {q: 1}; b.q",
+      `maybe-absent: field "q" may be absent from {l?: {l: {l: {l: {l: {l: {l: {l: {l: {l: {l: {l: {l: "xxxxxxx...: read it with ?., add ?? and a default, or test for it first`,
+      2_000, "maybe-absent");
+    // Each test that is always true quoted the whole operand before it was cut. Before: 8 s.
+    const [got, took] = timed(() => check("{x: any}", "x" + " is any".repeat(10_000)));
+    assert.match(got, /^always-truthy: /);
+    assert.ok(took < 2_000, `is any chain took ${took} ms`);
+  });
+
+  test("the facts of a long condition are gathered once", () => {
+    const cases: [string, string, string, string][] = [
+      // Before: 9 s, over 30 s and 12 s.
+      ["{m: any}", ands(8_000, (i) => `m.a${i} != null`, " && "), "bool", "!= null chain"],
+      ["{m: any}", "if (" + ands(16_000, (i) => `m.a${i} == null`, " || ") + ") { 1 } else { m.a0 }", "any", "== null chain"],
+      ["{m: any}", ands(8_000, (i) => `m.a${i} is string`, " && ") + " && [m.a0, m.a7999] != null", "bool", "is chain"],
+      // A union of tagged records narrowed in each arm. Before: 4 to 27 s each.
+      ["{x: any}", union(300) + "match u.k {" + ands(300, (i) => `"a${i}" => u.v`, ", ") + "}", "int", "match on a tag"],
+      ["{x: any}", union(300, (i) => `, f${i}: int`) + "match u.k {" + ands(300, (i) => `"a${i}" => u.f${i}`, ", ") + "}", "int", "match on a tag, a field each"],
+      ["{x: any}", union(150) + ands(150, (i) => `if (u.k == "a${i}") { u.v } else `, "") + "{ 0 }", "int", "else if on a tag"],
+      ["{x: any}", union(300) + "if (" + ands(300, (i) => `u.k == "a${i}"`, " || ") + ") { u.v } else { 0 }", "int", "|| on a tag"],
+      ["{v: any}", "if (" + ands(1_000, (i) => `v is {tag: "t${i}"}`, " || ") + ") { 1 } else { 2 }", "int", "|| of is"],
+    ];
+    for (const [vars, src, want, what] of cases) within(vars, src, want, 3_000, what);
+  });
+
+  test("a chain of string literals shares them from node to node", () => {
+    const lits = (n: number) => Array.from({ length: n }, (_, i) => `"a${i}"`);
+    // Before: 1.3 s and 1 GB, each node a copy of the literals before it.
+    within("{x: \"q\" | null}", "x ?? " + lits(8_000).join(" ?? "), [...lits(8_000), '"q"'].sort().join(" | "), 2_000, "?? chain");
+    // Before: 14 s and 1.4 GB, each message after the first printing a copy.
+    const [got, took] = timed(() => check("{x: \"q\" | null}", "x || " + lits(8_000).join(" || ")));
+    assert.match(got, /^always-truthy: /);
+    assert.ok(took < 2_000, `|| chain took ${took} ms`);
+  });
+
+  test("a map literal of many spreads does not copy its fields at each", () => {
+    // Before: 10 s.
+    const n = 16_000;
+    const src = "len({" + Array.from({ length: n }, (_, i) => `...m, a${i}: 1`).join(", ") + "})";
+    within("{m: {z: int}}", src, "int", 2_000, "spreads");
+  });
+});

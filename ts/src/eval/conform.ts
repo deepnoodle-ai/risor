@@ -4,7 +4,7 @@
 // the depth count) and by the conformance function (f04 7.3: the same steps,
 // counted against a step limit of its own).
 
-import { isAny, isNever, printType, tagSetOf, unfold } from "../types/type.ts";
+import { isAny, isNever, printCut, tagSetOf, unfold } from "../types/type.ts";
 import type { Alts, Rec, Type, Union } from "../types/type.ts";
 import { ABSENT, BAD_NUMBER, Classifier, compareText, mapGet, mapKeys, readHost, size, div64, wellFormed } from "../value/value.ts";
 
@@ -71,7 +71,7 @@ export interface WalkCtx {
 /** The type printed by structure, only when a message is built (f04 4.4). */
 function printed(t: Type): { toString(): string } {
   let s: string | null = null;
-  return { toString: () => (s ??= printType(t)) };
+  return { toString: () => (s ??= printCut(t)) };
 }
 
 const sortedKeys = new WeakMap<Rec, string[]>();
