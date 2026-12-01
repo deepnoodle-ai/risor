@@ -2,6 +2,8 @@
 // order, numbers in the rendering of 01 6.3, an opaque value written as a case
 // file writes it. Used by the report (f09 6) and by update mode (f09 4.5).
 
+import { boundedJson, jsonFits, maxWeight } from "../value/bounded.ts";
+import type { JsonHooks } from "../value/bounded.ts";
 import { numberToText } from "../value/number.ts";
 import { BAD_NUMBER, Classifier, compareText, jsonString, mapGet, mapKeys, readHost } from "../value/value.ts";
 import type { Json } from "./json.ts";
@@ -49,10 +51,53 @@ export function valueForm(v: unknown, cls: Classifier, opaqueOf: (x: unknown) =>
   }
 }
 
-/** A value of the language as case-file data, or null when it holds a map keyed `$opaque` (f09 4.3). */
+/** The words a report writes for a value too large to write (f09 6.2 item 4). */
+export const TOO_LARGE = "a value too large to write";
+
+/**
+ * Lists and maps nested this deep in a value are written `null` by the bounded
+ * forms, as the line of the `outcome` command writes them: their writer's
+ * recursion stays within the host stack.
+ */
+const FORM_DEPTH = 1101;
+
+function formHooks(cls: Classifier, opaqueOf: (x: unknown) => OpaqueLike | null): JsonHooks {
+  return {
+    kind: (x) => (opaqueOf(x) !== null ? "opaque" : cls.kind(x)),
+    opaque: (x) => {
+      const o = opaqueOf(x);
+      return o === null ? "null" : `{"$opaque":{"id":${numberToText(o.id)},"type":${jsonString(o.type)}}}`;
+    },
+    badNumber: () => "null",
+    maxDepth: FORM_DEPTH,
+    deep: () => "null",
+  };
+}
+
+/**
+ * The JSON form of a value of the language, or null when its size passes
+ * `limit` units (f09 6.2 item 4). The writer stops at the limit: it does not
+ * walk the rest of the value.
+ */
+export function boundedValueForm(v: unknown, cls: Classifier, opaqueOf: (x: unknown) => OpaqueLike | null, limit: number): string | null {
+  return boundedJson(v, formHooks(cls, opaqueOf), maxWeight(limit));
+}
+
+/** Whether the size of a value's JSON form is at most `limit` units (f09 6.2 item 4). It makes no text. */
+export function valueFormFits(v: unknown, cls: Classifier, opaqueOf: (x: unknown) => OpaqueLike | null, limit: number): boolean {
+  return jsonFits(v, formHooks(cls, opaqueOf), maxWeight(limit));
+}
+
+/**
+ * A value of the language as case-file data, or null when it holds a map keyed
+ * `$opaque` (f09 4.3). A list or map nested as deep as the bounded forms stop
+ * is written `null`, as they write it: so a cyclic or very deep host value
+ * ends, and its data nests deeper than a case file may (`03-host.md` 3.10.1
+ * item 4), which update mode refuses.
+ */
 export function valueData(v: unknown, cls: Classifier, opaqueOf: (x: unknown) => OpaqueLike | null): { ok: true; data: Json } | { ok: false } {
   let bad = false;
-  const walk = (x: unknown): Json => {
+  const walk = (x: unknown, depth: number): Json => {
     x = readHost(x);
     if (x === BAD_NUMBER) return null;
     const o = opaqueOf(x);
@@ -67,12 +112,14 @@ export function valueData(v: unknown, cls: Classifier, opaqueOf: (x: unknown) =>
       case "string":
         return x as string;
       case "list":
-        return (x as unknown[]).map(walk);
+        if (depth >= FORM_DEPTH) return null;
+        return (x as unknown[]).map((y) => walk(y, depth + 1));
       case "map": {
+        if (depth >= FORM_DEPTH) return null;
         const out: { [k: string]: Json } = Object.create(null);
         for (const k of mapKeys(x as object)) {
           if (k === "$opaque") bad = true;
-          out[k] = walk(mapGet(x as object, k));
+          out[k] = walk(mapGet(x as object, k), depth + 1);
         }
         return out;
       }
@@ -81,6 +128,6 @@ export function valueData(v: unknown, cls: Classifier, opaqueOf: (x: unknown) =>
         return null;
     }
   };
-  const data = walk(v);
+  const data = walk(v, 0);
   return bad ? { ok: false } : { ok: true, data };
 }

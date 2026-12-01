@@ -56,3 +56,30 @@ test('suite/README.md: a case with "check": false has no type and no sites', () 
   assert.equal(r.status, 0, r.stderr);
   assert.equal(r.stdout.trim(), '{"name":"u","phase":"run","diagnostics":[{"code":"wrong-kind","span":[1,1,1,12],"class":"dynamic","message":"cannot apply < to bool and number","trace":[]}],"steps":1,"units":0,"analysis":{"names":[],"refs":[],"calls":[],"literal":false,"segments":null}}');
 });
+
+test("suite/README.md item 4: a value whose text passes the text limit is written as large, with no value", () => {
+  const dir = mkdtempSync(join(tmpdir(), "risor-outcome-"));
+  const f = join(dir, "c.json");
+  let src = "const a0 = [1, 2];";
+  for (let i = 1; i <= 30; i++) src += ` const a${i} = [a${i - 1}, a${i - 1}];`;
+  writeFileSync(f, JSON.stringify([
+    { name: "shared", source: `${src} a30`, check: false },
+    { name: "limit", source: '"a".repeat(126)', jsonLimit: 1, check: false },
+    { name: "fits", source: '"a".repeat(125)', jsonLimit: 1, check: false },
+    // An opaque value counts as the text the line writes for it: {"$opaque":{"type":"T1","id":3}} weighs 33.
+    { name: "opaque", source: "[t, t]", env: "{t: T1}", opaque: ["T1"], vars: { t: { $opaque: { type: "T1", id: 3 } } }, jsonLimit: 0, check: false },
+  ]));
+  const t0 = performance.now();
+  const r = outcome(f);
+  assert.ok(performance.now() - t0 < 10_000);
+  assert.equal(r.status, 0, r.stderr);
+  const lines = r.stdout.trimEnd().split("\n").map((l) => JSON.parse(l) as Record<string, unknown>);
+  assert.equal(lines[0].large, true);
+  assert.equal("value" in lines[0], false);
+  assert.equal(lines[0].units, 93);
+  assert.match(r.stdout.split("\n")[0], /"phase":null,"large":true,"steps":0,"units":93/);
+  assert.equal(lines[1].large, true);
+  assert.equal(lines[2].value, "a".repeat(125));
+  assert.equal("large" in lines[2], false);
+  assert.equal(lines[3].large, true);
+});

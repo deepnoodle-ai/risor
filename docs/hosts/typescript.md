@@ -183,6 +183,7 @@ Host functions in Risor are **synchronous** (`call(handle, ...args)`). Key rules
 - Mark fallible functions with `!` in their signature (`"(key: string) => string !"`).
 - Throw an `Error` (such as `new HostError("...")`) to report a catchable `function-error`. Throwing a non-`Error` value reports an uncatchable `function-panic`.
 - Use `handle.charge(steps)` and `handle.allocate(units)` proportionally to your work, and check `handle.signal?.aborted` for cancellable work.
+- Arguments arrive as the run's own values, not copies: a list is an `Array`, and a map made in the program is a `Map`. The binding copies nothing before the call, so it charges nothing for an argument (3.5.2 item 10). A function that copies or walks an argument whose parts may be shared (`decode(arg)`, `jsonText(arg)`) is bounded by that function's limit; a walk of your own is yours to bound with `handle.allocate`.
 - Opaque types declare a `test(value)` predicate (use a TypeScript type guard `(v): v is Session => v instanceof Session` so `Infer` types variables of that opaque type as `Session`) and `methods`, where the receiver is the first argument after `handle`.
 
 <!-- risor-verify: {"mode": "ts", "expectStdout": "slug=hello-world token=alice:admin caught=missing key \"nope\"\n"} -->
@@ -331,6 +332,56 @@ const srcRes = errorCode(() => parse('"this source is too long"', { sourceLimit:
 console.log(`sourceCode=${srcRes.code}`);
 ```
 
+### Writing and copying a result: `jsonText` and `decode`
+
+A run can build, for a few allocation units, a value whose parts are shared: `const a = [b, b]` at each of 30 levels costs under 100 units, and its JSON text would be 16 GB. So the two functions that write or copy a whole result outside a run take a limit of size in allocation units (`spec/core/03-host.md` 3.2.4; `spec/packages/f10-config.md` 6.1 item 12). Neither is a run, and neither charges a run.
+
+| Function | Limit | Counts | Default | Disable |
+| --- | --- | --- | --- | --- |
+| `jsonText(value, { limit })` | text limit | the text's UTF-16 length / 64, rounded down; a text may weigh `64 * limit + 63` code units | `1_000_000` (about 64 MB of text) | `limit: null` |
+| `decode(value, { limit })` | copy limit | 1 + n for each list or map of n, and the size of each key and string, at each place it stands | `1_000_000` | `limit: null` |
+
+Past its limit each throws `RisorError` with `allocation-exceeded`, phase `run`, class `limit`, no span, and the limit in its message. `jsonText` stops writing at the limit, so its time and memory are bounded by the limit and not by the value. Both read host data only as far as the limit: a string is measured by its length before it is read, and a `Map` that cannot fit is refused before the rest of its keys are read or sorted. So when a map inside the value also holds something else that fails, such as an opaque value, a map that is too large to fit may fail with `allocation-exceeded` first. For a plain object the engine lists all of its own keys at once. A call with one argument keeps the default. A host that writes a result for another party, such as a service that returns the JSON of a run, gives `jsonText` the allocation limit it gave the run. A limit that is not a whole number of 0 or more, or `null`, is `bad-limit`, of phase `declare`.
+
+<!-- risor-verify: {"mode": "ts", "expectStdout": "units<100=true\ndefault=allocation-exceeded class=limit\nrunLimit=allocation-exceeded: the run needed more than its limit of 2000 allocation units\ndecode=allocation-exceeded\nsmall=[[1,2],[1,2]]\n"} -->
+```ts
+import { RisorError, createEnv, decode, jsonText, parse } from "@deepnoodle/risor";
+
+function failure(fn: () => unknown): string {
+  try {
+    fn();
+    return "none";
+  } catch (err) {
+    if (err instanceof RisorError) return err.message;
+    throw err;
+  }
+}
+
+let src = "const a0 = [1, 2];";
+for (let i = 1; i <= 30; i++) src += ` const a${i} = [a${i - 1}, a${i - 1}];`;
+const env = createEnv({ limits: { allocation: 2_000 } });
+const { value, usage } = env.compile(parse(`${src} a30`)).measure();
+console.log(`units<100=${usage.allocated < 100}`);
+
+// The default text limit: refused at once, nothing is kept.
+try {
+  jsonText(value);
+} catch (err) {
+  if (!(err instanceof RisorError)) throw err;
+  const d = err.diagnostics[0];
+  console.log(`default=${d.code} class=${d.class}`);
+}
+
+// A service gives the text the run's allocation limit.
+console.log(`runLimit=${failure(() => jsonText(value, { limit: 2_000 }))}`);
+
+// The decode counts the copy at the size of its tree.
+console.log(`decode=${failure(() => decode(value)).split(":")[0]}`);
+
+const small = env.compile(parse("const a = [1, 2]; [a, a]")).run();
+console.log(`small=${jsonText(small, { limit: 0 })}`);
+```
+
 ---
 
 ## 5. Static analysis and templates
@@ -386,6 +437,8 @@ In TypeScript, every `Type<T>` implements the [Standard Schema v1](https://stand
 ### Config files (`loadValue`, `decode`, `LoadError`)
 
 `loadValue(env, source, { expected, vars, signal, max, decode })` runs all config-loading steps in order—declare (`STEP_DECLARE = 0`), parse (`1`), check (`2`), run (`3`), conform (`4`), and decode into plain JS objects/arrays (`5`)—throwing `LoadError` with `.step`, `.diagnostics`, and `.usage`. Call `decode(value)` standalone to convert any Risor result (including `Map` values) into plain JSON-compatible objects without sharing memory with host inputs.
+
+Step 5 has the decode's default copy limit, 1,000,000 units, whatever the environment's limits are: past it the load fails at step 5 with `allocation-exceeded` and no path (see [Writing and copying a result](#writing-and-copying-a-result-jsontext-and-decode)). For another limit, pass `decode: false` and call `decode(value, { limit })` on the value the load gives.
 
 <!-- risor-verify: {"mode": "ts", "expectStdout": "conformErrs=2 paths=port|tls\nstandardIssues=1\nloaded=0.0.0.0:8443\nloadFailStep=2\n"} -->
 ```ts
@@ -645,6 +698,8 @@ try {
 - `loadCaseFile(path, { base: env })` loads a `.test.json` or `.test.risor` file from disk.
 - `caseFile(data, { base: env })` and `caseFileText(text, isProgram, { base: env })` load in-memory case files.
 - `defineCases(test, file)` registers one test per case; or iterate `file.cases` and call `c.run()` directly.
+
+The runner never writes a result whose JSON text is larger than the case's `jsonLimit`, or 1,000,000 units when there is none, and it stops counting at that limit. In a report, such a value is shown as `a value too large to write`, and a whole outcome shows `"large":true` in place of `value`. Update mode does not write an `expect` that would contain such a value; the case stays `fail`.
 
 ### Formatting, completion, and hover
 

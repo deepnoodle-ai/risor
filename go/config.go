@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/deepnoodle-ai/risor/go/v3/internal/diag"
+	"github.com/deepnoodle-ai/risor/go/v3/internal/eval"
 	"github.com/deepnoodle-ai/risor/go/v3/internal/messages"
 	"github.com/deepnoodle-ai/risor/go/v3/internal/types"
 	"github.com/deepnoodle-ai/risor/go/v3/internal/value"
@@ -206,7 +207,19 @@ func load(ctx context.Context, env *Env, source string, vars Vars, t *Type, opts
 // key the value lacks keeps what dst held. What Decode gives shares no
 // memory with v. A failure is an *Error of phase run; a dst that is not a
 // non-nil pointer, or whose type has no derived type, is of phase declare.
-func Decode(v any, dst any) error {
+//
+// Decode copies v at the size of its tree, and a run can build a value
+// whose parts are shared for a few units, so it counts what it copies
+// against a copy limit (F10 6.1 item 12): 1 + n units for a list of n
+// elements, 1 + n and the size of each key for a map of n entries, the
+// size of each string, and nothing for null, a bool or a number, at each
+// place a value stands. A string counts though Go shares its bytes, so the
+// count of a value is the same in every binding. It charges before it
+// copies; past the limit it stops and fails with allocation-exceeded, of
+// class limit, with no path and no span, after any failure found before.
+// The limit is 1,000,000 units unless CopyLimit gives another; Load uses
+// the default whatever the limits of its environment.
+func Decode(v any, dst any, opts ...DecodeOption) error {
 	rv := reflect.ValueOf(dst)
 	if !rv.IsValid() || rv.Kind() != reflect.Pointer || rv.IsNil() {
 		return &Error{Diagnostics: []Diagnostic{{Phase: PhaseDeclare, Code: diag.CodeBadType,
@@ -215,13 +228,34 @@ func Decode(v any, dst any) error {
 	if _, err := typeOfReflect(rv.Elem().Type()); err != nil {
 		return err
 	}
-	d := &decoder{deriver: newDeriver()}
-	d.decode(v, rv.Elem(), []any{}, 0)
+	limit := eval.DefaultLimits.Alloc
+	for _, o := range opts {
+		if l, ok := o.(copyLimit); ok {
+			limit = int64(l)
+		}
+	}
+	if limit < 0 && limit != NoLimit {
+		limit = 0
+	}
+	d := &decoder{deriver: newDeriver(), m: &copyMeter{limit: limit}}
+	d.decode(v, rv.Elem(), nil, 0)
 	if len(d.fails) > 0 {
 		return &Error{Diagnostics: d.fails}
 	}
 	return nil
 }
+
+// DecodeOption is an option of Decode. CopyLimit is the one option.
+type DecodeOption interface{ decodeOption() }
+
+type copyLimit int64
+
+func (copyLimit) decodeOption() {}
+
+// CopyLimit sets the copy limit of Decode (F10 6.1 item 12): n units, or
+// NoLimit for none. 0 is a limit of 0; any other number below 0 is read as
+// 0. Without it the limit is the default allocation limit, 1,000,000 units.
+func CopyLimit(n int64) DecodeOption { return copyLimit(n) }
 
 // The most failures a decode reports, and its depth (F10 6.1 items 8, 10).
 const (
@@ -238,6 +272,28 @@ type decoder struct {
 	args bool
 	// max is the most failures to report; 0 is decodeMaxFailures.
 	max int
+	// m counts what the decode copies, or is nil for a decode that counts
+	// nothing (an argument that is not a list or a map).
+	m *copyMeter
+	// top is the depth of the values that are arguments, for the copy of
+	// arguments: 1 when the rest arguments are gathered into one list, else
+	// 0. That list is the binding's own and counts nothing, and an argument
+	// that is not a list or a map counts nothing (03-host.md 3.5.2 item 10).
+	top int
+	// stopped is set when a count passed the limit: the decode stops.
+	stopped bool
+}
+
+// copyMeter counts what a decode copies, in units (F10 6.1 item 12): for
+// Decode against the copy limit, NoLimit for none; for the copy of an
+// argument, charged to the run of call (03-host.md 3.5.2 item 10).
+type copyMeter struct {
+	limit, used int64
+	call        *Call
+	// err is the run's limit failure, once a charge to the run failed.
+	err error
+	// values counts the values copied, for the test of the deadline.
+	values int
 }
 
 var (
@@ -246,28 +302,246 @@ var (
 )
 
 func (d *decoder) full() bool {
+	if d.stopped {
+		return true
+	}
 	if d.max > 0 {
 		return len(d.fails) >= d.max
 	}
 	return len(d.fails) >= decodeMaxFailures
 }
 
-func (d *decoder) fail(path []any, code, msg string) {
+// charge counts n units before they are copied. Past the copy limit the
+// decode fails with allocation-exceeded, with no path, and stops; for an
+// argument, the run's charge fails and the call ends with it.
+func (d *decoder) charge(n int64) bool {
+	if d.stopped {
+		return false
+	}
+	m := d.m
+	if m == nil || n <= 0 {
+		return true
+	}
+	if m.call != nil {
+		if err := eval.CopyCharge(m.call, n, false); err != nil {
+			m.err, d.stopped = err, true
+			return false
+		}
+		return true
+	}
+	if m.limit < 0 {
+		return true
+	}
+	if n > m.limit-m.used {
+		d.stopped = true
+		d.fails = append(d.fails, limitDiagnostic("allocation-exceeded",
+			messages.Build("allocation-exceeded", "", messages.Word("limit", strconv.FormatInt(m.limit, 10)))))
+		return false
+	}
+	m.used += n
+	return true
+}
+
+// textTooLarge stops a decode whose JSON text for UnmarshalJSON passed its
+// limit. For Decode it is allocation-exceeded at the copy limit, with
+// message msg. For an argument the text passed what the run may still
+// allocate: the run fails with its own allocation-exceeded, which no catch
+// catches, and the function is not called.
+func (d *decoder) textTooLarge(msg string) {
+	d.stopped = true
+	if m := d.m; m.call != nil {
+		if left := m.left(); left >= 0 {
+			if err := eval.CopyCharge(m.call, left+1, false); err != nil {
+				m.err = err
+				return
+			}
+		}
+		msg = messages.Build("allocation-exceeded", "", messages.Word("limit", strconv.FormatInt(m.left(), 10)))
+	}
+	d.fails = append(d.fails, limitDiagnostic("allocation-exceeded", msg))
+}
+
+// tick counts one value copied for an argument, and tests the run's
+// deadline and cancellation signal once in every 1,024 (02-evaluation.md
+// 8.3). A decode outside a run cannot be cancelled.
+func (d *decoder) tick() bool {
+	if d.stopped {
+		return false
+	}
+	m := d.m
+	if m == nil || m.call == nil {
+		return true
+	}
+	m.values++
+	if m.values&1023 != 0 {
+		return true
+	}
+	if err := eval.CopyCharge(m.call, 0, true); err != nil {
+		m.err, d.stopped = err, true
+		return false
+	}
+	return true
+}
+
+// left is the units the count may still reach, or -1 for no bound.
+func (m *copyMeter) left() int64 {
+	if m.call != nil {
+		_, u := m.call.Remaining()
+		return u
+	}
+	if m.limit < 0 {
+		return -1
+	}
+	return m.limit - m.used
+}
+
+// sizeOf is the size of s for a charge (02-evaluation.md 4), by a pass that
+// stops once it is past what the count may still reach.
+func (d *decoder) sizeOf(s string) int64 {
+	if len(s) < 64 || d.m == nil || (d.m.call == nil && d.m.limit < 0) {
+		return 0
+	}
+	left := d.m.left()
+	if left < 0 || left > (math.MaxInt64-63)/64 {
+		return value.Weight(s) / 64
+	}
+	w, ok := value.WeightTo(s, 64*left+63)
+	if !ok {
+		return left + 1
+	}
+	return w / 64
+}
+
+// tooLong refuses a string whose length alone shows that its size passes
+// what the count may still reach: a string weighs at least a third of its
+// bytes, and reading it makes it no shorter. The charge fails as the
+// string's own would, before the string is read, so a host string of any
+// length is not scanned. The caller knows the string's copy is counted.
+func (d *decoder) tooLong(s string) bool {
+	if d.m == nil || len(s) < 192 {
+		return false
+	}
+	left := d.m.left()
+	if lb := int64(len(s)) / 3 / 64; left >= 0 && lb > left {
+		d.charge(lb)
+		return true
+	}
+	return false
+}
+
+// copiesInto reports whether a string decoded into a value of type rt at
+// depth is copied and counted: into a string, an interface or a type with
+// UnmarshalText or UnmarshalJSON for Decode; into one of the last two
+// below the arguments, for an argument.
+func (d *decoder) copiesInto(rt reflect.Type, depth int) bool {
+	if !d.copiesString(depth) {
+		return false
+	}
+	if pt := reflect.PointerTo(rt); pt.Implements(textUnmarshaler) || pt.Implements(jsonUnmarshaler) {
+		return true
+	}
+	k := rt.Kind()
+	return !d.args && (k == reflect.String || k == reflect.Interface)
+}
+
+// copiesString reports whether a string at depth counts: always for
+// Decode; for an argument only a string the binding copies, below the
+// arguments (a string it shares counts nothing).
+func (d *decoder) copiesString(depth int) bool { return !d.args || depth > d.top }
+
+// chargeList counts a list of n elements, 1 + n, before it is copied.
+func (d *decoder) chargeList(n, depth int) bool {
+	if d.args && depth < d.top {
+		return true // the rest arguments, gathered by the binding
+	}
+	return d.charge(1 + int64(n))
+}
+
+// chargeMap counts a map, 1 + n and, when keys counts, the size of each
+// key, before it is copied. The 1 + n is charged first, so a map of more
+// entries than the count may reach is refused before its keys are read;
+// each key is then charged as it is weighed.
+func (d *decoder) chargeMap(v any, keys bool) bool {
+	if !d.charge(1 + int64(value.Len(v))) {
+		return false
+	}
+	if keys && d.m != nil {
+		value.ForEachKey(v, func(k string) {
+			if len(k) >= 64 && !d.stopped && !d.tooLong(k) {
+				d.charge(d.sizeOf(k))
+			}
+		})
+	}
+	return !d.stopped
+}
+
+// chargeTree counts the whole of v by the table of F10 6.1 item 12, for a
+// copy made as one piece: the JSON text an UnmarshalJSON is given, which
+// copies its strings and keys.
+func (d *decoder) chargeTree(v any, depth int) bool {
+	if d.m == nil {
+		return true
+	}
+	if depth > decodeMaxDepth {
+		return true // the JSON text fails with depth-exceeded
+	}
+	if s, ok := v.(string); ok && d.tooLong(s) {
+		return false
+	}
+	v, _ = value.Read(v)
+	switch value.KindOf(v) {
+	case value.String:
+		return d.charge(d.sizeOf(v.(string)))
+	case value.List:
+		n := value.Len(v)
+		if !d.charge(1 + int64(n)) {
+			return false
+		}
+		for i := 0; i < n; i++ {
+			if !d.tick() || !d.chargeTree(value.At(v, i), depth+1) {
+				return false
+			}
+		}
+	case value.Map:
+		if !d.chargeMap(v, true) {
+			return false
+		}
+		// The count does not depend on the order of the entries.
+		if m, ok := v.(map[string]any); ok {
+			for _, x := range m {
+				if !d.tick() || !d.chargeTree(x, depth+1) {
+					return false
+				}
+			}
+			return true
+		}
+		for _, k := range value.Keys(v) {
+			x, _ := value.Get(v, k)
+			if !d.tick() || !d.chargeTree(x, depth+1) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (d *decoder) fail(path *vpath, code, msg string) {
 	if d.full() {
 		return
 	}
-	diag := Diagnostic{Phase: PhaseRun, Code: code, Class: "value", Message: msg, Trace: []TraceEntry{}}
-	if path != nil {
-		diag.Path = append([]any{}, path...)
+	d.fails = append(d.fails, Diagnostic{Phase: PhaseRun, Code: code, Class: "value", Message: msg, Path: path.list(), Trace: []TraceEntry{}})
+}
+
+// failNoPath records a failure at a limit: class limit, no path.
+func (d *decoder) failNoPath(code, msg string) {
+	if d.full() {
+		return
 	}
-	if code == "depth-exceeded" {
-		diag.Class = "limit"
-	}
-	d.fails = append(d.fails, diag)
+	d.fails = append(d.fails, limitDiagnostic(code, msg))
 }
 
 // wrong is the template wrong of F4 4.4 against the type derived from rt.
-func (d *decoder) wrong(path []any, rt reflect.Type, v any) {
+func (d *decoder) wrong(path *vpath, rt reflect.Type, v any) {
 	if d.deriver == nil {
 		d.deriver = newDeriver()
 	}
@@ -279,23 +553,54 @@ func (d *decoder) wrong(path []any, rt reflect.Type, v any) {
 	d.fail(path, "not-conforming", messages.Build("not-conforming", "wrong", messages.Word("expected", expected), messages.Val("found", v)))
 }
 
-func extend(path []any, k any) []any {
-	out := make([]any, len(path)+1)
-	copy(out, path)
-	out[len(path)] = k
+// vpath is the path of a value in a decode, as a chain from its last step
+// up to the root, which is nil. It is made into a list only for a failure,
+// so a decode that succeeds builds no list for each value it copies.
+type vpath struct {
+	up    *vpath
+	name  string
+	i     int
+	isKey bool
+}
+
+// key is the path of the entry k of the map at p.
+func (p *vpath) key(k string) *vpath { return &vpath{up: p, name: k, isKey: true} }
+
+// index is the path of the element i of the list at p.
+func (p *vpath) index(i int) *vpath { return &vpath{up: p, i: i} }
+
+// list is the path as a diagnostic gives it: keys and indexes, from the
+// root; an empty list for the root.
+func (p *vpath) list() []any {
+	n := 0
+	for q := p; q != nil; q = q.up {
+		n++
+	}
+	out := make([]any, n)
+	for q := p; q != nil; q = q.up {
+		n--
+		if q.isKey {
+			out[n] = q.name
+		} else {
+			out[n] = float64(q.i)
+		}
+	}
 	return out
 }
 
 // decode decodes v into dst, which is settable, at path.
-func (d *decoder) decode(v any, dst reflect.Value, path []any, depth int) {
-	if d.full() {
+func (d *decoder) decode(v any, dst reflect.Value, path *vpath, depth int) {
+	if d.full() || !d.tick() {
 		return
 	}
 	if depth > decodeMaxDepth {
-		d.fail(nil, "depth-exceeded", messages.Build("depth-exceeded", "", messages.Word("limit", strconv.Itoa(decodeMaxDepth))))
+		d.failNoPath("depth-exceeded", messages.Build("depth-exceeded", "", messages.Word("limit", strconv.Itoa(decodeMaxDepth))))
 		return
 	}
 	rt := dst.Type()
+	if s, ok := v.(string); ok && len(s) >= 192 && d.copiesInto(rt, depth) && d.tooLong(s) {
+		return
+	}
 	v, rerr := value.Read(v)
 	if rerr != value.ReadOK {
 		d.fail(path, "number-range", "the host number cannot enter the language")
@@ -386,13 +691,37 @@ func (d *decoder) decode(v any, dst reflect.Value, path []any, depth int) {
 			d.wrong(path, rt, v)
 			return
 		}
+		// The text is copied into bytes, so it counts even for an argument,
+		// unless it is the argument itself.
+		if d.copiesString(depth) && !d.charge(d.sizeOf(s)) {
+			return
+		}
 		if err := dst.Addr().Interface().(encoding.TextUnmarshaler).UnmarshalText([]byte(s)); err != nil {
 			d.fail(path, "not-conforming", fmt.Sprintf("%v refuses the text: %v", rt, err))
 		}
 		return
 	}
 	if pt.Implements(jsonUnmarshaler) {
-		text, err := JSONText(v)
+		// The JSON text copies the whole value: it counts by the table, as a
+		// list or a map, before it is made. Its text limit is the copy limit
+		// for Decode, and for an argument what the run may still allocate.
+		var opts []TextOption
+		if !d.args || depth > d.top || k == value.List || k == value.Map {
+			if !d.chargeTree(v, depth) {
+				return
+			}
+		}
+		switch {
+		case d.m != nil && d.m.call != nil:
+			opts = append(opts, TextLimit(d.m.left()))
+		case d.m != nil:
+			opts = append(opts, TextLimit(d.m.limit))
+		}
+		text, err := JSONText(v, opts...)
+		if e, ok := err.(*Error); ok && d.m != nil && e.Diagnostics[0].Code == "allocation-exceeded" {
+			d.textTooLarge(e.Diagnostics[0].Message)
+			return
+		}
 		if err != nil {
 			d.fail(path, "not-conforming", err.Error())
 			return
@@ -414,6 +743,10 @@ func (d *decoder) decode(v any, dst reflect.Value, path []any, depth int) {
 		s, ok := v.(string)
 		if !ok {
 			d.wrong(path, rt, v)
+			return
+		}
+		// Go shares the bytes; for Decode the string counts all the same.
+		if !d.args && !d.charge(d.sizeOf(s)) {
 			return
 		}
 		dst.SetString(s)
@@ -464,23 +797,29 @@ func (d *decoder) decode(v any, dst reflect.Value, path []any, depth int) {
 			return
 		}
 		n := value.Len(v)
+		if rt.Kind() == reflect.Array && n != rt.Len() {
+			d.fail(path, "not-conforming", fmt.Sprintf("%v holds %d elements, found a list of %d", rt, rt.Len(), n))
+			return
+		}
+		if !d.chargeList(n, depth) {
+			return
+		}
 		var out reflect.Value
 		if rt.Kind() == reflect.Slice {
 			out = reflect.MakeSlice(rt, n, n)
 		} else {
-			if n != rt.Len() {
-				d.fail(path, "not-conforming", fmt.Sprintf("%v holds %d elements, found a list of %d", rt, rt.Len(), n))
-				return
-			}
 			out = reflect.New(rt).Elem()
 		}
 		for i := 0; i < n && !d.full(); i++ {
-			d.decode(value.At(v, i), out.Index(i), extend(path, float64(i)), depth+1)
+			d.decode(value.At(v, i), out.Index(i), path.index(i), depth+1)
 		}
 		dst.Set(out)
 	case reflect.Map:
 		if k != value.Map {
 			d.wrong(path, rt, v)
+			return
+		}
+		if !d.chargeMap(v, !d.args) {
 			return
 		}
 		out := reflect.MakeMapWithSize(rt, value.Len(v))
@@ -490,7 +829,7 @@ func (d *decoder) decode(v any, dst reflect.Value, path []any, depth int) {
 			}
 			x, _ := value.Get(v, key)
 			ev := reflect.New(rt.Elem()).Elem()
-			d.decode(x, ev, extend(path, key), depth+1)
+			d.decode(x, ev, path.key(key), depth+1)
 			kv := reflect.New(rt.Key()).Elem()
 			kv.SetString(key)
 			out.SetMapIndex(kv, ev)
@@ -501,6 +840,10 @@ func (d *decoder) decode(v any, dst reflect.Value, path []any, depth int) {
 			d.wrong(path, rt, v)
 			return
 		}
+		// A struct filled from a map counts as the map (F10 6.1 item 12).
+		if !d.chargeMap(v, !d.args) {
+			return
+		}
 		d.decodeStruct(v, dst, path, depth)
 	default:
 		d.wrong(path, rt, v)
@@ -509,7 +852,7 @@ func (d *decoder) decode(v any, dst reflect.Value, path []any, depth int) {
 
 // decodeStruct is the walk of a record (F8 6.2 step 6) over the fields a
 // struct presents: the declared fields in key order, then every other key.
-func (d *decoder) decodeStruct(v any, dst reflect.Value, path []any, depth int) {
+func (d *decoder) decodeStruct(v any, dst reflect.Value, path *vpath, depth int) {
 	fields := value.StructFields(dst.Type())
 	listed := map[string]bool{}
 	for _, f := range fields {
@@ -520,23 +863,23 @@ func (d *decoder) decodeStruct(v any, dst reflect.Value, path []any, depth int) 
 		x, ok := value.Get(v, f.Key)
 		if !ok {
 			if !f.Optional() {
-				d.fail(extend(path, f.Key), "not-conforming", messages.Build("not-conforming", "missing", messages.Val("key", f.Key)))
+				d.fail(path.key(f.Key), "not-conforming", messages.Build("not-conforming", "missing", messages.Val("key", f.Key)))
 			}
 			continue
 		}
 		fv, ok := fieldAlloc(dst, f.Index)
 		if !ok {
-			d.fail(extend(path, f.Key), "not-conforming", fmt.Sprintf("the field %s cannot be set", f.Key))
+			d.fail(path.key(f.Key), "not-conforming", fmt.Sprintf("the field %s cannot be set", f.Key))
 			continue
 		}
-		d.decode(x, fv, extend(path, f.Key), depth+1)
+		d.decode(x, fv, path.key(f.Key), depth+1)
 	}
 	for _, key := range value.Keys(v) {
 		if d.full() {
 			return
 		}
 		if !listed[key] {
-			d.fail(extend(path, key), "not-conforming", messages.Build("not-conforming", "extra", messages.Val("key", key)))
+			d.fail(path.key(key), "not-conforming", messages.Build("not-conforming", "extra", messages.Val("key", key)))
 		}
 	}
 }
@@ -561,9 +904,15 @@ func fieldAlloc(v reflect.Value, index []int) (reflect.Value, bool) {
 
 // plain copies a value into plain Go data: nil, bool, float64, string,
 // []any or map[string]any (6.4 item 9).
-func (d *decoder) plain(v any, path []any, depth int) (any, bool) {
+func (d *decoder) plain(v any, path *vpath, depth int) (any, bool) {
+	if !d.tick() {
+		return nil, false
+	}
 	if depth > decodeMaxDepth {
-		d.fail(nil, "depth-exceeded", messages.Build("depth-exceeded", "", messages.Word("limit", strconv.Itoa(decodeMaxDepth))))
+		d.failNoPath("depth-exceeded", messages.Build("depth-exceeded", "", messages.Word("limit", strconv.Itoa(decodeMaxDepth))))
+		return nil, false
+	}
+	if s, ok := v.(string); ok && !d.args && d.tooLong(s) {
 		return nil, false
 	}
 	v, rerr := value.Read(v)
@@ -577,12 +926,22 @@ func (d *decoder) plain(v any, path []any, depth int) (any, bool) {
 	case value.Bool, value.Number:
 		return v, true
 	case value.String:
-		return strings.Clone(v.(string)), true
+		if d.args {
+			return v, true // an argument shares the run's string
+		}
+		s := v.(string)
+		if !d.charge(d.sizeOf(s)) {
+			return nil, false
+		}
+		return strings.Clone(s), true
 	case value.List:
 		n := value.Len(v)
+		if !d.chargeList(n, depth) {
+			return nil, false
+		}
 		out := make([]any, n)
 		for i := 0; i < n; i++ {
-			x, ok := d.plain(value.At(v, i), extend(path, float64(i)), depth+1)
+			x, ok := d.plain(value.At(v, i), path.index(i), depth+1)
 			if !ok {
 				return nil, false
 			}
@@ -590,10 +949,13 @@ func (d *decoder) plain(v any, path []any, depth int) (any, bool) {
 		}
 		return out, true
 	case value.Map:
+		if !d.chargeMap(v, !d.args) {
+			return nil, false
+		}
 		out := make(map[string]any, value.Len(v))
 		for _, k := range value.Keys(v) {
 			x, _ := value.Get(v, k)
-			y, ok := d.plain(x, extend(path, k), depth+1)
+			y, ok := d.plain(x, path.key(k), depth+1)
 			if !ok {
 				return nil, false
 			}

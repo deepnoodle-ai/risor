@@ -37,10 +37,11 @@ grouped by the sections E.3 to E.8.
 
 | Where | Holds |
 | --- | --- |
-| `src/api.rs` | `Expected`, `CheckResult`, `CompileOptions`; `Env::check`, `compile`, `complete`, `complete_with`, `hover`, `hover_with`; `Program::run`, `run_with`, `measure`, `measure_with`, `check_result`; `truthy`, `json_text` |
+| `src/api.rs` | `Expected`, `CheckResult`, `CompileOptions`; `Env::check`, `compile`, `complete`, `complete_with`, `hover`, `hover_with`; `Program::run`, `run_with`, `measure`, `measure_with`, `check_result`; `truthy`, `json_text`, `json_text_with`, `JsonTextOptions` |
 | `src/typ.rs` | The structural type API of R179: `Type`, `TypeKind`, `FieldType`, the constructors, `join`, `type_from_schema`, `schema_of` (F16 11.5), `conform`, `conform_all` |
 | `src/syntax/parser.rs` | `parse`, `parse_with`, `ParseOptions`, `SOURCE_LIMIT` |
 | `src/config.rs` | `load_value`, `load::<T>`, `load_with::<T>`, `LoadOptions`, `LoadError` |
+| `src/decode.rs` | `Decode`, `DecodeCx`, `decode`, `decode_with`, `DecodeOptions` |
 | `lib.rs` `__private` | Hidden: what `risor-derive` and the examples reach that is not part of the surface |
 | `src/testing/` | The case-file runner, the one public module (E.2 item 2) |
 
@@ -67,6 +68,7 @@ grouped by the sections E.3 to E.8.
 | `src/json.rs` | S1 | The strict JSON reader |
 | `src/testing/` | S1 | The case-file runner: `case.rs` reads and validates, `run.rs` runs and compares |
 | `src/value.rs` | S2 | `Value`, `Str`, lists and maps behind `Rc`, weight and size, truthiness |
+| `src/bounded.rs` | S2 | The walks of a whole value that leaves a run: the JSON writer with its text limit, and the count of a copy (F10 6.1 item 12). Both use an explicit stack and stop at the limit, so a value whose parts are shared costs no more than the limit |
 | `src/number.rs` | S2 | Arithmetic of 6.2, number to text and text to number |
 | `src/host.rs` | S2 | `Host`, `View`, `HostList`, `HostMap`, `Vars`, `Data`, `OpaqueRef` |
 | `src/env.rs` | S2 | `Env`, `EnvBuilder`, `Limits`, host functions and methods, the `declare` errors |
@@ -759,10 +761,12 @@ already the message.
 - An expected result by schema maps it with `closed` and checks as with a
   type; the runner's step 5a applies the conformance function after a run.
 - `config.rs` makes the steps of a load and reports the step that failed;
-  the value is copied into `Data`.
-- `decode.rs`: the `Decode` trait. A decode walks every failure against the
-  type derived from the host type, then copies; it fails beyond that only
-  where the host type is narrower. The derive implements `Decode` for a
+  the value is copied into `Data`, with the copy limit at its default.
+- `decode.rs`: the `Decode` trait. A decode counts the copy first
+  (`bounded::charge_copy`, F10 6.1 item 12), then walks every failure against
+  the type derived from the host type, then copies; it fails beyond that only
+  where the host type is narrower. Because the entry point counts the whole
+  value, a `Decode` impl does not count. The derive implements `Decode` for a
   struct that borrows nothing, with the mark `#[risor(default)]`.
 
 ## Package F13, math functions

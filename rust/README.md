@@ -154,6 +154,7 @@ the `# Stack` section in the crate documentation on
 | `type_from_schema`, `schema_of` | Convert between JSON Schema and Risor types |
 | `Env::describe`, `Env::from_description` | Serialize and restore an environment description as JSON |
 | `load`, `load_value`, `load_with` | Evaluate, type-check, conform, and decode Risor config files |
+| `decode`, `decode_with`, `json_text`, `json_text_with` | Copy or write a whole value, with a copy limit and a text limit (1,000,000 units by default) |
 | `parse_template` | Parse `${{ ... }}` templates and inspect or evaluate them |
 
 ## Links

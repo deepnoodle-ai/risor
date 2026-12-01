@@ -130,5 +130,8 @@ fn as_and_is_in_a_program() {
     m.insert("id".to_string(), Data::Int(1));
     vars.insert("body".to_string(), Data::Map(m));
     let out = p.run(&vars).unwrap();
-    assert_eq!(out.to_data(), Data::List(vec![Data::Str("id".into())]));
+    assert_eq!(
+        out.to_data().unwrap(),
+        Data::List(vec![Data::Str("id".into())])
+    );
 }

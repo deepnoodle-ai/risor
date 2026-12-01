@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -223,61 +224,294 @@ func sameSites(want []casefile.Site, got []risor.Site) bool {
 // jsonForm writes a value in its JSON form (F9 1.1): a value of the
 // language, or of a case file. An opaque value is written as a case file
 // writes one.
+//
+// A run can build, for a few units, a value whose parts are shared and
+// whose form is larger than any memory, and the runner writes values a run
+// gave into its reports. So the form is written up to the size of the
+// default text limit (03-host.md 3.2.4 item 1) and no further: a larger
+// one is the words of 6.2 item 4. A value of a case is written by
+// valueForm, under the case's own limit.
 func jsonForm(v any) string {
-	var b strings.Builder
-	writeForm(&b, v)
-	return b.String()
+	s, ok := formWithin(v, defaultRoom)
+	if !ok {
+		return tooLarge
+	}
+	return s
 }
 
-func writeForm(b *strings.Builder, v any) {
+// tooLarge stands, in a report, for a value too large to write (6.2 item
+// 4): the words, with no quotation marks.
+const tooLarge = "a value too large to write"
+
+// defaultRoom is the most weight the form of a value may have under the
+// default text limit, 1,000,000.
+const defaultRoom = 64*1_000_000 + 63
+
+// caseRoom is the most weight the form of a value of the case may have: the
+// room of its text limit, its jsonLimit or the default (6.2 item 4). It is
+// -1 for a limit so large that no form in memory reaches it.
+func caseRoom(c *casefile.Case) int64 {
+	if c == nil || c.JSONLimit == nil {
+		return defaultRoom
+	}
+	if l := *c.JSONLimit; l <= (math.MaxInt64-63)/64 {
+		return 64*l + 63
+	}
+	return -1
+}
+
+// valueForm writes a value of the case's run for a report: its JSON form,
+// or the words of 6.2 item 4 when the size of the form passes the case's
+// text limit. The writer stops at the limit.
+func valueForm(c *casefile.Case, v any) string {
+	s, ok := formWithin(v, caseRoom(c))
+	if !ok {
+		return tooLarge
+	}
+	return s
+}
+
+// fits reports whether the form of v is within the case's text limit and
+// nests no deeper than maxFormDepth. It weighs the form and does not make
+// it.
+func fits(c *casefile.Case, v any) bool {
+	f := formWriter{room: caseRoom(c), maxDepth: maxFormDepth}
+	return f.write(v)
+}
+
+// formWithin is the JSON form of v, or false when its weight (02-evaluation.md
+// 4) passes room, -1 for none, or it nests deeper than maxFormDepth. The
+// writer stops there.
+func formWithin(v any, room int64) (string, bool) {
+	var b strings.Builder
+	f := formWriter{b: &b, room: room, maxDepth: maxFormDepth}
+	if !f.write(v) {
+		return "", false
+	}
+	return b.String(), true
+}
+
+// wholeForm writes m, an expect or a report the runner made, whole. The
+// values of a run in m passed fits, and m holds them at most wrapDepth
+// levels down, so it fails only for a value that changed since.
+func wholeForm(m any) (string, bool) {
+	var b strings.Builder
+	f := formWriter{b: &b, room: -1, maxDepth: maxFormDepth + wrapDepth}
+	if !f.write(m) || b.Len() == 0 {
+		return "", false
+	}
+	return b.String(), true
+}
+
+// formWriter writes a form, or with no builder only weighs it. w is the
+// weight written; room the most it may reach, or -1. depth is the nesting
+// of the value being written, and maxDepth the most it may reach.
+type formWriter struct {
+	b        *strings.Builder
+	w, room  int64
+	depth    int
+	maxDepth int
+}
+
+// maxFormDepth is the deepest a value of a run can be under the largest
+// depth limit (03-host.md 3.6.1). A host value deeper than that, or one
+// that holds itself, is too large to write.
+const maxFormDepth = 400
+
+// wrapDepth is the most levels an expect or a report puts around a value of
+// a run: an expect's value is 1 down, the data of its diagnostic 3 (the
+// list, the diagnostic, data).
+const wrapDepth = 3
+
+// fit reports whether n more units of weight fit, and counts them.
+func (f *formWriter) fit(n int64) bool {
+	if f.room >= 0 {
+		if n > f.room-f.w {
+			return false
+		}
+		f.w += n
+	}
+	return true
+}
+
+// put writes s, whose weight is n, or reports that it does not fit.
+func (f *formWriter) put(s string, n int64) bool {
+	if !f.fit(n) {
+		return false
+	}
+	if f.b != nil {
+		f.b.WriteString(s)
+	}
+	return true
+}
+
+func (f *formWriter) ascii(s string) bool { return f.put(s, int64(len(s))) }
+
+// quoted writes the JSON form of a string or a key, raw as the host has
+// it. Its length is tested first, without a pass over its bytes: a string
+// weighs at least a third of its bytes, and making it valid UTF-8 makes it
+// no shorter. Then it is made valid, and that form is weighed, by a pass
+// that stops at the room left, and written.
+func (f *formWriter) quoted(raw string) bool {
+	if f.room >= 0 && (int64(len(raw))+2)/3+2 > f.room-f.w {
+		return false
+	}
+	s := value.Valid(raw)
+	if f.room >= 0 {
+		w, _, ok := value.EscapedWeightTo(s, f.room-f.w-2)
+		if !ok || !f.fit(2+w) {
+			return false
+		}
+	}
+	if f.b != nil {
+		f.b.WriteByte('"')
+		value.WriteEscaped(f.b, s)
+		f.b.WriteByte('"')
+	}
+	return true
+}
+
+// number writes a number. A whole number of fewer than 16 digits is
+// written as its digits, which is its form, without a string made for it.
+func (f *formWriter) number(x float64) bool {
+	if x == math.Trunc(x) && math.Abs(x) < 1e15 {
+		var buf [24]byte
+		d := strconv.AppendInt(buf[:0], int64(x), 10)
+		if !f.fit(int64(len(d))) {
+			return false
+		}
+		if f.b != nil {
+			f.b.Write(d)
+		}
+		return true
+	}
+	return f.ascii(value.FormatNumber(x))
+}
+
+func (f *formWriter) write(v any) bool {
 	if o, ok := v.(casefile.OpaqueValue); ok {
-		fmt.Fprintf(b, `{"$opaque":{"id":%d,"type":%s}}`, o.ID, value.QuoteJSON(o.Type))
-		return
+		s := fmt.Sprintf(`{"$opaque":{"id":%d,"type":%s}}`, o.ID, value.QuoteJSON(o.Type))
+		return f.put(s, value.Weight(s))
 	}
 	switch x := v.(type) {
 	case int:
-		b.WriteString(strconv.Itoa(x))
-		return
+		return f.ascii(strconv.Itoa(x))
 	case int64:
-		b.WriteString(strconv.FormatInt(x, 10))
-		return
+		return f.ascii(strconv.FormatInt(x, 10))
 	}
-	v, _ = value.Read(v)
+	// A string is read raw: quoted tests its length before its bytes.
+	v, _ = value.ReadRaw(v)
+	if k := value.KindOf(v); k == value.List || k == value.Map {
+		if f.depth >= f.maxDepth {
+			return false
+		}
+		f.depth++
+		defer func() { f.depth-- }()
+	}
 	switch value.KindOf(v) {
 	case value.Null:
-		b.WriteString("null")
+		return f.ascii("null")
 	case value.Bool:
-		b.WriteString(strconv.FormatBool(v.(bool)))
+		return f.ascii(strconv.FormatBool(v.(bool)))
 	case value.Number:
-		b.WriteString(value.FormatNumber(v.(float64)))
+		return f.number(v.(float64))
 	case value.String:
-		b.WriteString(value.QuoteJSON(v.(string)))
+		return f.quoted(v.(string))
 	case value.List:
-		b.WriteByte('[')
-		for i, n := 0, value.Len(v); i < n; i++ {
-			if i > 0 {
-				b.WriteByte(',')
-			}
-			writeForm(b, value.At(v, i))
+		if !f.ascii("[") {
+			return false
 		}
-		b.WriteByte(']')
+		for i, n := 0, value.Len(v); i < n; i++ {
+			if i > 0 && !f.ascii(",") {
+				return false
+			}
+			if !f.write(value.At(v, i)) {
+				return false
+			}
+		}
+		return f.ascii("]")
 	case value.Map:
-		b.WriteByte('{')
-		for i, k := range value.Keys(v) {
-			if i > 0 {
-				b.WriteByte(',')
+		// Each entry is at least four characters and its key, which weighs
+		// at least a third of its bytes: a map that cannot fit stops before
+		// its keys are sorted, which compares them.
+		if !f.ascii("{") || (f.room >= 0 && int64(value.Len(v)) > (f.room-f.w)/4) {
+			return false
+		}
+		if f.room >= 0 {
+			var lb int64
+			value.ForEachKey(v, func(k string) { lb += 4 + (int64(len(k))+2)/3 })
+			if lb > f.room-f.w {
+				return false
+			}
+		}
+		for i, k := range value.KeysValid(v) {
+			if i > 0 && !f.ascii(",") {
+				return false
 			}
 			x, _ := value.Get(v, k)
-			b.WriteString(value.QuoteJSON(k))
-			b.WriteByte(':')
-			writeForm(b, x)
+			if !f.quoted(k) || !f.ascii(":") || !f.write(x) {
+				return false
+			}
 		}
-		b.WriteByte('}')
+		return f.ascii("}")
 	case value.OpaqueKind:
-		fmt.Fprintf(b, `{"$opaque":{"id":0,"type":%s}}`, value.QuoteJSON(value.OpaqueTypeName(v)))
-	default:
-		b.WriteString("null")
+		s := fmt.Sprintf(`{"$opaque":{"id":0,"type":%s}}`, value.QuoteJSON(value.OpaqueTypeName(v)))
+		return f.put(s, value.Weight(s))
 	}
+	return f.ascii("null")
+}
+
+// form is the JSON form of the outcome for a report. A value too large to
+// write is left out, and the outcome has "large": true instead, as the line
+// of the outcome command has it (6.2 item 4, suite/README.md).
+func (o *runOutcome) form(c *casefile.Case) string {
+	w := o.whole()
+	m, ok := w.(map[string]any)
+	if !ok {
+		return jsonForm(w)
+	}
+	if v, has := m["value"]; has && !fits(c, v) {
+		delete(m, "value")
+		m["large"] = true
+	}
+	return failureForm(c, m)
+}
+
+// boundData bounds the data of each diagnostic a report writes (6.2 item
+// 4: another value of a run is bounded the same way). Data whose form
+// passes the case's text limit is left out, and the diagnostic has
+// "large": true in its place, as an outcome has for its value.
+func boundData(c *casefile.Case, ds []any) {
+	for _, d := range ds {
+		if m, ok := d.(map[string]any); ok {
+			if x, has := m["data"]; has && !fits(c, x) {
+				delete(m, "data")
+				m["large"] = true
+			}
+		}
+	}
+}
+
+// failureForm writes a report's outcome or failure, m, with the data of
+// its diagnostics bounded. The values of a run left in m are within the
+// case's text limit, and its other parts are as large as values the run
+// holds: it is written whole.
+func failureForm(c *casefile.Case, m map[string]any) string {
+	ds, _ := m["diagnostics"].([]any)
+	boundData(c, ds)
+	if s, ok := wholeForm(m); ok {
+		return s
+	}
+	return tooLarge
+}
+
+// diagsForm writes a report's list of diagnostics, with their data bounded.
+func diagsForm(c *casefile.Case, ds []any) string {
+	boundData(c, ds)
+	if s, ok := wholeForm(ds); ok {
+		return s
+	}
+	return tooLarge
 }
 
 // stubType is a stub's signature text: its own, or the base's (03-host.md

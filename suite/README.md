@@ -78,6 +78,7 @@ A line is one JSON object with these fields, in this order.
 | `type`, `sites` | The inferred type as printed text, and the sites of the check, when the check passed. Absent for a case with `"check": false` |
 | `phase` | `null` when the run gave a value. Otherwise the phase that failed: `"parse"`, `"declare"`, `"check"` or `"run"` |
 | `value` | The result as JSON, when `phase` is null. An opaque value is written as in a case file: `{"$opaque": {"type": T, "id": N}}` |
+| `large` | `true`, when `phase` is null and the value is too large to write (item 4). The line then has no `value` |
 | `diagnostics` | When `phase` is not null, a list of objects with `code`, `span`, `class` and `message`. For `parse`: the first diagnostic, with `code` and `span`. For `declare`: each with `code` only, sorted by code. For `check`: every diagnostic in the order the types chapter gives, with `code` and `span`. For `run`: the one failure of an ordinary run, with all four fields; for Call-stage argument or input conformance failures (package F16, slice D2), every failure reported by `ConformAll` in argument order (up to the 100-diagnostic cap), not truncated to one |
 | `steps`, `units` | The usage of the run, when the case got as far as a run |
 | `analysis` | Package F2 only, when the text parses: the analysis report |
@@ -90,3 +91,9 @@ A line is one JSON object with these fields, in this order.
 3. Two implementations must write the same line for the same case, apart from
    the spelling of a number. A crash, a hang or an overflow of the host stack
    is a fault of the implementation.
+4. **A value too large to write.** A run can return, for a few units, a value
+   whose text is larger than any memory. So the command counts the text of
+   the value as the JSON text function does (`spec/core/03-host.md` 3.2.4),
+   with an opaque value counted as the text the line writes for it, and
+   stops when the size passes the text limit: the case's `jsonLimit` (F6
+   11.2), or the default. The line then has `"large": true` and no `value`.

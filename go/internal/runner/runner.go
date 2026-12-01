@@ -240,6 +240,9 @@ type stubState struct {
 	unmatched []string
 	firstArgs []any // the arguments of the first call that no row matched
 	checked   bool
+	// c is the case, whose text limit bounds the arguments a report writes
+	// (F9 6.2 item 4); nil for the default.
+	c *casefile.Case
 }
 
 func (st *stubState) native(name string, s *casefile.Stub) risor.Native {
@@ -500,7 +503,7 @@ var CheckedOnly bool
 func (cr *caseRun) runMode(checked, allClasses bool) Result {
 	c := cr.c
 	e := c.Expect
-	st := &stubState{checked: allClasses}
+	st := &stubState{checked: allClasses, c: c}
 	o := &runOutcome{checked: checked}
 	if cr.first == nil {
 		cr.first = o
@@ -555,7 +558,7 @@ func (cr *caseRun) runMode(checked, allClasses bool) Result {
 	if err != nil {
 		return fail(err, nil)
 	}
-	needRun := cr.forceRun || c.Entry != nil || c.Load || c.Vars != nil || e.HasValue || e.JSON != nil || e.Truthy != nil || e.Steps != nil || e.Allocated != nil || e.Phase == "run" || (!prog.HasResult() && e.Phase == "declare")
+	needRun := cr.forceRun || c.Entry != nil || c.Load || c.Vars != nil || e.HasValue || e.JSON != nil || e.JSONFails != nil || e.Truthy != nil || e.Steps != nil || e.Allocated != nil || e.Phase == "run" || (!prog.HasResult() && e.Phase == "declare")
 	if !needRun {
 		return compareResult(c, env, nil, false, nil, st, o)
 	}
@@ -594,8 +597,45 @@ func (cr *caseRun) runMode(checked, allClasses bool) Result {
 	return compareResult(c, env, v, true, &usage, st, o)
 }
 
-func fmtValue(v any) string {
-	defer func() { recover() }()
+// caseText is the JSON text of a case's value, made by the binding's own
+// function with the text limit of the case's jsonLimit, or none (F6 11.2
+// items 1 and 6).
+func caseText(c *casefile.Case, v any) (string, error) {
+	if c.JSONLimit != nil {
+		return risor.JSONText(v, risor.TextLimit(*c.JSONLimit))
+	}
+	return risor.JSONText(v)
+}
+
+// textFails applies the JSON text function to a case's value and reports
+// whether it fails with code (F6 11.2 item 7). Else it gives F of the
+// difference json (F9 6.2 item 5): the text the function gave, which is
+// within the text limit, or the code it failed with.
+func textFails(c *casefile.Case, v any, code string) (string, bool) {
+	text, err := caseText(c, v)
+	if err == nil {
+		return text, false
+	}
+	var e *risor.Error
+	if !errors.As(err, &e) || len(e.Diagnostics) == 0 {
+		return err.Error(), false
+	}
+	got := e.Diagnostics[0].Code
+	return got, got == code
+}
+
+// fmtValue writes a value for a report. The data of a failure is a value of
+// the run, which can be larger than any memory once written: its size is
+// tested first, by a writer that stops at formRoom.
+func fmtValue(v any) (s string) {
+	defer func() {
+		if recover() != nil {
+			s = ""
+		}
+	}()
+	if _, ok := formWithin(v, defaultRoom); !ok {
+		return tooLarge
+	}
 	return value.Debug(v)
 }
 
@@ -608,7 +648,7 @@ func countDiff(name string, want *int64, got int64, raw any) *Diff {
 
 func finish(diffs []Diff, st *stubState) Result {
 	if len(st.unmatched) > 0 {
-		diffs = append(diffs, Diff{"functions", st.unmatched[0], jsonForm(st.firstArgs)})
+		diffs = append(diffs, Diff{"functions", st.unmatched[0], valueForm(st.c, st.firstArgs)})
 	}
 	if len(diffs) > 0 {
 		return Result{Verdict: Fail, Diffs: diffs}
@@ -634,7 +674,7 @@ func compareResult(c *casefile.Case, env *risor.Env, v any, ran bool, u *risor.U
 	e := c.Expect
 	cr := o.cr
 	if e.IsFailure() {
-		return finish([]Diff{{"outcome", expectedOutcome(c), jsonForm(o.whole())}}, st)
+		return finish([]Diff{{"outcome", expectedOutcome(c), o.form(c)}}, st)
 	}
 	var diffs []Diff
 	if e.HasDescription {
@@ -677,15 +717,26 @@ func compareResult(c *casefile.Case, env *risor.Env, v any, ran bool, u *risor.U
 		}
 	}
 	if e.HasValue && !value.Equal(v, e.Value) {
-		diffs = append(diffs, Diff{"value", jsonForm(rawField(c, "value")), jsonForm(v)})
+		diffs = append(diffs, Diff{"value", jsonForm(rawField(c, "value")), valueForm(c, v)})
 	}
 	if e.JSON != nil { // F6 11.2: after value
-		got, err := risor.JSONText(v)
+		// F9 6.2 item 5: F is the text the function gave, or the code it
+		// failed with.
+		got, err := caseText(c, v)
 		if err != nil {
-			got = "a failure: " + err.Error()
+			got = err.Error()
+			var fe *risor.Error
+			if errors.As(err, &fe) && len(fe.Diagnostics) > 0 {
+				got = fe.Diagnostics[0].Code
+			}
 		}
-		if got != *e.JSON {
+		if err != nil || got != *e.JSON {
 			diffs = append(diffs, Diff{"json", value.QuoteJSON(*e.JSON), value.QuoteJSON(got)})
+		}
+	}
+	if e.JSONFails != nil { // F6 11.2 items 7 and 8: the value goes to the JSON text function and to nothing else
+		if found, ok := textFails(c, v, *e.JSONFails); !ok {
+			diffs = append(diffs, Diff{"json", value.QuoteJSON(*e.JSONFails), value.QuoteJSON(found)})
 		}
 	}
 	if e.Truthy != nil && *e.Truthy != value.Truthy(v) {
@@ -706,7 +757,7 @@ func compareFailure(c *casefile.Case, err *risor.Error, u *risor.Usage, st *stub
 	e := c.Expect
 	ph := string(err.Phase())
 	if !e.IsFailure() || e.Phase != ph {
-		return finish([]Diff{{"outcome", expectedOutcome(c), jsonForm(o.whole())}}, st)
+		return finish([]Diff{{"outcome", expectedOutcome(c), o.form(c)}}, st)
 	}
 	var diffs []Diff
 	if d := compareDiagnostics(c, err.Diagnostics, st.checked); d != nil {
@@ -812,7 +863,7 @@ func diagMatches(want *casefile.ExpDiag, got risor.Diagnostic, checked bool) boo
 
 func compareDiagnostics(c *casefile.Case, got []risor.Diagnostic, checked bool) *Diff {
 	e := c.Expect
-	d := &Diff{Name: "diagnostics", Expected: jsonForm(rawField(c, "diagnostics")), Found: jsonForm(diagsData(got, expectedColumns(c), e.Phase))}
+	d := &Diff{Name: "diagnostics", Expected: jsonForm(rawField(c, "diagnostics")), Found: diagsForm(c, diagsData(got, expectedColumns(c), e.Phase))}
 	switch e.Phase {
 	case "parse": // compared with the start of what the parser reported
 		if len(got) < len(e.Diagnostics) {
@@ -1084,7 +1135,7 @@ func parseCase(c *casefile.Case) (*risor.Expr, error) {
 func runAnalysis(c *casefile.Case) Result {
 	x, err := parseCase(c)
 	if err != nil {
-		return Result{Verdict: Fail, Diffs: []Diff{{"outcome", jsonForm(c.ExpectRaw), jsonForm(failureData(err.(*risor.Error)))}}}
+		return Result{Verdict: Fail, Diffs: []Diff{{"outcome", jsonForm(c.ExpectRaw), failureForm(c, failureData(err.(*risor.Error)))}}}
 	}
 	text := x.Analyze().JSON()
 	got, err := casefile.DecodeJSON([]byte(text))

@@ -18,6 +18,11 @@ pub fn program_value(text: &str) -> Result<Json, String> {
     let v = program
         .run(&vars)
         .map_err(|e| crate::render::render_line(&e.diagnostics))?;
+    // A value whose parts are shared can be larger than any memory: it is
+    // read only when its text is within the default text limit.
+    if crate::bounded::too_large(&v, Some(crate::bounded::DEFAULT_LIMIT)) {
+        return Err("the value is too large to read as a case file".into());
+    }
     let j = super::run::value_to_json(&v);
     if depth(&j) > crate::json::MAX_DEPTH {
         return Err("the value nests deeper than a case file may".into());

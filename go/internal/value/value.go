@@ -261,10 +261,25 @@ const (
 // operation yields them. A host integer whose magnitude is over 2^53 - 1, a
 // NaN and an infinity give ReadRange (03-host.md 3.4.4).
 func Read(v any) (any, ReadError) {
-	return readAt(v, v, 0)
+	return readAt(v, v, 0, false)
 }
 
-func readAt(orig, v any, ptrDepth int) (any, ReadError) {
+// ReadRaw is Read, but a string is given as the host has it, not yet made
+// valid UTF-8: a writer can test its length before it scans its bytes.
+// Valid then gives the string Read gives.
+func ReadRaw(v any) (any, ReadError) {
+	return readAt(v, v, 0, true)
+}
+
+// Valid is s made valid UTF-8, as Read makes a string (03-host.md 3.4.5).
+func Valid(s string) string {
+	if utf8.ValidString(s) {
+		return s
+	}
+	return ReplaceInvalid(s)
+}
+
+func readAt(orig, v any, ptrDepth int, raw bool) (any, ReadError) {
 	switch x := v.(type) {
 	case nil, bool, []any, map[string]any:
 		return v, ReadOK
@@ -277,7 +292,7 @@ func readAt(orig, v any, ptrDepth int) (any, ReadError) {
 		}
 		return x, ReadOK
 	case string:
-		if utf8.ValidString(x) {
+		if raw || utf8.ValidString(x) {
 			return x, ReadOK
 		}
 		return ReplaceInvalid(x), ReadOK
@@ -302,7 +317,7 @@ func readAt(orig, v any, ptrDepth int) (any, ReadError) {
 	case uint8:
 		return Num(float64(x)), ReadOK
 	case float32:
-		return Read(float64(x))
+		return readAt(orig, float64(x), ptrDepth, raw)
 	case Opaque:
 		if nilPointer(v) {
 			return nil, ReadOK // R411: a nil pointer is null
@@ -312,7 +327,7 @@ func readAt(orig, v any, ptrDepth int) (any, ReadError) {
 		return v, ReadOK
 	case encoding.TextMarshaler:
 		if s, ok := marshalText(x); ok {
-			return Read(s)
+			return readAt(s, s, 0, raw)
 		}
 		return nil, ReadOK // null when MarshalText fails (F1 6.2)
 	}
@@ -324,19 +339,19 @@ func readAt(orig, v any, ptrDepth int) (any, ReadError) {
 		if ptrDepth >= maxPtrDepth {
 			return deepPointer{orig}, ReadOK
 		}
-		return readAt(orig, rv.Elem().Interface(), ptrDepth+1)
+		return readAt(orig, rv.Elem().Interface(), ptrDepth+1, raw)
 	// F1 6.2: a value of a named bool, string or number type, such as
 	// time.Duration, is read as one of its kind.
 	case reflect.Bool:
 		return rv.Bool(), ReadOK
 	case reflect.String:
-		return Read(rv.String())
+		return readAt(orig, rv.String(), ptrDepth, raw)
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
 		return readInt(rv.Int())
 	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
 		return readUint(rv.Uint())
 	case reflect.Float32, reflect.Float64:
-		return Read(rv.Float())
+		return readAt(orig, rv.Float(), ptrDepth, raw)
 	}
 	if KindOf(v) == Null {
 		return nil, ReadOK
@@ -562,6 +577,35 @@ func Keys(v any) []string {
 	return keys
 }
 
+// KeysValid gives the keys of a map in the order a text writes them: code
+// point order of each key made valid UTF-8 (03-host.md 3.4.5), keys of one
+// valid form in the order of Keys. Each is the key as the host has it, for
+// the lookup. When every key is valid, as is usual, this is Keys, and no
+// key is copied.
+func KeysValid(v any) []string {
+	keys := Keys(v)
+	for _, k := range keys {
+		if !utf8.ValidString(k) {
+			return sortValid(keys)
+		}
+	}
+	return keys
+}
+
+func sortValid(keys []string) []string {
+	valid := make([]string, len(keys))
+	order := make([]int, len(keys))
+	for i, k := range keys {
+		valid[i], order[i] = Valid(k), i
+	}
+	sort.SliceStable(order, func(a, b int) bool { return valid[order[a]] < valid[order[b]] })
+	out := make([]string, len(keys))
+	for i, j := range order {
+		out[i] = keys[j]
+	}
+	return out
+}
+
 // ForEachKey calls fn for each key of a map, in no particular order.
 func ForEachKey(v any, fn func(k string)) {
 	if m, ok := v.(map[string]any); ok {
@@ -721,6 +765,67 @@ func FormatNumber(f float64) string {
 	return s + "e-" + strconv.Itoa(1-n)
 }
 
+// AppendNumber appends the text FormatNumber gives for f to dst, with no
+// allocation of its own.
+func AppendNumber(dst []byte, f float64) []byte {
+	if f == 0 {
+		return append(dst, '0')
+	}
+	if f < 0 {
+		dst = append(dst, '-')
+		f = -f
+	}
+	// Shortest digits that read back: d.ddddde±x.
+	var buf [32]byte
+	e := strconv.AppendFloat(buf[:0], f, 'e', -1, 64)
+	var digits [24]byte
+	k, i := 0, 0
+	for ; e[i] != 'e'; i++ {
+		if e[i] != '.' {
+			digits[k] = e[i]
+			k++
+		}
+	}
+	neg := e[i+1] == '-'
+	x := 0
+	for _, c := range e[i+2:] {
+		x = x*10 + int(c-'0')
+	}
+	if neg {
+		x = -x
+	}
+	n := x + 1
+	switch {
+	case k <= n && n <= 21:
+		dst = append(dst, digits[:k]...)
+		for j := k; j < n; j++ {
+			dst = append(dst, '0')
+		}
+		return dst
+	case 0 < n && n < k:
+		dst = append(dst, digits[:n]...)
+		dst = append(dst, '.')
+		return append(dst, digits[n:k]...)
+	case -6 < n && n <= 0:
+		dst = append(dst, '0', '.')
+		for j := n; j < 0; j++ {
+			dst = append(dst, '0')
+		}
+		return append(dst, digits[:k]...)
+	}
+	dst = append(dst, digits[0])
+	if k > 1 {
+		dst = append(dst, '.')
+		dst = append(dst, digits[1:k]...)
+	}
+	if n-1 >= 0 {
+		dst = append(dst, 'e', '+')
+		return strconv.AppendInt(dst, int64(n-1), 10)
+	}
+	dst = append(dst, 'e', '-')
+	return strconv.AppendInt(dst, int64(1-n), 10)
+}
+
 // QuoteJSON returns the JSON form of a string (01-language.md 12).
 func QuoteJSON(s string) string {
 	var b strings.Builder
@@ -779,6 +884,48 @@ func EscapeExtra(s string) int {
 		}
 	}
 	return n
+}
+
+// EscapedWeightTo weighs the inside of the JSON form of s, as WriteEscaped
+// writes it: the weight of s and what its escapes add, each of which is
+// ASCII. It gives that weight, the bytes the escapes add, and true when the
+// weight is at most limit; else false, found without passing the rest of
+// the string. s is valid UTF-8.
+func EscapedWeightTo(s string, limit int64) (w, extra int64, ok bool) {
+	for i := 0; i < len(s); {
+		c := s[i]
+		switch {
+		case c < 0x20:
+			switch c {
+			case '\b', '\f', '\n', '\r', '\t':
+				extra++
+			default:
+				extra += 5
+			}
+			w++
+			i++
+		case c == '"' || c == '\\':
+			extra++
+			w++
+			i++
+		case c < 0x80:
+			w++
+			i++
+		case c < 0xE0:
+			w++
+			i += 2
+		case c < 0xF0:
+			w++
+			i += 3
+		default:
+			w += 2
+			i += 4
+		}
+		if w+extra > limit {
+			return w + extra, extra, false
+		}
+	}
+	return w + extra, extra, true
 }
 
 // IsWord reports whether s is a word of 01-language.md 2.4.

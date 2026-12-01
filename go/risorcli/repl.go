@@ -28,6 +28,9 @@ type Session struct {
 	// internal maps each name shadow gave a held binding to the name its
 	// author wrote, so that no internal name reaches the user.
 	internal map[string]string
+	// textLimit is the text limit of each value the session writes: the
+	// allocation limit of its environment's runs (03-host.md 3.2.4 item 3).
+	textLimit int64
 }
 
 // EntryResult is the outcome of evaluating one REPL entry.
@@ -44,7 +47,7 @@ type EntryResult struct {
 
 // NewSession starts a REPL session in env with vars.
 func NewSession(env *risor.Env, vars risor.Map) *Session {
-	return &Session{env: env, vars: vars}
+	return &Session{env: env, vars: vars, textLimit: AllocationLimit(env)}
 }
 
 // Reset forgets all held const lines and their cached values.
@@ -99,7 +102,9 @@ func (s *Session) Eval(entry string) EntryResult {
 	if !hasExpr {
 		return EntryResult{}
 	}
-	js, err := risor.JSONText(v)
+	// The value is written with the allocation limit of the run as its text
+	// limit: one too large to write is allocation-exceeded, with no value.
+	js, err := risor.JSONText(v, risor.TextLimit(s.textLimit))
 	if err != nil {
 		if ds, ok := diagnosticsOf(err); ok && len(ds) > 0 && ds[0].Code == "wrong-kind" {
 			return EntryResult{Value: "an opaque value, which cannot be shown\n"}

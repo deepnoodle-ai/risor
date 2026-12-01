@@ -3717,63 +3717,10 @@ fn scalar_eq(a: &Value<'_>, b: &Value<'_>) -> bool {
     }
 }
 
-/// The JSON text of a result (`03-host.md` 3.2.4): keys in code point order,
-/// numbers in the rendering of `01-language.md`. It fails with
-/// `wrong-kind` on an opaque value and `depth-exceeded` past depth 200.
-pub fn to_json(v: &Value<'_>) -> Result<String, &'static str> {
-    fn go(v: &Value<'_>, out: &mut String, depth: u32) -> Result<(), &'static str> {
-        match v {
-            Value(ValueInner::Null) => out.push_str("null"),
-            Value(ValueInner::Bool(b)) => out.push_str(if *b { "true" } else { "false" }),
-            Value(ValueInner::Num(n)) => number::push_text(out, *n),
-            Value(ValueInner::BadNum) => return Err("number-range"),
-            Value(ValueInner::Str(s)) => {
-                out.push('"');
-                for c in s.as_str().chars() {
-                    push_json_char(out, c);
-                }
-                out.push('"');
-            }
-            Value(ValueInner::Opaque(_)) => return Err("wrong-kind"),
-            Value(ValueInner::List(_)) | Value(ValueInner::HList(_)) => {
-                if depth + 1 > 200 {
-                    return Err(DEPTH_EXCEEDED);
-                }
-                out.push('[');
-                for i in 0..v.len().unwrap_or(0) {
-                    if i > 0 {
-                        out.push(',');
-                    }
-                    go(&v.elem(i), out, depth + 1)?;
-                }
-                out.push(']');
-            }
-            Value(ValueInner::Map(_)) | Value(ValueInner::HMap(_)) => {
-                if depth + 1 > 200 {
-                    return Err(DEPTH_EXCEEDED);
-                }
-                out.push('{');
-                for (i, (k, x)) in v.entries().iter().enumerate() {
-                    if i > 0 {
-                        out.push(',');
-                    }
-                    go(&Value(ValueInner::Str(k.clone())), out, depth + 1)?;
-                    out.push(':');
-                    go(x, out, depth + 1)?;
-                }
-                out.push('}');
-            }
-        }
-        Ok(())
-    }
-    let mut out = String::new();
-    go(v, &mut out, 0)?;
-    Ok(out)
-}
-
 impl<'h> Value<'h> {
-    /// An owned copy of a value as host data, for a host that keeps a result.
-    pub fn owned(&self) -> Data {
+    /// An owned copy of a value as host data, for a host that keeps a
+    /// result: [`Value::to_data`], with the default copy limit.
+    pub fn owned(&self) -> Result<Data, crate::diag::Error> {
         self.to_data()
     }
 }

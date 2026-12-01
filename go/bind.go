@@ -191,9 +191,23 @@ func (c *funcConfig) typeOf(b *derivation) string {
 // error fn returns fails the call with function-error, and a panic with
 // function-panic. The result is returned to the run as a host value
 // (03-host.md 3.4), so an integer past 2^53 - 1 fails the run with
-// number-range where it is read. An adapted function charges nothing
-// beyond the step of its call; one that takes *Call charges through it, as
-// a hand-written Native does.
+// number-range where it is read.
+//
+// The copy of an argument into its Go parameter type is work of the run
+// (03-host.md 3.5.2 item 10). A list or a map that is copied charges the run
+// allocation units before it is copied, by the count of Decode: 1 + n for
+// a list of n elements, 1 + n for a map of n entries or a struct filled
+// from one, at each place a value stands. A string or a key counts
+// nothing, since Go shares its bytes; text copied for an UnmarshalText or
+// an UnmarshalJSON inside a list or a map counts its size. The copy tests
+// the run's deadline and cancellation signal at least once in every 1,024
+// values. Past a limit the call fails with allocation-exceeded,
+// deadline-exceeded or cancelled, which catch does not catch, and fn is not
+// called. An argument that is not a list or a map, a value of the
+// parameter's Go type and an any parameter copy nothing and charge
+// nothing, so a call that passes numbers, strings and bools charges only
+// the step of its call. A function that takes *Call charges what it adds
+// through it, as a hand-written Native does.
 //
 // The adapter uses no reflection when fn has one of these shapes, where
 // each parameter type is string, int, int64, float64, bool or any, and T
@@ -787,13 +801,25 @@ func quickly(k reflect.Kind, v any, dst reflect.Value) bool {
 
 // slow converts args[i] into *dst, for an argument the adapter's fast
 // test did not take. It gives the error of an argument that does not
-// convert.
+// convert. The fast adapters convert to a bool, a string, a number, an any
+// or the receiver's type, none of which copies a list or a map, so slow
+// charges nothing.
 func (a *adapter) slow(args []any, i int, dst any) error {
-	return a.conv(args, i, reflect.ValueOf(dst).Elem())
+	return a.conv(nil, args, i, reflect.ValueOf(dst).Elem())
 }
 
-// conv converts args[i] into dst, a settable value of type a.in[i].
-func (a *adapter) conv(args []any, i int, dst reflect.Value) error {
+// conv converts args[i] into dst, a settable value of type a.in[i]. The
+// copy of a list or a map is work of the run of c (03-host.md 3.5.2 item
+// 10): it charges c's run 1 + n units for each list of n elements and each
+// map of n entries before it copies them, and nothing for a string or a
+// key, whose bytes Go shares. It tests the run's deadline and cancellation
+// signal as it goes. A charge or a test that fails gives the run's limit
+// error: the run ends with it, and the function is not called. An argument
+// that is not a list or a map, and a value of the parameter's Go type,
+// charge nothing. The JSON text made for a parameter with UnmarshalJSON may
+// not pass what the run may still allocate: past it, the run fails with
+// allocation-exceeded.
+func (a *adapter) conv(c *Call, args []any, i int, dst reflect.Value) error {
 	v := args[i]
 	if v != nil {
 		if rv := reflect.ValueOf(v); rv.Type() == dst.Type() {
@@ -805,7 +831,19 @@ func (a *adapter) conv(args []any, i int, dst reflect.Value) error {
 		return nil
 	}
 	d := &decoder{args: true, max: 1}
-	d.decode(v, dst, []any{}, 0)
+	if c != nil {
+		// An argument that is not a list or a map counts nothing (it is
+		// read at depth 0, and only what is below the arguments counts), but
+		// is under the run's limits all the same.
+		d.m = &copyMeter{call: c}
+		if a.variadic && i == len(a.in)-1 {
+			d.top = 1 // the rest arguments, gathered into one list
+		}
+	}
+	d.decode(v, dst, nil, 0)
+	if d.m != nil && d.m.err != nil {
+		return d.m.err
+	}
 	if len(d.fails) == 0 {
 		return nil
 	}
@@ -915,7 +953,7 @@ func (a *adapter) reflective(fv reflect.Value) Native {
 				continue
 			}
 			v := reflect.New(a.in[i]).Elem()
-			if err := a.conv(args, i, v); err != nil {
+			if err := a.conv(c, args, i, v); err != nil {
 				return nil, err
 			}
 			in[j] = v

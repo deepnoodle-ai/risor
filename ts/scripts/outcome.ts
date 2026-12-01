@@ -1,7 +1,10 @@
 // The outcome command (suite/README.md): `node scripts/outcome.ts FILE` writes one
 // line of JSON for each case of a case file, in order. Status 0 when every
 // case has its line; status 2, with a message on standard error, when the
-// file is invalid (03 3.10.10). It sets no deadline and reads no clock.
+// file is invalid (03 3.10.10). It sets no deadline and reads no clock. A
+// value whose text passes the case's `jsonLimit`, or 1,000,000 units, is
+// written as `"large": true` with no `value` (suite/README.md, item 4 of the
+// lines): the writer stops at the limit and walks no further.
 
 import { loadCaseFile } from "../src/suite/casefile.ts";
 import { outcomeLine } from "../src/suite/outcome.ts";

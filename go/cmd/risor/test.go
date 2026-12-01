@@ -269,8 +269,10 @@ func caseLine(file string, r risorcli.CaseResult) string {
 	return jsonLine(m)
 }
 
+// jsonLine writes a report line. It holds strings the runner made, each
+// bounded by the runner, and no value of a run, so it has no text limit.
 func jsonLine(m map[string]any) string {
-	s, _ := risor.JSONText(m)
+	s, _ := risor.JSONText(m, risor.TextLimit(risor.NoLimit))
 	return s
 }
 

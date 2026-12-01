@@ -278,10 +278,12 @@ adds no rule to it. As a contract of a load it is:
    `01-language.md` 6.3.
 2. Text, not bytes. Where a binding gives bytes, they are the UTF-8 encoding
    of the text, with no byte order mark and no line end after it.
-3. It is not a run. It charges nothing and has no limits but its depth.
+3. It is not a run. It charges nothing to a run. Its limits are its depth and
+   the text limit of `03-host.md` 3.2.4.
 4. It fails as `03-host.md` 3.2.4 says, with no span: `wrong-kind` on an opaque
    value at any depth; `depth-exceeded` on nesting deeper than 200, the
-   default depth limit, whatever the environment's depth limit is.
+   default depth limit, whatever the environment's depth limit is;
+   `allocation-exceeded` when the text passes the text limit.
 5. A result may share memory with host data (`03-host.md` 3.4.2). The JSON
    text reads host data as a run does: a map's keys in code point order
    whatever the host's order, a host `-0.0` as `0`, text that is not valid with
@@ -340,7 +342,7 @@ its diagnostics.
 | 2. Check and compile | Compile with the check, T as the expected result. A load never compiles without the check | Phase `check`: every diagnostic, `result-mismatch` among them at the places of 2.3. A `declare`-phase failure of step 2 (such as `no-result` of F16 12.3 item 4) reports step 0 |
 | 3. Run | Run, with the variables and the signal | Phase `run`: one diagnostic, with its span |
 | 4. Conform | The function that reports every failure (F8 6) on v and T, with a maximum the host gives | Phase `run`: one or more diagnostics, each with code `not-conforming`, class `value`, the path and message of F4 4.4, and no span; the list ends with `steps-exceeded` or `depth-exceeded` when the function reaches a limit (F8 6.4) |
-| 5. Decode | The decode of v into H (6), when H is given | Phase `run`: the codes of 6.1, each with a path and no span |
+| 5. Decode | The decode of v into H (6), when H is given | Phase `run`: the codes of 6.1, each with a path and no span; `allocation-exceeded` past the copy limit (6.1 item 12), with neither |
 
 1. **Step 4 is always made.** It is not part of the run's usage. It counts
    steps against the default step limit of F4 7.3, 1,000,000, whatever the
@@ -436,8 +438,8 @@ value of H. Let D(H) be the type the binding derives from H (F1 6).
 2. **What it gives,** when it does not fail: the value of H that holds v, field
    by field, under the naming rules by which F1 6 presents H. A binding need
    not make the JSON text of v (4) to give it.
-3. **It is not a run.** It charges nothing, has no limits but the depth of 4.1
-   item 4, and cannot be cancelled.
+3. **It is not a run.** It charges nothing to a run and cannot be cancelled.
+   Its limits are the depth of 4.1 item 4 and the copy limit of item 12.
 4. **It copies.** What it gives shares no memory with v or with host data.
 5. So, by item 1:
 
@@ -469,6 +471,30 @@ value of H. Let D(H) be the type the binding derives from H (F1 6).
     of F8 6.2. When it fails, what it gives is not specified.
 11. A number decoded into a host floating type of 64 bits is the same number.
     Into a narrower floating type it is rounded to nearest, ties to even.
+12. **The copy limit.** A decode copies v at the size of its tree, and a run
+    can build a value whose parts are shared for a few units. So a decode
+    counts what it copies, in units:
+
+    | Copied | Count |
+    | --- | --- |
+    | A list of `n` elements | 1 + `n` |
+    | A map of `n` entries | 1 + `n`, and the size of each key |
+    | A string | Its size (`02-evaluation.md` 4 item 2) |
+    | A null, a bool, a number | 0 |
+
+    A value counts at each place it stands. A string or a key that a binding
+    shares with v counts as one it copies, so the count of a value is the
+    same in every binding. When the count passes the limit the decode fails
+    with `allocation-exceeded`, with no path and no span, and stops: it
+    charges before it copies. Whether it also reports other failures of
+    the value is a binding rule. The diagnostic is the one of the text limit
+    (`03-host.md` 3.2.4 item 2), with the copy limit as its `limit`. The limit is one a host gives as it gives the
+    allocation limit (`03-host.md` 3.6.1), a whole number or off. Given none,
+    and in a load (5.2) whatever the environment's limits are, it is the
+    default allocation limit, 1,000,000 units. A list of 50 references to
+    one string of weight 6,400,000 counts 51 for the list and 5,000,000 for
+    the strings: it is refused, where it was 50 copies of the string
+    (`15-build-rulings.md` R419).
 
 ### 6.2 What step 4 guarantees the decode
 
@@ -737,6 +763,14 @@ risor eval FILE [--type TEXT | --schema FILE] [--format text|json]
    fails with that diagnostic.
 6. A tool may offer `--pretty`, which writes an indented JSON text. Its text
    is not specified (4.3).
+7. **The text limit.** The command makes the JSON text with the allocation
+   limit it gave the run (`03-host.md` 3.2.4 item 3): the default, or the one
+   of `--allocation` (F12 4.3). The rendering of `--format text` has the same
+   limit, counted on its text in the same way, and fails with
+   `allocation-exceeded` and no span. In both forms the command stops at the
+   limit and writes no value. So `eval` of a program whose value is a list
+   shared at each of 24 levels, run with `--allocation 1000`, fails with
+   `allocation-exceeded`.
 
 ### 9.3 `check`
 

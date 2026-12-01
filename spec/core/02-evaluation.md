@@ -720,7 +720,9 @@ reference evaluation:
 
 1. the same value, or the same failure as section 9 counts it;
 2. the same usage at the end of the run, at every call of a host function, and
-   whenever `catch` catches a failure, before the error value is charged;
+   whenever `catch` catches a failure, before the error value is charged.
+   The units a binding charges for an argument it copies (`03-host.md` 3.5.2
+   item 10) are apart from this;
 3. a failure of class `limit` exactly when the reference has one, and never a
    call of a host function that the reference would not make.
 

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"math"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -67,6 +68,54 @@ func TestEvalTextHonorsLimits(t *testing.T) {
 	code, out, errOut = runCLI("eval", big, "--steps", "2000000", "--allocation", "2000000")
 	assert.Equal(t, code, 0, errOut)
 	assert.True(t, strings.HasPrefix(out, "[0,1,2,"))
+}
+
+// sharedList is a program whose value is a list shared at each of n
+// levels: a few units for a text of 2^(n+3) characters.
+func sharedList(n int) string {
+	var b strings.Builder
+	b.WriteString("const a0 = [1, 2];\n")
+	for i := 1; i <= n; i++ {
+		b.WriteString("const a" + strconv.Itoa(i) + " = [a" + strconv.Itoa(i-1) + ", a" + strconv.Itoa(i-1) + "];\n")
+	}
+	b.WriteString("a" + strconv.Itoa(n) + "\n")
+	return b.String()
+}
+
+// eval writes each form of its value with the allocation limit of the run
+// as its text limit (F10 9.2 item 7, F12 4.4 item 5): past it, the run's
+// allocation-exceeded on standard error and nothing on standard output.
+func TestEvalTextLimit(t *testing.T) {
+	dir := t.TempDir()
+	big := put(t, dir, "big.risor", sharedList(30))
+	for _, form := range [][]string{nil, {"--format", "json"}, {"--pretty"}} {
+		args := append([]string{"eval", big, "--steps", "1000", "--allocation", "1000"}, form...)
+		code, out, errOut := runCLI(args...)
+		assert.Equal(t, code, 1, form)
+		assert.Equal(t, out, "", form)
+		assert.True(t, strings.Contains(errOut, "allocation-exceeded"), errOut)
+		assert.True(t, strings.Contains(errOut, "limit of 1000 allocation units"), errOut)
+	}
+	// Five levels: the run needs 18 units, and its text of 253 characters
+	// has size 3.
+	small := put(t, dir, "small.risor", sharedList(5))
+	code, out, errOut := runCLI("eval", small, "--allocation", "20")
+	assert.Equal(t, code, 0, errOut)
+	assert.Equal(t, len(out), 254)
+	// The indented text is counted: of size 35, it does not fit.
+	code, out, _ = runCLI("eval", small, "--allocation", "20", "--pretty")
+	assert.Equal(t, code, 1)
+	assert.Equal(t, out, "")
+	// A string of 640 line ends needs 11 units. Rendered as itself it has
+	// size 10; its JSON form, each written as \n, has size 20.
+	nl := put(t, dir, "nl.risor", `"\n".repeat(640)`)
+	code, out, errOut = runCLI("eval", nl, "--allocation", "11")
+	assert.Equal(t, code, 0, errOut)
+	assert.Equal(t, out, strings.Repeat("\n", 641))
+	code, out, errOut = runCLI("eval", nl, "--allocation", "11", "--format", "json")
+	assert.Equal(t, code, 1)
+	assert.Equal(t, out, "")
+	assert.True(t, strings.Contains(errOut, `"code":"allocation-exceeded"`), errOut)
 }
 
 func TestJSONTextHostNumberRange(t *testing.T) {

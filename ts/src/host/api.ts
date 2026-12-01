@@ -27,8 +27,8 @@ import { functionCounts, FUNCTIONS, GROUP_CONSTANTS, GROUP_FUNCTIONS } from "../
 import "../library/groups.ts";
 import "../library/math.ts";
 import "../library/core.ts";
-import { ABSENT, Classifier, DEFAULT_CLASSIFIER, jsonString, mapGet, mapKeys, readHost, sortKeys, truthy as truthyOf, BAD_NUMBER } from "../value/value.ts";
-import { numberToText } from "../value/number.ts";
+import { ABSENT, Classifier, DEFAULT_CLASSIFIER, div64, jsonString, mapGet, mapKeysWithin, readHost, truthy as truthyOf, BAD_NUMBER } from "../value/value.ts";
+import { boundedJson, DEFAULT_SIZE_LIMIT, maxWeight } from "../value/bounded.ts";
 import { declare, DEFAULT_LIMITS } from "./env.ts";
 import { check, spanKey } from "../types/check.ts";
 import type { CheckEnv, CheckSig, Expected as CheckExpected, Site as InnerSite } from "../types/check.ts";
@@ -256,36 +256,62 @@ export function truthy(value: unknown): boolean {
   return truthyOf(value);
 }
 
-/** The JSON text of a result (03 3.2.4). Throws RisorError on an opaque value or on nesting past 200. */
-export function jsonText(value: unknown): string {
-  return jsonTextOf(value, DEFAULT_CLASSIFIER);
+/**
+ * The JSON text of a result (03 3.2.4): keys in code point order, no white
+ * space. Not a run: it charges nothing. Throws RisorError of phase `run`, with
+ * no span: `wrong-kind` on an opaque value, `depth-exceeded` on nesting past
+ * 200, `number-range` on a host number that cannot enter the language, and
+ * `allocation-exceeded` (class `limit`) when the text passes its limit.
+ *
+ * The limit is in allocation units, given as the allocation limit is given
+ * (`Limits.allocation`): a whole number of 0 or more, or `null` for none. The
+ * default is 1,000,000. A text may weigh 64 × limit + 63 UTF-16 code units, so
+ * the default allows about 64 MB. A value a run built cheaply can share its
+ * parts, and its text can be far larger than the run's usage, so the writer
+ * stops at the limit; its time and memory are bounded by the limit, not by the
+ * value. A host that writes a result for another party gives the allocation
+ * limit it gave the run (03 3.2.4 item 3). A limit that is not a whole number
+ * of 0 or more, or null, is `bad-limit`, of phase `declare`.
+ *
+ *   jsonText(value)                    // at most 1,000,000 units
+ *   jsonText(value, { limit: 1000 })   // the run's allocation limit, say
+ *   jsonText(value, { limit: null })   // no limit
+ */
+export function jsonText(value: unknown, options?: { limit?: number | null }): string {
+  return jsonTextOf(value, DEFAULT_CLASSIFIER, sizeLimitOf(options?.limit, "text"));
 }
 
-/** Internal: `jsonText` with the opaque tests of an environment. */
-export function jsonTextOf(value: unknown, cls: Classifier): string {
+/**
+ * Internal: a limit of size as a host gives it (03 3.2.4 item 1, f10 6.1 item
+ * 12): undefined is the default, null is none (Infinity). Throws RisorError
+ * `bad-limit` for anything else that is not a whole number of 0 or more.
+ */
+export function sizeLimitOf(limit: number | null | undefined, what: "text" | "copy"): number {
+  if (limit === undefined) return DEFAULT_SIZE_LIMIT;
+  if (limit === null) return Infinity;
+  if (typeof limit !== "number" || !Number.isSafeInteger(limit) || limit < 0) throw declareError("bad-limit", `the ${what} limit must be a whole number of 0 or more, or off`);
+  return limit;
+}
+
+/** Internal: the failure of a limit of size (03 3.2.4 item 2): the diagnostic of a run past its allocation limit, with that limit. */
+export function sizeFailure(limit: number, cls: Classifier): InnerDiagnostic {
+  return { phase: "run", code: "allocation-exceeded", class: "limit", message: messageOf(new RunFailure("allocation-exceeded", undefined, "default", { limit }), cls) };
+}
+
+/** Internal: `jsonText` with the opaque tests of an environment, and a text limit in units (Infinity for none). */
+export function jsonTextOf(value: unknown, cls: Classifier, limit: number = DEFAULT_SIZE_LIMIT): string {
   const fail = (code: string, template: string): never => {
     throw new RisorError([{ phase: "run", code, message: messageOf(new RunFailure(code, undefined, template, { limit: 200 }), cls) }]);
   };
-  const walk = (v: unknown, depth: number): string => {
-    v = readHost(v);
-    if (v === BAD_NUMBER) fail("number-range", "host");
-    switch (cls.kind(v)) {
-      case "null": return "null";
-      case "bool": return String(v);
-      case "number": return numberToText(Number(v));
-      case "string": return jsonString(v as string);
-      case "opaque": return fail("wrong-kind", "json");
-      case "list":
-        if (depth >= 200) fail("depth-exceeded", "default");
-        return "[" + (v as unknown[]).map((x) => walk(x, depth + 1)).join(",") + "]";
-      case "map": {
-        if (depth >= 200) fail("depth-exceeded", "default");
-        const keys = sortKeys(mapKeys(v as object));
-        return "{" + keys.map((k) => jsonString(k) + ":" + walk(mapGet(v as object, k), depth + 1)).join(",") + "}";
-      }
-    }
-  };
-  return walk(value, 0);
+  const text = boundedJson(value, {
+    kind: (v) => cls.kind(v),
+    opaque: () => fail("wrong-kind", "json"),
+    badNumber: () => fail("number-range", "host"),
+    maxDepth: 200,
+    deep: () => fail("depth-exceeded", "default"),
+  }, maxWeight(limit));
+  if (text === null) throw failure([sizeFailure(limit, cls)], null);
+  return text;
 }
 
 function countsOf(type: string): Counts {
@@ -607,7 +633,12 @@ export interface LoadOptions extends SourceOptions {
   signal?: AbortSignal;
   /** The most failures step 4 reports (f10 5.2 item 1). Default 1; below 1 is read as 1. */
   max?: number;
-  /** Make step 5, the decode into plain data (f10 6.6). Default true. */
+  /**
+   * Make step 5, the decode into plain data (f10 6.6). Default true. Its copy
+   * limit is the default of `decode`, 1,000,000 units, whatever the
+   * environment's limits are (f10 6.1 item 12). For another limit, pass
+   * `false` and call `decode(value, { limit })` on the value.
+   */
   decode?: boolean;
 }
 
@@ -626,30 +657,57 @@ export class LoadError extends RisorError {
   }
 }
 
-/** Internal: the decode, its failure as data. */
-export function tryDecode(value: unknown, cls: Classifier = DEFAULT_CLASSIFIER): { ok: true; value: unknown } | { ok: false; diagnostic: InnerDiagnostic } {
+/**
+ * Internal: the decode, its failure as data. `limit` is the copy limit in
+ * units (f10 6.1 item 12), Infinity for none: the decode counts 1 + n for a
+ * list or a map of n, the size of each key and of each string, at each place a
+ * value stands, and charges before it copies.
+ */
+export function tryDecode(value: unknown, cls: Classifier = DEFAULT_CLASSIFIER, limit: number = DEFAULT_SIZE_LIMIT): { ok: true; value: unknown } | { ok: false; diagnostic: InnerDiagnostic } {
   class Stop {
     readonly d: InnerDiagnostic;
     constructor(d: InnerDiagnostic) {
       this.d = d;
     }
   }
+  let count = 0;
+  const charge = (n: number): void => {
+    count += n;
+    if (count > limit) throw new Stop(sizeFailure(limit, cls));
+  };
   const walk = (v: unknown, path: (string | number)[]): unknown => {
+    // A string is charged by its length before it is read: making it well formed keeps its length.
+    if (typeof v === "string") {
+      charge(div64(v.length));
+      return readHost(v);
+    }
     v = readHost(v);
     if (v === BAD_NUMBER) throw new Stop({ phase: "run", code: "number-range", path, message: "the host number cannot enter the language" });
     switch (cls.kind(v)) {
       case "null": return null;
       case "bool": return v;
       case "number": return Number(v) + 0;
-      case "string": return v;
+      case "string":
+        charge(div64((v as string).length));
+        return v;
       case "list": {
         if (path.length >= 200) throw new Stop({ phase: "run", code: "depth-exceeded", message: messageOf(new RunFailure("depth-exceeded", undefined, "default", { limit: 200 }), cls) });
-        return (v as unknown[]).map((x, i) => walk(x, [...path, i]));
+        const xs = v as unknown[];
+        charge(1 + xs.length);
+        return xs.map((x, i) => walk(x, [...path, i]));
       }
       case "map": {
         if (path.length >= 200) throw new Stop({ phase: "run", code: "depth-exceeded", message: messageOf(new RunFailure("depth-exceeded", undefined, "default", { limit: 200 }), cls) });
+        // 1 + n and the size of each key, charged as the keys are read: a map
+        // that cannot fit is refused before the rest of its keys are read.
+        charge(1);
+        const keys = mapKeysWithin(v as object, limit - count, (k) => 1 + div64(k.length));
+        if (keys === null) throw new Stop(sizeFailure(limit, cls));
+        let n = keys.length;
+        for (const k of keys) n += div64(k.length);
+        charge(n);
         const out: Record<string, unknown> = {};
-        for (const k of mapKeys(v as object)) Object.defineProperty(out, k, { value: walk(mapGet(v as object, k), [...path, k]), enumerable: true, writable: true, configurable: true });
+        for (const k of keys) Object.defineProperty(out, k, { value: walk(mapGet(v as object, k), [...path, k]), enumerable: true, writable: true, configurable: true });
         return out;
       }
       default:
@@ -669,11 +727,23 @@ export function tryDecode(value: unknown, cls: Classifier = DEFAULT_CLASSIFIER):
  * map is an object whose own properties are exactly its keys, and a list an
  * Array. An opaque value is not-conforming at its path; a host number that
  * cannot enter the language is number-range; nesting deeper than 200 is
- * depth-exceeded with no path. Not a run: nothing is charged. Throws
+ * depth-exceeded with no path. Not a run: nothing is charged to a run. Throws
  * RisorError of phase `run`.
+ *
+ * The copy has a limit in allocation units (f10 6.1 item 12), given as the
+ * allocation limit is given: a whole number of 0 or more, or `null` for none.
+ * The default is 1,000,000. The decode counts 1 + n for each list or map of n,
+ * and the size of each key and each string (its UTF-16 length / 64, rounded
+ * down), at each place a value stands, so a value whose parts are shared counts
+ * at the size of its tree. Past the limit it stops before it copies more, with
+ * `allocation-exceeded` (class `limit`, no path). A limit that is not a whole
+ * number of 0 or more, or null, is `bad-limit`, of phase `declare`.
+ *
+ *   decode(value)                    // at most 1,000,000 units
+ *   decode(value, { limit: null })   // no limit
  */
-export function decode(value: unknown): unknown {
-  const d = tryDecode(value);
+export function decode(value: unknown, options?: { limit?: number | null }): unknown {
+  const d = tryDecode(value, DEFAULT_CLASSIFIER, sizeLimitOf(options?.limit, "copy"));
   if (!d.ok) throw failure([d.diagnostic], null);
   return d.value;
 }

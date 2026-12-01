@@ -43,6 +43,16 @@ describe("server rendering", () => {
     assert.doesNotMatch(html, /role="tree/);
   });
 
+  test("a value whose tree passes its limit is not shown, nor its text", () => {
+    // A list of 1,000 counts 1,001 units as a tree.
+    const json = JSON.stringify(Array.from({ length: 1000 }, (_, i) => i));
+    const html = renderToString(<RisorValue json={json} limit={1000} />);
+    assert.match(html, /risor-value-large/);
+    assert.match(html, /too large to show/);
+    assert.doesNotMatch(html, /999/);
+    assert.match(renderToString(<RisorValue json={json} limit={1001} />), /risor-v-number/);
+  });
+
   test("a failed run: its problems with a caret under the line", () => {
     const html = renderToString(
       <RisorResult text={"a +"} result={{ ok: false, stage: "compile", problems: [{ phase: "parse", code: "unexpected-end", message: "the text ends", from: 3, to: 3, line: 1, column: 4 }] }} />,

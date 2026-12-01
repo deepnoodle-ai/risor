@@ -117,7 +117,7 @@ fn limits_exponential_and_oom_before_charge() {
         .unwrap();
     let (dup_res, dup_usage) = p_dup.measure(&dvars);
     assert_eq!(
-        dup_res.unwrap().to_data(),
+        dup_res.unwrap().to_data().unwrap(),
         Data::Map(BTreeMap::from([("a".into(), Data::Float(42.0))]))
     );
     assert_eq!(dup_usage.allocated, 3);

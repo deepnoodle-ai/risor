@@ -1028,7 +1028,8 @@ This row is added to the result table of `03-host.md` 3.10.6.
 | `json` | The JSON text of the run's value (`03-host.md` 3.2.4), made by the binding's own function after the run | Code point by code point |
 
 1. The runner applies the binding's JSON text function to the value. When that
-   function fails, the difference is `json`.
+   function fails, the difference is `json`. It gives the function the text
+   limit of the case (item 6), or none.
 2. A case whose `expect` has `json` reaches step 5 of 3.10.5: it is run.
 3. The difference is named `json`. It stands after `value` in the order of
    3.10.8 item 2.
@@ -1037,19 +1038,38 @@ This row is added to the result table of `03-host.md` 3.10.6.
    `json.stringify` agree: a case of `suite/groups/groups-json-text.json` states
    `json` for a value, and the next states the same text as the value of
    `json.stringify`.
+6. **The case field `jsonLimit`** holds the text limit the runner gives the
+   JSON text function (`03-host.md` 3.2.4 item 1): a whole number of 0 or
+   more, in units. When absent the runner gives none, and the function uses
+   its default. It may stand in the header. It changes no limit of the run.
+7. **The result field `jsonFails`** holds a code. The runner applies the JSON
+   text function as in item 1, and the function must fail with that code:
+   `allocation-exceeded`, `wrong-kind`, `depth-exceeded` or `number-range`. A
+   function that gives a text, or fails with another code, is the difference
+   `json`. Items 2 and 4 hold for it. A result with `jsonFails` and with
+   `json` or `value` makes the file invalid, and so do a `jsonLimit` that is
+   not a whole number of 0 or more and a `jsonFails` that is not one of the
+   four codes.
+8. A runner walks the value of a case only to compare a field the case
+   states. The value of a case that states `jsonFails` may be too large to
+   walk: it is given to the JSON text function and to nothing else.
 
 ### 11.3 JSON Schema of the additions
 
-These are added to the schema of `03-host.md` 3.10.11: the property below in
-`$defs/fields`, `"groups"` in both lists of `propertyNames`, and `json` in
-`$defs/result`.
+These are added to the schema of `03-host.md` 3.10.11: the properties below in
+`$defs/fields`, `"groups"` and `"jsonLimit"` in both lists of `propertyNames`,
+and `json` and `jsonFails` in `$defs/result`. `jsonFails` may stand with
+neither `json` nor `value`.
 
 ```json
 {
   "fields": {"properties": {
-    "groups": {"type": "array", "items": {"type": "string"}, "uniqueItems": true}}},
+    "groups": {"type": "array", "items": {"type": "string"}, "uniqueItems": true},
+    "jsonLimit": {"type": "integer", "minimum": 0}}},
   "result": {"properties": {
-    "json": {"type": "string"}}}
+    "json": {"type": "string"},
+    "jsonFails": {"enum": ["allocation-exceeded", "wrong-kind", "depth-exceeded", "number-range"]}},
+    "not": {"anyOf": [{"required": ["json", "jsonFails"]}, {"required": ["value", "jsonFails"]}]}}
 }
 ```
 
@@ -1075,7 +1095,9 @@ These are added to the schema of `03-host.md` 3.10.11: the property below in
 
 The `outcome` command (`suite/README.md`) reads the field `groups` and builds
 each case's environment with it. Its line gains no field: an implementation that
-offers F6 writes the value of a case as before.
+offers F6 writes the value of a case as before, but for a value too large to
+write (`suite/README.md`, item 4 of the lines): the command reads `jsonLimit`
+for that.
 
 ## 12. Earlier cases
 

@@ -1420,7 +1420,7 @@ fn precharge_allocation_before_building_containers_and_strings() {
     let p_tmpl = program(&ok_env, "`<${s}>`");
     let got_tmpl = p_tmpl.outcome(&sv).result.unwrap();
     assert_eq!(got_tmpl.as_str(), Some(format!("<{sample}>").as_str()));
-    let want_json = crate::eval::to_json(&Value::from_data(&Data::Str(sample))).unwrap();
+    let want_json = crate::json_text(&Value::from_data(&Data::Str(sample))).unwrap();
     let p_json = program(&ok_env, "json.stringify(s)");
     let got_json = p_json.outcome(&sv).result.unwrap();
     assert_eq!(got_json.as_str(), Some(want_json.as_str()));

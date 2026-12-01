@@ -439,3 +439,138 @@ fn expect_value_does_not_match_nested_bad_num_to_null() {
         "nested BadNum must not match expect.value [null], got: {v:?}"
     );
 }
+
+/// F6 11.2 items 6 and 7: the case field `jsonLimit` and the result field
+/// `jsonFails`, and the files they make invalid.
+#[test]
+fn json_limit_and_json_fails() {
+    let v = verdicts(
+        r#"{"jsonLimit": 0, "cases": [
+        {"name": "weight 63", "source": "\"a\".repeat(61)", "expect": {"jsonFails": "allocation-exceeded"}},
+        {"name": "weight 64", "source": "\"a\".repeat(62)", "expect": {"jsonFails": "allocation-exceeded"}},
+        {"name": "the case's own limit", "source": "\"a\".repeat(62)", "jsonLimit": 1, "expect": {"json": "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\""}},
+        {"name": "another code", "source": "\"a\".repeat(62)", "expect": {"jsonFails": "wrong-kind"}},
+        {"name": "depth", "source": "[[1]]", "expect": {"jsonFails": "depth-exceeded"}}
+    ]}"#,
+    )
+    .unwrap();
+    assert!(
+        matches!(&v[0], Verdict::Fail(d) if d[0].name == "json" && d[0].found.starts_with(r#""\"aaa"#))
+    );
+    assert_eq!(v[1], Verdict::Pass);
+    assert_eq!(v[2], Verdict::Pass);
+    assert!(
+        matches!(&v[3], Verdict::Fail(d) if d[0].expected == "\"wrong-kind\"" && d[0].found == "\"allocation-exceeded\"")
+    );
+    assert!(matches!(&v[4], Verdict::Fail(d) if d[0].name == "json"));
+    for bad in [
+        r#"[{"name": "a", "source": "1", "jsonLimit": -1, "expect": {"json": "1"}}]"#,
+        r#"[{"name": "a", "source": "1", "jsonLimit": 1.5, "expect": {"json": "1"}}]"#,
+        r#"[{"name": "a", "source": "1", "jsonLimit": "1", "expect": {"json": "1"}}]"#,
+        r#"{"jsonLimit": -1, "cases": [{"name": "a", "source": "1", "expect": {"json": "1"}}]}"#,
+        r#"[{"name": "a", "source": "1", "expect": {"jsonFails": "steps-exceeded"}}]"#,
+        r#"[{"name": "a", "source": "1", "expect": {"jsonFails": "allocation-exceeded", "json": "1"}}]"#,
+        r#"[{"name": "a", "source": "1", "expect": {"jsonFails": "allocation-exceeded", "value": 1}}]"#,
+        r#"[{"name": "a", "source": "1", "expect": {"phase": "run", "diagnostics": [{"code": "x"}], "jsonFails": "wrong-kind"}}]"#,
+    ] {
+        invalid(bad);
+    }
+}
+
+/// F6 11.2 item 8 and `suite/README.md` item 4: a value too large to write is
+/// given to the JSON text function and to nothing else. A report and an
+/// outcome line do not write it, and its case is judged at once.
+#[test]
+fn a_value_too_large_to_write_is_not_walked() {
+    let mut src = String::from("const a0 = [1, 2];");
+    for i in 1..=30 {
+        src.push_str(&format!(" const a{i} = [a{}, a{}];", i - 1, i - 1));
+    }
+    src.push_str(" a30");
+    let text = |expect: &str| {
+        format!(r#"[{{"name": "shared", "source": "{src}", "jsonLimit": 10, "expect": {expect}}}]"#)
+    };
+    let t = std::time::Instant::now();
+    let pass = text(r#"{"jsonFails": "allocation-exceeded"}"#);
+    assert_eq!(verdicts(&pass).unwrap(), vec![Verdict::Pass]);
+    // A case that expects another value, or a failure, reports the value as
+    // too large to write.
+    let v = verdicts(&text(r#"{"value": 1}"#)).unwrap();
+    assert!(
+        matches!(&v[0], Verdict::Fail(d) if d[0].found == "a value too large to write"),
+        "{v:?}"
+    );
+    let v = verdicts(&text(r#"{"phase": "run", "diagnostics": [{"code": "x"}]}"#)).unwrap();
+    assert!(
+        matches!(&v[0], Verdict::Fail(d) if d[0].found.contains(r#""large":true"#)
+            && !d[0].found.contains(r#""value""#)),
+        "{v:?}"
+    );
+    // The outcome line has `large` and no value.
+    let cases = load_doc(&json::parse(&pass).unwrap(), Path::new(".")).unwrap();
+    let line = crate::testing::outcome_line(&cases[0]);
+    assert!(
+        line.contains(r#""phase":null,"large":true,"steps":"#),
+        "{line}"
+    );
+    assert!(!line.contains(r#""value""#), "{line}");
+    assert!(t.elapsed() < std::time::Duration::from_secs(10));
+}
+
+/// Review of PR #761, finding 4: an unmatched stub argument is measured with
+/// the case's `jsonLimit`, not the default.
+#[test]
+fn an_unmatched_argument_has_the_cases_text_limit() {
+    let text = |limit: u32| {
+        format!(
+            r#"[{{"name": "x", "source": "f(\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\")",
+               "jsonLimit": {limit},
+               "functions": {{"f": {{"type": "(s: string) => int", "calls": [{{"args": ["b"], "result": 1}}]}}}},
+               "expect": {{"value": 1}}}}]"#
+        )
+    };
+    let found = |limit| match verdicts(&text(limit)).unwrap().remove(0) {
+        Verdict::Fail(ds) => ds
+            .into_iter()
+            .find(|d| d.name == "functions")
+            .map(|d| d.found)
+            .unwrap(),
+        v => panic!("{v:?}"),
+    };
+    assert_eq!(found(0), "no row of f matches [a value too large to write]");
+    assert_eq!(
+        found(1),
+        format!("no row of f matches [\"{}\"]", "a".repeat(62))
+    );
+}
+
+/// Finding 5 (`f09-testing.md` 4.3): update mode does not write `jsonFails`
+/// beside `value`; without `value` it writes it.
+#[test]
+fn update_mode_does_not_write_json_fails_beside_value() {
+    let case = |expect: &str| {
+        format!(
+            r#"[{{"name": "x", "source": "[tok]", "env": "{{tok: Token}}", "opaque": ["Token"],
+               "vars": {{"tok": {{"$opaque": {{"type": "Token", "id": 1}}}}}},
+               "expect": {expect}}}]"#
+        )
+    };
+    let update = |text: &str| {
+        crate::testing::update::update_text(
+            text,
+            &crate::testing::load_doc_lax(&json::parse(text).unwrap(), Path::new(".")).unwrap(),
+        )
+    };
+    let both = case(r#"{"value": [1], "json": "[1]"}"#);
+    let (results, new) = update(&both);
+    assert!(matches!(&results[0].1, Verdict::Fail(_)), "{results:?}");
+    assert!(new.is_none());
+    let json_only = case(r#"{"json": "[1]"}"#);
+    let (results, new) = update(&json_only);
+    assert_eq!(results[0].1, Verdict::Updated);
+    assert!(
+        new.unwrap()
+            .contains(r#""expect": {"jsonFails":"wrong-kind"}"#),
+        "{results:?}"
+    );
+}

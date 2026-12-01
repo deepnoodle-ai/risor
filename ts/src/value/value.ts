@@ -160,6 +160,43 @@ export function mapKeys(m: object): string[] {
   return out;
 }
 
+/**
+ * The keys of a map, in no order, while their costs fit `room`: `cost(k)` is
+ * what a key adds to a count, and the keys are read one at a time. Null as soon
+ * as the costs pass `room`; the keys after that point are never read, so a
+ * writer or a copier with a limit does work and keeps memory in proportion to
+ * its limit, not to the map. A host `Map` and the language's map are read
+ * lazily; for a plain object the engine lists its own keys.
+ */
+export function mapKeysWithin(m: object, room: number, cost: (k: string) => number): string[] | null {
+  const out: string[] = [];
+  let used = 0;
+  if (m instanceof RMap) {
+    for (const k of m.keys()) {
+      used += cost(k);
+      if (used > room) return null;
+      out.push(k);
+    }
+    return out;
+  }
+  if (m instanceof Map) {
+    for (const [k, v] of m) {
+      if (typeof k !== "string" || v === undefined) continue;
+      used += cost(k);
+      if (used > room) return null;
+      out.push(k);
+    }
+    return out;
+  }
+  for (const k in m) {
+    if (!hasOwn.call(m, k) || (m as Record<string, unknown>)[k] === undefined) continue;
+    used += cost(k);
+    if (used > room) return null;
+    out.push(k);
+  }
+  return out;
+}
+
 export function mapSize(m: object): number {
   return m instanceof RMap ? m.size : mapKeys(m).length;
 }

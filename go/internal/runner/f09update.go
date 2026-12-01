@@ -1,6 +1,8 @@
 package runner
 
 import (
+	"errors"
+
 	risor "github.com/deepnoodle-ai/risor/go/v3"
 	"github.com/deepnoodle-ai/risor/go/v3/internal/casefile"
 	"github.com/deepnoodle-ai/risor/go/v3/internal/diag"
@@ -36,7 +38,7 @@ func (cr *caseRun) update() Result {
 			out := cr.first
 			found := "nothing"
 			if out != nil {
-				found = jsonForm(out.whole())
+				found = out.form(c)
 			} else if cr.conf != nil {
 				found = jsonForm(cr.conf.whole())
 			}
@@ -49,7 +51,7 @@ func (cr *caseRun) update() Result {
 		o := cr.conf
 		if o == nil || o.declare != nil {
 			if o != nil && !c.NoExpect && e.Phase == "declare" && len(o.declare.Diagnostics) == 1 {
-				return written(r, failureNew(e, o.declare.Diagnostics, "declare", nil))
+				return written(r, failureNew(e, o.declare.Diagnostics, "declare", nil), notWritten)
 			}
 			return notWritten()
 		}
@@ -59,7 +61,7 @@ func (cr *caseRun) update() Result {
 		if o.limit != nil { // F4 9.3 item 6: the function's steps-exceeded
 			d := o.limit.Diagnostics[0]
 			return written(r, map[string]any{"phase": "run",
-				"diagnostics": []any{map[string]any{"code": d.Code, "message": d.Message}}})
+				"diagnostics": []any{map[string]any{"code": d.Code, "message": d.Message}}}, notWritten)
 		}
 		var m map[string]any
 		if !c.NoExpect && e.Conform != nil {
@@ -86,7 +88,7 @@ func (cr *caseRun) update() Result {
 		} else {
 			m = o.whole().(map[string]any)
 		}
-		return written(r, m)
+		return written(r, m, notWritten)
 	}
 	o := cr.first
 	if o == nil {
@@ -168,22 +170,66 @@ func (cr *caseRun) update() Result {
 				}
 			}
 		}
-		if e.JSON != nil {
-			if t, err := risor.JSONText(o.v); err == nil {
+		if e.JSON != nil || e.JSONFails != nil {
+			// 4.4, json and jsonFails: the one the outcome has. The value
+			// goes to the JSON text function and to nothing else (F6 11.2
+			// item 8).
+			t, err := caseText(c, o.v)
+			var fe *risor.Error
+			switch {
+			case err == nil:
 				m["json"] = t
+			case errors.As(err, &fe) && len(fe.Diagnostics) > 0 && jsonFailCodes[fe.Diagnostics[0].Code]:
+				m["jsonFails"] = fe.Diagnostics[0].Code
+			default:
+				return notWritten()
 			}
 		}
 	default:
 		m = o.whole().(map[string]any)
 	}
-	if holdsOpaqueKey(m["value"]) || depthOf(m, 1) > casefile.MaxDepth-2 {
-		return notWritten()
+	// A value too large to write is not written (4.3). The size is tested
+	// first, by a writer that stops at the case's text limit: the walks
+	// after it are then bounded by that size.
+	_, hasValue := m["value"]
+	_, hasFails := m["jsonFails"]
+	if holdsLarge(c, m) || holdsOpaqueKey(m["value"]) || depthOf(m, 1) > casefile.MaxDepth-2 || (hasValue && hasFails) {
+		return notWritten() // jsonFails beside value is an invalid file (F6 11.2 item 7)
 	}
-	return written(r, m)
+	return written(r, m, notWritten)
 }
 
-func written(r Result, m map[string]any) Result {
-	return Result{Verdict: Pass, Updated: true, NewExpect: jsonForm(m), Case: r.Case}
+// holdsLarge reports whether a new expect would hold a value too large to
+// write (4.3, 6.2 item 4): its value, or the data of one of its
+// diagnostics, the values of a run it holds.
+func holdsLarge(c *casefile.Case, m map[string]any) bool {
+	if v, ok := m["value"]; ok && !fits(c, v) {
+		return true
+	}
+	ds, _ := m["diagnostics"].([]any)
+	for _, d := range ds {
+		if dm, ok := d.(map[string]any); ok {
+			if x, ok := dm["data"]; ok && !fits(c, x) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// jsonFailCodes are the codes a result's jsonFails may hold (F6 11.2 item 7).
+var jsonFailCodes = map[string]bool{"allocation-exceeded": true, "wrong-kind": true, "depth-exceeded": true, "number-range": true}
+
+// written is the result of a case updated with the new expect m. The values
+// of a run m holds are within the case's text limit (holdsLarge), so m is
+// written whole. Should it not be written, the case is otherwise's result:
+// an expect is never updated to nothing.
+func written(r Result, m map[string]any, otherwise func() Result) Result {
+	text, ok := wholeForm(m)
+	if !ok {
+		return otherwise()
+	}
+	return Result{Verdict: Pass, Updated: true, NewExpect: text, Case: r.Case}
 }
 
 func hasDiff(r Result, name string) bool {

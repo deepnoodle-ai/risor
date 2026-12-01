@@ -3,15 +3,20 @@ import type { ReactNode } from "react";
 import { parseJsonTree } from "@deepnoodle/risor-service";
 import type { JsonNode, Problem, RunResult } from "@deepnoodle/risor-service";
 
-/** A JSON value as a tree: objects and arrays fold. */
-export function RisorValue({ json, openDepth = 2 }: { json: string; openDepth?: number }) {
+/**
+ * A JSON value as a tree: objects and arrays fold. The tree is a copy of the
+ * text, and `limit` bounds it as `parseJsonTree` does: in units, default
+ * 1,000,000, null for none. A larger value is not shown.
+ */
+export function RisorValue({ json, openDepth = 2, limit }: { json: string; openDepth?: number; limit?: number | null }) {
   const tree = useMemo(() => {
     try {
-      return parseJsonTree(json);
-    } catch {
-      return null;
+      return parseJsonTree(json, limit);
+    } catch (e) {
+      return e instanceof RangeError ? ("large" as const) : null;
     }
-  }, [json]);
+  }, [json, limit]);
+  if (tree === "large") return <div className="risor-value risor-value-large">{`The value is too large to show (${json.length.toLocaleString()} characters of JSON).`}</div>;
   if (!tree) return <pre className="risor-value">{json}</pre>;
   return (
     <div className="risor-value">

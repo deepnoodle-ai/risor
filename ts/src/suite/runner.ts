@@ -47,10 +47,11 @@ import { plainEqual, truthy } from "../value/value.ts";
 import { ANY, fromNode, typeEqual } from "../types/type.ts";
 import type { Ref, Type } from "../types/type.ts";
 import type { SigNode } from "../types/typetext.ts";
-import { compareText, jsonString, mapGet, mapKeys, readHost } from "../value/value.ts";
+import { compareText, div64, jsonString, mapGet, mapKeysWithin, readHost } from "../value/value.ts";
+import { DEFAULT_SIZE_LIMIT } from "../value/bounded.ts";
 import { conformAllWalk, conformWalk, freeCtx } from "../eval/conform.ts";
 import { RunFailure, messageOf } from "../eval/failure.ts";
-import { jsonForm, valueData, valueForm } from "./forms.ts";
+import { TOO_LARGE, boundedValueForm, jsonForm, valueData, valueForm, valueFormFits } from "./forms.ts";
 import type { OpaqueLike } from "./forms.ts";
 import { visibleText } from "../syntax/messages.ts";
 import type { SchemaOption } from "../types/schema.ts";
@@ -197,7 +198,7 @@ function needsRun(c: Case): boolean {
     c.load === true ||
     c.entry !== undefined ||
     c.vars !== undefined ||
-    (ex.kind === "result" && (ex.value !== undefined || ex.json !== undefined || ex.truthy !== undefined || ex.steps !== undefined || ex.allocated !== undefined)) ||
+    (ex.kind === "result" && (ex.value !== undefined || ex.json !== undefined || ex.jsonFails !== undefined || ex.truthy !== undefined || ex.steps !== undefined || ex.allocated !== undefined)) ||
     (ex.kind === "failure" && (ex.phase === "run" || (ex.phase === "declare" && ex.diagnostics.some((d) => d.code === "no-result" || d.code === "no-input-record" || d.code === "arity" || d.code === "bad-name"))))
   );
 }
@@ -407,7 +408,7 @@ export function runCase(c: Case, file: string, opts: RunnerOptions = {}): Verdic
   }
   // f09 4.3 item 1: a case with no `expect` differs in `outcome`.
   if (c.rawExpect === undefined && updateOutcome !== undefined) {
-    found.set("outcome", { field: "outcome", expected: "an expect", found: "an outcome", e: "nothing", f: jsonForm(outcomeWhole(updateOutcome.o, updateOutcome.checked)) });
+    found.set("outcome", { field: "outcome", expected: "an expect", found: "an outcome", e: "nothing", f: jsonForm(outcomeWhole(updateOutcome.o, updateOutcome.checked, textLimit(c))) });
   }
   const diffs = [...found.values()].sort((a, b) => fieldRank(a.field) - fieldRank(b.field));
   return diffs.length === 0 ? v("pass", { newExpect: newExpect ?? null }) : v("fail", { differences: diffs, newExpect: newExpect ?? null });
@@ -426,9 +427,16 @@ function differences(c: Case, o: Outcome, unmatched: Unmatched[], checked: boole
   const diffs = compare(c, o).map((d) => withForms(c, o, d, checked));
   if (unmatched.length > 0) {
     const u = unmatched[0];
-    diffs.push({ field: "functions", expected: "a row for every call", found: u.name, e: u.name, f: valueForm(u.args, CLASSIFIER, opaqueOf) });
+    // The arguments are values of the run: written as a value too large to write is (f09 6.2 item 4).
+    const f = boundedValueForm(u.args, CLASSIFIER, opaqueOf, textLimit(c)) ?? TOO_LARGE;
+    diffs.push({ field: "functions", expected: "a row for every call", found: u.name, e: u.name, f });
   }
   return diffs;
+}
+
+/** The text limit of a case, in units: its `jsonLimit`, or the default of the JSON text function (f06 11.2 item 6, f09 6.2 item 4). */
+function textLimit(c: Case): number {
+  return c.jsonLimit ?? DEFAULT_SIZE_LIMIT;
 }
 
 function opaqueOf(x: unknown): OpaqueLike | null {
@@ -643,10 +651,15 @@ const COLUMNS: Record<string, string[]> = {
   run: ["code", "class", "span", "path", "message", "data", "trace"],
 };
 
-/** A diagnostic as case-file data, with these columns, those it has (f09 4.4). */
-function diagData(d: Diagnostic, columns: string[], source: Source | undefined): Json {
+/**
+ * A diagnostic as case-file data, with these columns, those it has (f09 4.4).
+ * A `data` whose JSON form passes the text limit `limit` is not written: the
+ * diagnostic has `"large": true` in its place, as an outcome has for its value
+ * (f09 6.2 item 4), and update mode writes no such diagnostic (4.3).
+ */
+function diagData(d: Diagnostic, columns: string[], source: Source | undefined, limit: number): Json {
   const out: { [k: string]: Json } = Object.create(null);
-  const limit = LIMIT_CODES.has(d.code);
+  const limitCode = LIMIT_CODES.has(d.code);
   for (const col of columns) {
     switch (col) {
       case "code":
@@ -656,7 +669,7 @@ function diagData(d: Diagnostic, columns: string[], source: Source | undefined):
         if (d.class !== undefined) out.class = d.class;
         break;
       case "span":
-        if (d.span !== undefined && !limit && source !== undefined) out.span = source.lineSpan(d.span);
+        if (d.span !== undefined && !limitCode && source !== undefined) out.span = source.lineSpan(d.span);
         break;
       case "message":
         if (d.phase !== "declare") out.message = d.message;
@@ -666,12 +679,14 @@ function diagData(d: Diagnostic, columns: string[], source: Source | undefined):
         break;
       case "data":
         if (d.code === "failed") {
-          const v = valueData(d.data, CLASSIFIER, opaqueOf);
-          out.data = v.ok ? v.data : null;
+          const v = writable(d.data, limit);
+          if (v.ok) out.data = v.data;
+          else if (v.large) out.large = true;
+          else out.data = null;
         }
         break;
       case "trace":
-        if (!limit && d.trace !== undefined && source !== undefined) out.trace = d.trace.map((t) => ({ index: t.index, name: t.name, span: source.lineSpan(t.span) }));
+        if (!limitCode && d.trace !== undefined && source !== undefined) out.trace = d.trace.map((t) => ({ index: t.index, name: t.name, span: source.lineSpan(t.span) }));
         break;
     }
   }
@@ -679,20 +694,31 @@ function diagData(d: Diagnostic, columns: string[], source: Source | undefined):
 }
 
 /** The diagnostics of a failure written with these columns: the first for parse and declare (f09 4.4). */
-function diagsData(o: Extract<Outcome, { kind: "failure" }>, columns: string[] | null): Json[] {
+function diagsData(o: Extract<Outcome, { kind: "failure" }>, columns: string[] | null, limit: number): Json[] {
   const list = o.phase === "parse" || o.phase === "declare" ? o.diagnostics.slice(0, 1) : o.diagnostics;
   const cols = columns ?? COLUMNS[o.phase].filter((c) => c !== "trace");
-  return list.map((d) => diagData(d, cols, o.source));
+  return list.map((d) => diagData(d, cols, o.source, limit));
 }
 
-/** The outcome as an `expect` written whole (f09 4.4). */
-function outcomeWhole(o: Outcome, checked: boolean): Json {
-  if (o.kind === "failure") return { diagnostics: diagsData(o, null), phase: o.phase };
+/** Whether diagnostics written by `diagsData` hold a `data` too large to write. */
+function holdsLarge(ds: Json[]): boolean {
+  return ds.some((d) => isObject(d) && d.large === true);
+}
+
+/**
+ * The outcome as an `expect` written whole (f09 4.4). A value whose JSON form
+ * passes the text limit `limit` is not written: the outcome has `"large": true`
+ * and no `value`, as the line of the `outcome` command has it (6.2 item 4).
+ */
+function outcomeWhole(o: Outcome, checked: boolean, limit: number): Json {
+  if (o.kind === "failure") return { diagnostics: diagsData(o, null, limit), phase: o.phase };
   const out: { [k: string]: Json } = Object.create(null);
   if (checked && o.type != null) out.type = o.type;
   if (o.ran) {
-    const v = valueData(o.value, CLASSIFIER, opaqueOf);
-    out.value = v.ok ? v.data : null;
+    const v = writable(o.value, limit);
+    if (v.ok) out.value = v.data;
+    else if (v.large) out.large = true;
+    else out.value = null;
     if (o.usage !== undefined) {
       out.steps = o.usage.steps;
       out.allocated = o.usage.allocated;
@@ -716,12 +742,13 @@ function withForms(c: Case, o: Outcome, d: Difference, checked: boolean): Differ
     return r === undefined ? "null" : jsonForm(r);
   };
   const vf = (v: unknown) => valueForm(v, CLASSIFIER, opaqueOf);
+  const limit = textLimit(c);
   let e = jsonForm((d.expected ?? null) as Json);
   let f = "null";
   switch (d.field) {
     case "outcome":
       e = c.rawExpect === undefined ? "nothing" : jsonForm(c.rawExpect);
-      f = jsonForm(outcomeWhole(o, checked));
+      f = jsonForm(outcomeWhole(o, checked, limit));
       break;
     case "type":
       e = raw("type");
@@ -741,23 +768,29 @@ function withForms(c: Case, o: Outcome, d: Difference, checked: boolean): Differ
       break;
     case "value":
       e = raw("value");
-      f = o.kind === "result" ? vf(o.value) : "null";
+      // f09 6.2 item 4: the writer stops at the case's text limit.
+      f = o.kind === "result" ? (boundedValueForm(o.value, CLASSIFIER, opaqueOf, limit) ?? TOO_LARGE) : "null";
       break;
     case "truthy":
       e = raw("truthy");
       f = o.kind === "result" ? String(truthy(o.value, CLASSIFIER)) : "null";
       break;
-    case "json":
-      e = raw("json");
-      f = d.found === null ? "null" : jsonString(String(d.found));
+    case "json": {
+      // f09 6.2 item 5: E is the field the case states, the text of `json` or
+      // the code of `jsonFails`; F the text the function gave, or the code it failed with.
+      const fails = rawField(c, "json") === undefined && rawField(c, "jsonFails") !== undefined;
+      e = raw(fails ? "jsonFails" : "json");
+      const found = isObject(d.found as Json) ? (d.found as { jsonFails: string | null }).jsonFails : d.found;
+      f = found === null || found === undefined ? "null" : jsonString(String(found));
       break;
+    }
     case "description":
       e = raw("description");
       f = d.found === undefined ? "null" : vf(d.found);
       break;
     case "diagnostics":
       e = raw("diagnostics");
-      f = o.kind === "failure" ? jsonForm(diagsData(o, expectedColumns(c))) : "null";
+      f = o.kind === "failure" ? jsonForm(diagsData(o, expectedColumns(c), limit)) : "null";
       break;
     case "rendered":
       e = raw("rendered");
@@ -947,6 +980,15 @@ function finish(c: Case, o: Outcome, unmatched: string[], v: (verdict: VerdictKi
   return diffs.length === 0 ? v("pass") : v("fail", { differences: diffs });
 }
 
+/** The binding's JSON text function on a case's value, with the case's text limit (f06 11.2 items 1 and 6): its text, or the code it fails with. */
+function jsonOf(c: Case, value: unknown): { text: string | null; code: string | null } {
+  try {
+    return { text: jsonText(value, { limit: c.jsonLimit }), code: null };
+  } catch (e) {
+    return { text: null, code: e instanceof RisorError ? e.diagnostics[0].code : null };
+  }
+}
+
 function compare(c: Case, o: Outcome): Difference[] {
   const ex = c.expect;
   if (ex.kind === "result") {
@@ -1038,17 +1080,17 @@ function compare(c: Case, o: Outcome): Difference[] {
       if (!same) d.push({ field: "sites", expected: ex.sites, found });
     }
     if (ex.value !== undefined && !plainEqual(o.value, hostValue(ex.value.value), CLASSIFIER)) {
-      d.push({ field: "value", expected: ex.value.value, found: show(o.value) });
+      // f09 6.2 item 4: a value too large to write is not walked.
+      d.push({ field: "value", expected: ex.value.value, found: valueFormFits(o.value, CLASSIFIER, opaqueOf, textLimit(c)) ? show(o.value) : TOO_LARGE });
     }
-    if (ex.json !== undefined) {
-      // f06 11.2: the binding's JSON text of the value, code point by code point.
-      let found: string | null;
-      try {
-        found = jsonText(o.value);
-      } catch {
-        found = null;
-      }
-      if (found !== ex.json) d.push({ field: "json", expected: ex.json, found });
+    if (ex.json !== undefined || ex.jsonFails !== undefined) {
+      // f06 11.2: the binding's JSON text of the value, with the case's text
+      // limit, code point by code point; or, for `jsonFails`, its failure's
+      // code (item 7). The value of such a case is given to the JSON text
+      // function and to nothing else (item 8).
+      const r = jsonOf(c, o.value);
+      if (ex.json !== undefined && r.text !== ex.json) d.push({ field: "json", expected: ex.json, found: r.text ?? { jsonFails: r.code } });
+      if (ex.jsonFails !== undefined && r.code !== ex.jsonFails) d.push({ field: "json", expected: { jsonFails: ex.jsonFails }, found: r.text ?? { jsonFails: r.code } });
     }
         if (ex.truthy !== undefined && truthy(o.value, CLASSIFIER) !== ex.truthy) d.push({ field: "truthy", expected: ex.truthy, found: !ex.truthy });
     if (ex.steps !== undefined && o.usage?.steps !== ex.steps) d.push({ field: "steps", expected: ex.steps, found: o.usage?.steps });
@@ -1072,7 +1114,7 @@ function compare(c: Case, o: Outcome): Difference[] {
   } else {
     ok = ex.diagnostics.length === found.length && ex.diagnostics.every((e, i) => diagMatches(e, found[i]));
   }
-  const d: Difference[] = ok ? [] : [{ field: "diagnostics", expected: ex.diagnostics, found }];
+  const d: Difference[] = ok ? [] : [{ field: "diagnostics", expected: ex.diagnostics, found: shownDiags(c, ex.diagnostics, found) }];
   if (ex.rendered !== undefined) {
     // f08 7.3: parse renders its first diagnostic; check the whole list; run its one.
     const list = ex.phase === "parse" ? o.diagnostics.slice(0, 1) : o.diagnostics;
@@ -1091,6 +1133,16 @@ function compare(c: Case, o: Outcome): Difference[] {
     if (ex.allocated !== undefined && o.usage?.allocated !== ex.allocated) d.push({ field: "allocated", expected: ex.allocated, found: o.usage?.allocated });
   }
   return d;
+}
+
+/**
+ * The found diagnostics of a difference, for debugging: with the data of
+ * `failed` only when an expected diagnostic states `data`, and not walked past
+ * the case's text limit (f09 6.2 item 4).
+ */
+function shownDiags(c: Case, expected: ExpectDiagnostic[], found: FoundDiag[]): FoundDiag[] {
+  if (!expected.some((e) => e.data !== undefined)) return found;
+  return found.map((f) => (f.code !== "failed" ? f : { ...f, data: valueFormFits(f.rawData, CLASSIFIER, opaqueOf, textLimit(c)) ? show(f.rawData) : TOO_LARGE }));
 }
 
 /** Opaque values of a case are OpaqueRef objects: classified by this test. */
@@ -1132,7 +1184,9 @@ const CHECK_DEPENDENT: ReadonlySet<string> = new Set(["null-operand", "wrong-kin
 interface FoundDiag {
   trace?: { span: [number, number, number, number]; name: string; index: number | null }[];
   class?: string;
+  /** A debugging form of the data, made only for a difference that shows it (`shownDiags`). */
   data?: unknown;
+  /** The data of `failed`, as the run gave it. Not enumerable: never walked to show a diagnostic. */
   rawData?: unknown;
   code: string;
   span?: [number, number, number, number];
@@ -1145,10 +1199,8 @@ function foundDiag(d: Diagnostic, source?: Source): FoundDiag {
   if (d.span !== undefined && source !== undefined) f.span = source.lineSpan(d.span);
   if (d.path !== undefined) f.path = d.path;
   if (d.class !== undefined) f.class = d.class;
-  if (d.code === "failed") {
-    f.data = show(d.data);
-    f.rawData = d.data;
-  }
+  // The data is a value of the run: it is compared, when a case states it, and walked for nothing else.
+  if (d.code === "failed") Object.defineProperty(f, "rawData", { value: d.data, enumerable: false });
   if (d.trace !== undefined && source !== undefined) f.trace = d.trace.map((t) => ({ span: source.lineSpan(t.span), name: t.name, index: t.index }));
   return f;
 }
@@ -1320,21 +1372,31 @@ function sameShape(c: Case, o: Outcome): boolean {
   return false;
 }
 
-/** The value as data for a new `expect`, or null when it cannot be written (f09 4.3). */
-function writable(v: unknown): { ok: true; data: Json } | { ok: false } {
-  return valueData(v, CLASSIFIER, opaqueOf);
+/**
+ * A value of the run as case-file data, or why it cannot be written (f09 4.3):
+ * `large` when the size of its JSON form passes `limit` units (6.2 item 4),
+ * found before any of it is copied; otherwise it holds a map keyed `$opaque`.
+ */
+function writable(v: unknown, limit: number): { ok: true; data: Json } | { ok: false; large: boolean } {
+  if (!valueFormFits(v, CLASSIFIER, opaqueOf, limit)) return { ok: false, large: true };
+  const w = valueData(v, CLASSIFIER, opaqueOf);
+  return w.ok ? w : { ok: false, large: false };
 }
 
 /** The `expect` update mode writes for a case, or null when it writes none (f09 4.3, 4.4). */
 function updatedExpect(c: Case, o: Outcome, checked: boolean, env: Env | null): Json | null {
   const raw = c.rawExpect;
+  const limit = textLimit(c);
   if (o.kind === "failure" && o.phase === "declare") {
     if (!(isObject(raw) && raw.phase === "declare")) return null;
     if (o.diagnostics.length > 1) return null;
   }
   if (!sameShape(c, o)) {
-    if (o.kind === "result" && o.ran && !writable(o.value).ok) return null;
-    return outcomeWhole(o, checked);
+    // f09 4.3: a new `expect` that would hold a value too large to write, or a map keyed `$opaque`, is not written.
+    if (o.kind === "result" && o.ran && !writable(o.value, limit).ok) return null;
+    const whole = outcomeWhole(o, checked, limit);
+    if (o.kind === "failure" && holdsLarge((whole as JsonObject).diagnostics as Json[])) return null;
+    return whole;
   }
   const out: { [k: string]: Json } = Object.create(null);
   if (o.kind === "result") {
@@ -1355,7 +1417,7 @@ function updatedExpect(c: Case, o: Outcome, checked: boolean, env: Env | null): 
         }
         case "value": {
           if (!o.ran) break;
-          const w = writable(o.value);
+          const w = writable(o.value, limit);
           if (!w.ok) return null;
           out.value = w.data;
           break;
@@ -1368,18 +1430,21 @@ function updatedExpect(c: Case, o: Outcome, checked: boolean, env: Env | null): 
           if (o.usage !== undefined) out[k] = o.usage[k];
           break;
         case "json":
+        case "jsonFails":
+          // f09 4.4: an old `expect` with either gets the one the outcome has:
+          // `json` with the text the function gives, `jsonFails` with the code it fails with.
           if (o.ran) {
-            try {
-              out.json = jsonText(o.value);
-            } catch {
-              return null;
-            }
+            const r = jsonOf(c, o.value);
+            if (r.text !== null) out.json = r.text;
+            else if (r.code !== null) out.jsonFails = r.code;
+            else return null;
           }
           break;
         case "description": {
           const d = env?.describe();
           if (d === undefined) return null;
-          const w = writable(d);
+          // The description is the environment's, not a value of the run.
+          const w = valueData(d, CLASSIFIER, opaqueOf);
           if (!w.ok) return null;
           out.description = w.data;
           break;
@@ -1389,17 +1454,22 @@ function updatedExpect(c: Case, o: Outcome, checked: boolean, env: Env | null): 
           out[k] = (raw as JsonObject)[k];
       }
     }
+    // f06 11.2: `jsonFails` beside `value` makes the file invalid, so such an `expect` is not written.
+    if ("jsonFails" in out && "value" in out) return null;
     return out;
   }
   out.phase = o.phase;
-  out.diagnostics = diagsData(o, expectedColumns(c));
-  const limit = o.diagnostics.some((d) => LIMIT_CODES.has(d.code));
-  if (isObject(raw) && !limit && o.usage !== undefined) {
+  const diags = diagsData(o, expectedColumns(c), limit);
+  // f09 4.3: a `data` too large to write is not written.
+  if (holdsLarge(diags)) return null;
+  out.diagnostics = diags;
+  const limitCode = o.diagnostics.some((d) => LIMIT_CODES.has(d.code));
+  if (isObject(raw) && !limitCode && o.usage !== undefined) {
     if ("steps" in raw) out.steps = o.usage.steps;
     if ("allocated" in raw) out.allocated = o.usage.allocated;
   }
   const rr = rawField(c, "rendered");
-  if (isObject(rr) && !limit) {
+  if (isObject(rr) && !limitCode) {
     const list = o.phase === "parse" ? o.diagnostics.slice(0, 1) : o.diagnostics;
     const ds = list.map((x) => renderable(x, o.source));
     const r: { [k: string]: Json } = Object.create(null);
@@ -1653,9 +1723,27 @@ export function programCaseFile(text: string, dir: string): CaseFile {
   // 5.3: from the value to the JSON. A function cannot be data.
   const cls = envClassifier(env);
   let error: string | null = null;
+  // The copy counts as the decode does, against its default limit (03 3.2.4
+  // item 4, f10 6.1 item 12): a value whose parts are shared is copied at the
+  // size of its tree.
+  const tooLarge = Symbol("too large");
+  let count = 0;
+  const charge = (n: number) => {
+    count += n;
+    if (count > DEFAULT_SIZE_LIMIT) throw tooLarge;
+  };
   const walk = (x: unknown, depth: number): Json => {
+    // A string is charged by its length before it is read: making it well formed keeps its length.
+    if (typeof x === "string") {
+      charge(div64(x.length));
+      return readHost(x) as string;
+    }
     x = readHost(x);
-    if (depth > 1024 && error === null) error = "the value nests deeper than 1,024 levels";
+    // 03 3.10.1 item 4: the file is invalid; the walk goes no deeper.
+    if (depth > 1024) {
+      if (error === null) error = "the value nests deeper than 1,024 levels";
+      return null;
+    }
     switch (cls.kind(x)) {
       case "null":
         return null;
@@ -1664,12 +1752,19 @@ export function programCaseFile(text: string, dir: string): CaseFile {
       case "number":
         return x as number;
       case "string":
+        charge(div64((x as string).length));
         return x as string;
       case "list":
+        charge(1 + (x as unknown[]).length);
         return (x as unknown[]).map((y) => walk(y, depth + 1));
       case "map": {
+        // Charged as the keys are read: a map that cannot fit is refused before the rest are read.
+        charge(1);
+        const keys = mapKeysWithin(x as object, DEFAULT_SIZE_LIMIT - count, (k) => 1 + div64(k.length));
+        if (keys === null) throw tooLarge;
+        charge(keys.length + keys.reduce((n, k) => n + div64(k.length), 0));
         const out: JsonObject = Object.create(null);
-        for (const k of mapKeys(x as object)) out[k] = walk(mapGet(x as object, k), depth + 1);
+        for (const k of keys) out[k] = walk(mapGet(x as object, k), depth + 1);
         return out;
       }
       default:
@@ -1677,7 +1772,13 @@ export function programCaseFile(text: string, dir: string): CaseFile {
         return null;
     }
   };
-  const json = walk(o.value, 1);
+  let json: Json;
+  try {
+    json = walk(o.value, 1);
+  } catch (e) {
+    if (e !== tooLarge) throw e;
+    return bad(`the value is larger than the copy limit of ${DEFAULT_SIZE_LIMIT} units`);
+  }
   if (error !== null) return bad(error);
   return validateCaseFile(json, dir);
 }
@@ -1806,7 +1907,8 @@ function lawRun(c: Case, text: string): string {
     if (!r.ok) return JSON.stringify(["compile", r.diagnostics.map((x) => [x.phase, x.code, x.class ?? null, x.message])]);
     const vars = c.vars ?? {};
     const o = execute(r.program, (name) => (Object.prototype.hasOwnProperty.call(vars, name) ? hostValue(vars[name]) : undefined));
-    if (o.ok) return JSON.stringify(["value", r.program.checkResult?.type.toString() ?? null, valueForm(o.value, CLASSIFIER, opaqueOf), o.usage.steps, o.usage.allocated]);
+    // A value too large to write is not walked: two such runs compare equal in it (f09 6.2 item 4).
+    if (o.ok) return JSON.stringify(["value", r.program.checkResult?.type.toString() ?? null, boundedValueForm(o.value, CLASSIFIER, opaqueOf, DEFAULT_SIZE_LIMIT) ?? "large", o.usage.steps, o.usage.allocated]);
     return JSON.stringify(["run", r.program.checkResult?.type.toString() ?? null, o.diagnostic.code, o.diagnostic.class ?? null, o.diagnostic.message, o.usage.steps, o.usage.allocated]);
   } catch (x) {
     if (x instanceof RisorError) return JSON.stringify(["declare", x.diagnostics.map((y) => y.code)]);
