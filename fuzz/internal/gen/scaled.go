@@ -17,7 +17,9 @@ import (
 // many times, a shared value as the result. A later part may use the value
 // of an earlier one as its operand, so the families compose. The sizes are
 // drawn so that most cases are cheap and some are large, and the source
-// always fits the source limit.
+// always fits the source limit. A part keeps inside the fixed limits of
+// chains, unions and map literals (MaxChain, MaxVariants, MaxMerges), but
+// for a small share of parts that go just over one.
 //
 // The case keeps its shape, and the source is built from it. So a finding is
 // shrunk by its sizes, which is faster than shrinking the text: a smaller
@@ -25,6 +27,23 @@ import (
 
 // MaxSource is the source limit of 03-host.md 3.6.1, in code points.
 const MaxSource = 1_048_576
+
+// The fixed limits of the language on the forms a scaled case grows. A part
+// keeps inside them and grows by what the language does not limit: const
+// lines, lists, map entries, arms, separate chains and separate unions. One
+// part in overShare puts one of its forms just over one limit, so the
+// implementations are still compared on the refusal.
+const (
+	// MaxChain is the most links of a chain (01-language.md 13.3): a run of
+	// operators of one level, of steps, or of conditionals through else.
+	MaxChain = 256
+	// MaxVariants is the most variants of a tagged union (f05-unions.md 2.6).
+	MaxVariants = 256
+	// MaxMerges is the most entries of one map literal that are a spread or
+	// a computed key (05-types.md 7.5 and 20.9).
+	MaxMerges = 32
+	overShare = 20
+)
 
 // Shape is the recipe of a scaled case.
 type Shape struct {
@@ -173,6 +192,109 @@ type sb struct {
 	named  []NamedType
 	groups map[string]bool
 	off    Off
+	// asked is set when this part has asked over; wentOver when over said
+	// yes, which marks the part's description.
+	asked, wentOver bool
+}
+
+// over says whether this part puts a form just over its limit: one part in
+// overShare, fixed by the part's seed, so it holds at every size. Only the
+// first form that asks is told yes, so a part breaks one limit at most. A
+// form that asks must then go over.
+func (b *sb) over() bool {
+	if b.asked {
+		return false
+	}
+	b.asked = true
+	b.wentOver = b.hash(-2)%overShare == 0
+	return b.wentOver
+}
+
+// opChain writes a chain of operators: head, and then seg(0) to seg(m-1),
+// each of them one link (" && x"). When the m links fit in MaxChain, it gives
+// the chain as it is. Else it writes const lines named stem0, stem1, ... of
+// at most MaxChain links each, each line after the first starting at the
+// name of the line before, and gives the name of the last. With over, the
+// first line has MaxChain+1 links, and m is at least that many.
+func (b *sb) opChain(pc *piece, stem, head string, m int, seg func(int) string, over bool) string {
+	if over {
+		m = max(m, MaxChain+1)
+	} else if m <= MaxChain {
+		return head + joinN(m, "", seg)
+	}
+	cur := head
+	for k, i := 0, 0; i < m; k++ {
+		end := min(i+MaxChain, m)
+		if over && k == 0 {
+			end = MaxChain + 1
+		}
+		var s strings.Builder
+		s.WriteString(cur)
+		for j := i; j < end; j++ {
+			s.WriteString(seg(j))
+		}
+		name := b.name(fmt.Sprintf("%s%d", stem, k))
+		pc.consts = append(pc.consts, "const "+name+" = "+s.String())
+		cur, i = name, end
+	}
+	return cur
+}
+
+// condChain writes a chain of conditionals: link(0) to link(n-1), each of
+// them one link ("c ? x : ", or "if (c) { x } else "), and then last. When
+// the n links fit in MaxChain, it gives the chain as it is. Else it writes
+// const lines named stem0, stem1, ... of at most MaxChain links each. The
+// links are counted from the outermost, so the lines are written from the
+// last: each line but the last ends at els of the name of the line after it,
+// which ends the chain, and it gives the name of the first. With over, the
+// first line has MaxChain+1 links, and n is at least that many.
+func (b *sb) condChain(pc *piece, stem string, n int, link func(int) string, last string, els func(string) string, over bool) string {
+	if over {
+		n = max(n, MaxChain+1)
+	} else if n <= MaxChain {
+		return joinN(n, "", link) + last
+	}
+	var ends []int
+	for i := 0; i < n; {
+		end := min(i+MaxChain, n)
+		if over && i == 0 {
+			end = MaxChain + 1
+		}
+		ends = append(ends, end)
+		i = end
+	}
+	name := func(k int) string { return b.name(fmt.Sprintf("%s%d", stem, k)) }
+	for k := len(ends) - 1; k >= 0; k-- {
+		var s strings.Builder
+		start := 0
+		if k > 0 {
+			start = ends[k-1]
+		}
+		for j := start; j < ends[k]; j++ {
+			s.WriteString(link(j))
+		}
+		if k == len(ends)-1 {
+			s.WriteString(last)
+		} else {
+			s.WriteString(els(name(k + 1)))
+		}
+		pc.consts = append(pc.consts, "const "+name(k)+" = "+s.String())
+	}
+	return name(0)
+}
+
+// splitEven splits n into the fewest parts of at most most each, as even as
+// can be.
+func splitEven(n, most int) []int {
+	k := max(1, (n+most-1)/most)
+	out := make([]int, k)
+	for i := range out {
+		out[i] = n / k
+		if i < n%k {
+			out[i]++
+		}
+	}
+	return out
 }
 
 // pickOK picks one of xs that ok allows. With nothing left out it draws as
@@ -394,10 +516,14 @@ func (s *Shape) Build(c *Case) {
 		b.r = rand.New(rand.NewPCG(p.Seed, 0x5ca1ed))
 		b.seed, b.k, b.pfx = p.Seed, k, fmt.Sprintf("p%d", k)
 		b.use = nil
+		b.asked, b.wentOver = false, false
 		if p.Use >= 0 && p.Use < k {
 			b.use = refs[p.Use]
 		}
 		pc := familyByName[p.Family].build(b, p)
+		if b.wentOver {
+			pc.desc += " over"
+		}
 		types = append(types, pc.types...)
 		consts = append(consts, pc.consts...)
 		exprs = append(exprs, pc.expr)
@@ -571,24 +697,28 @@ func joinN(n int, sep string, at func(int) string) string {
 // buildSpine is an operator spine: n terms joined by &&, ||, ??, ? :, a
 // mix of && and ||, or a chain of is. ?? mixes with no other operator
 // (01-language.md 3.4 rule 3), so its operands that have one are put in
-// parentheses.
+// parentheses. A spine of more than MaxChain links is written as const
+// lines of at most MaxChain links each, each starting at the one before
+// (or, for ? :, ending at the one after), so the checker still joins the
+// types of all n terms.
 func buildSpine(b *sb, p *Part) piece {
 	n := p.Sizes[0]
 	op := b.pickOK([]string{"&&", "||", "??", "?:", "mix", "is"}, func(x string) bool { return x != "is" || !b.off.F4 })
+	var pc piece
 	switch op {
 	case "is":
 		t := pick(b.r, []string{"any", "string", "bool", `"a1"`, "int | null", "{tag: string}", "string[]"})
 		x := b.varY()
-		return piece{expr: "(" + x + strings.Repeat(" is "+t, n) + ")", kind: "bool", desc: "spine is " + t}
+		pc.kind, pc.desc = "bool", "spine is "+t
+		pc.expr = "(" + b.opChain(&pc, "s", x, n, func(int) string { return " is " + t }, b.over()) + ")"
+		return pc
 	case "?:":
 		cond := b.operand(boolOperands)
 		o := b.operand(valueOperands)
-		var s strings.Builder
-		for i := range n {
-			s.WriteString(cond.at(i) + " ? " + o.at(i) + " : ")
-		}
-		s.WriteString(o.at(n))
-		return piece{expr: "(" + s.String() + ")", kind: o.kind, desc: "spine ?: " + cond.tag + "/" + o.tag}
+		pc.kind, pc.desc = o.kind, "spine ?: "+cond.tag+"/"+o.tag
+		link := func(i int) string { return cond.at(i) + " ? " + o.at(i) + " : " }
+		pc.expr = "(" + b.condChain(&pc, "s", n, link, o.at(n), func(s string) string { return s }, b.over()) + ")"
+		return pc
 	}
 	o := b.operand(spineOperands)
 	head := o.at(0)
@@ -600,27 +730,47 @@ func buildSpine(b *sb, p *Part) piece {
 	if op == "??" && strings.Contains(o.at(0), " ") {
 		at = func(i int) string { return "(" + o.at(i) + ")" }
 	}
-	var s strings.Builder
-	s.WriteString("(" + head)
-	for i := start; i < n; i++ {
+	// In a mix, && binds tighter, so only the || are links of the line's
+	// chain: a line just over the limit is all ||.
+	over := b.over()
+	seg := func(j int) string {
+		i := start + j
 		x := op
-		if op == "mix" {
+		if op == "mix" && (!over || j > MaxChain) {
 			x = []string{"&&", "||"}[b.hash(i)%2]
+		} else if op == "mix" {
+			x = "||"
 		}
-		s.WriteString(" " + x + " " + at(i))
+		return " " + x + " " + at(i)
 	}
-	s.WriteString(")")
-	return piece{expr: s.String(), kind: o.kind, desc: "spine " + op + " " + o.tag}
+	pc.kind, pc.desc = o.kind, "spine "+op+" "+o.tag
+	pc.expr = "(" + b.opChain(&pc, "s", head, n-start, seg, over) + ")"
+	return pc
 }
 
 // buildLiteral is a large literal or a long form of many parts: a list, a
 // map, a map of spreads or computed keys, a match of n arms, an if chain, n
-// const lines, a template, or a test of in.
+// const lines, a template, or a test of in. A map of n entries has at most
+// MaxMerges spreads or computed keys, spaced evenly among its entries, so
+// the work of each Merge grows with n; an if chain of more than MaxChain
+// links is written as const lines.
 func buildLiteral(b *sb, p *Part) piece {
 	n := p.Sizes[0]
 	form := pick(b.r, []string{"list", "map", "spread", "computed", "match", "matchnum", "ifchain", "consts", "template", "in"})
 	o := b.operand(valueOperands)
 	pc := piece{kind: "any", desc: "literal " + form + " " + o.tag}
+	// merge says whether entry i of n is a spread or a computed key: all of
+	// them up to MaxMerges, then MaxMerges of them, evenly spaced; with over,
+	// MaxMerges+1.
+	var merge func(i int) bool
+	if form == "spread" || form == "computed" {
+		k := min(n, MaxMerges)
+		if b.over() {
+			k = MaxMerges + 1
+			n = max(n, k)
+		}
+		merge = func(i int) bool { return (i+1)*k/n > i*k/n }
+	}
 	switch form {
 	case "list":
 		pc.expr, pc.kind = "["+joinN(n, ", ", o.at)+"]", "list"
@@ -631,10 +781,20 @@ func buildLiteral(b *sb, p *Part) piece {
 		if b.use != nil && b.use.kind == "record" {
 			sp = b.use.name
 		}
-		pc.expr, pc.kind = "{"+joinN(n, ", ", func(i int) string { return fmt.Sprintf("...%s, a%d: %s", sp, i, o.at(i)) })+"}", "record"
+		pc.expr, pc.kind = "{"+joinN(n, ", ", func(i int) string {
+			if merge(i) {
+				return fmt.Sprintf("...%s, a%d: %s", sp, i, o.at(i))
+			}
+			return fmt.Sprintf("a%d: %s", i, o.at(i))
+		})+"}", "record"
 	case "computed":
 		w := b.varW()
-		pc.expr, pc.kind = "{"+joinN(n, ", ", func(i int) string { return fmt.Sprintf("[%s]: %s", w, o.at(i)) })+"}", "record"
+		pc.expr, pc.kind = "{"+joinN(n, ", ", func(i int) string {
+			if merge(i) {
+				return fmt.Sprintf("[%s]: %s", w, o.at(i))
+			}
+			return fmt.Sprintf("a%d: %s", i, o.at(i))
+		})+"}", "record"
 	case "match":
 		w := b.varW()
 		pc.expr = "match " + w + " {" + joinN(n, ", ", func(i int) string { return fmt.Sprintf(`"a%d" => %s`, i, o.at(i)) }) + ", _ => " + o.at(n) + "}"
@@ -644,15 +804,8 @@ func buildLiteral(b *sb, p *Part) piece {
 	case "ifchain":
 		cond := b.operand(boolOperands)
 		pc.desc = "literal ifchain " + cond.tag + "/" + o.tag
-		var s strings.Builder
-		for i := range n {
-			if i > 0 {
-				s.WriteString(" else ")
-			}
-			fmt.Fprintf(&s, "if (%s) { %s }", cond.at(i), o.at(i))
-		}
-		fmt.Fprintf(&s, " else { %s }", o.at(n))
-		pc.expr = s.String()
+		link := func(i int) string { return fmt.Sprintf("if (%s) { %s } else ", cond.at(i), o.at(i)) }
+		pc.expr = b.condChain(&pc, "f", n, link, fmt.Sprintf("{ %s }", o.at(n)), func(s string) string { return "{ " + s + " }" }, b.over())
 	case "consts":
 		for i := range n {
 			pc.consts = append(pc.consts, fmt.Sprintf("const %s = %s", b.name(fmt.Sprintf("c%d", i)), o.at(i)))
@@ -691,14 +844,59 @@ func unionField(style string, i int) (name, typ string, val any) {
 }
 
 // buildUnion is a tagged union of n variants, narrowed by a match, an if
-// chain, a test of ||, a chain of != joined by &&, tests of is, or in.
+// chain, a test of ||, a chain of != joined by &&, tests of is, or in. More
+// than MaxVariants variants are split, as evenly as can be, into several
+// unions, each declared and narrowed alone; the result is then a list of the
+// narrowed values.
 func buildUnion(b *sb, p *Part) piece {
-	n := p.Sizes[0]
+	sizes := splitEven(p.Sizes[0], MaxVariants)
 	style := pick(b.r, []string{"same", "distinct", "mixed"})
 	decl := b.pickOK([]string{"line", "line", "types"}, func(d string) bool { return d != "line" || !b.off.F16 })
 	narrow := pick(b.r, []string{"match", "matchdefault", "ifchain", "or", "and", "is", "in"})
-	sel := int(b.r.Float64() * float64(n))
+	if b.over() {
+		sizes[0] = MaxVariants + 1
+	}
+	pc := piece{desc: "union " + narrow + " " + style + " " + decl}
+	var exprs []string
+	var u0 string
+	for j, n := range sizes {
+		// The choices of the first union are drawn as they were when a part
+		// had one union; those of the others hang on the part's seed.
+		var sel int
+		asVar := false
+		if j == 0 {
+			sel = int(b.r.Float64() * float64(n))
+			asVar = decl == "types" && b.r.IntN(2) == 0
+		} else {
+			sel = int(b.hash(1000+j) % uint64(n))
+			asVar = decl == "types" && b.hash(2000+j)%2 == 0
+		}
+		e, u := b.oneUnion(&pc, j, n, sel, style, decl, narrow, asVar)
+		exprs = append(exprs, e)
+		if j == 0 {
+			u0 = u
+		}
+	}
+	pc.expr = exprs[0]
+	if len(exprs) > 1 {
+		pc.expr = "[" + strings.Join(exprs, ", ") + "]"
+	}
+	pc.export = &ref{name: u0, kind: "record"}
+	return pc
+}
+
+// oneUnion declares union j of buildUnion, of n variants, and a value of it
+// with the variant sel, and gives the narrowing expression and the value's
+// name. A narrowing chain of more than MaxChain links is written as const
+// lines, so that a union of MaxVariants+1 variants is refused for its
+// variants and not for a chain.
+func (b *sb) oneUnion(pc *piece, j, n, sel int, style, decl, narrow string, asVar bool) (string, string) {
 	tname := fmt.Sprintf("Un%d", b.k)
+	u, xn, stem := b.name("u"), b.name("x"), "o"
+	if j > 0 {
+		tname = fmt.Sprintf("Un%dv%d", b.k, j)
+		u, xn, stem = b.name(fmt.Sprintf("u%d", j)), b.name(fmt.Sprintf("x%d", j)), fmt.Sprintf("o%dv", j)
+	}
 	variant := func(i int) string {
 		f, t, _ := unionField(style, i)
 		return fmt.Sprintf(`{k: "a%d", %s: %s}`, i, f, t)
@@ -706,19 +904,17 @@ func buildUnion(b *sb, p *Part) piece {
 	text := joinN(n, " | ", variant)
 	f, _, fv := unionField(style, sel)
 	val := map[string]any{"k": fmt.Sprintf("a%d", sel), f: fv}
-	pc := piece{desc: "union " + narrow + " " + style + " " + decl}
-	u := b.name("u")
 	if decl == "types" {
 		b.named = append(b.named, NamedType{Name: tname, Type: text})
-		if b.r.IntN(2) == 0 {
+		if asVar {
 			b.addVar(u, tname, val)
 		} else {
-			x := b.addVar(b.name("x"), "any", val)
+			x := b.addVar(xn, "any", val)
 			pc.consts = append(pc.consts, fmt.Sprintf("const %s = %s as %s", u, x, tname))
 		}
 	} else {
 		pc.types = append(pc.types, "type "+tname+" = "+text)
-		x := b.addVar(b.name("x"), "any", val)
+		x := b.addVar(xn, "any", val)
 		pc.consts = append(pc.consts, fmt.Sprintf("const %s = %s as %s", u, x, tname))
 	}
 	read := func(i int) string {
@@ -729,52 +925,47 @@ func buildUnion(b *sb, p *Part) piece {
 	if style == "distinct" {
 		common = u + ".k"
 	}
+	block := func(s string) string { return "{ " + s + " }" }
+	tag := func(op string) func(int) string {
+		return func(i int) string { return fmt.Sprintf(`%s.k %s "a%d"`, u, op, i) }
+	}
 	switch narrow {
 	case "match":
-		pc.expr = "match " + u + ".k {" + joinN(n, ", ", func(i int) string { return fmt.Sprintf(`"a%d" => %s`, i, read(i)) }) + "}"
+		return "match " + u + ".k {" + joinN(n, ", ", func(i int) string { return fmt.Sprintf(`"a%d" => %s`, i, read(i)) }) + "}", u
 	case "matchdefault":
-		pc.expr = "match " + u + ".k {" + joinN(n-1, ", ", func(i int) string { return fmt.Sprintf(`"a%d" => %s`, i, read(i)) }) + ", _ => " + common + "}"
 		if n == 1 {
-			pc.expr = "match " + u + ".k {_ => " + common + "}"
+			return "match " + u + ".k {_ => " + common + "}", u
 		}
+		return "match " + u + ".k {" + joinN(n-1, ", ", func(i int) string { return fmt.Sprintf(`"a%d" => %s`, i, read(i)) }) + ", _ => " + common + "}", u
 	case "ifchain":
-		var s strings.Builder
-		for i := range n - 1 {
-			if i > 0 {
-				s.WriteString(" else ")
-			}
-			fmt.Fprintf(&s, `if (%s.k == "a%d") { %s }`, u, i, read(i))
+		if n == 1 {
+			return read(0), u
 		}
-		if n > 1 {
-			s.WriteString(" else ")
-			fmt.Fprintf(&s, "{ %s }", read(n-1))
-			pc.expr = s.String()
-		} else {
-			pc.expr = read(0)
-		}
+		link := func(i int) string { return fmt.Sprintf(`if (%s.k == "a%d") { %s } else `, u, i, read(i)) }
+		return b.condChain(pc, stem, n-1, link, block(read(n-1)), block, false), u
 	case "or":
-		pc.expr = "if (" + joinN(max(n-1, 1), " || ", func(i int) string { return fmt.Sprintf(`%s.k == "a%d"`, u, i) }) + ") { " + common + " } else { " + common + " }"
+		m := max(n-1, 1)
+		test := b.opChain(pc, stem, tag("==")(0), m-1, func(i int) string { return " || " + tag("==")(i+1) }, false)
+		return "if (" + test + ") { " + common + " } else { " + common + " }", u
 	case "and":
 		last := read(n-1) + " == 1"
 		if style == "mixed" {
 			last = fmt.Sprintf(`%s.k == "a%d"`, u, n-1)
 		}
-		pc.expr = "(" + joinN(max(n-1, 1), " && ", func(i int) string { return fmt.Sprintf(`%s.k != "a%d"`, u, i) }) + " && " + last + ")"
-	case "is":
-		var s strings.Builder
-		for i := range n {
-			if i > 0 {
-				s.WriteString(" else ")
+		m := max(n-1, 1)
+		seg := func(i int) string {
+			if i == m-1 {
+				return " && " + last
 			}
-			fmt.Fprintf(&s, "if (%s is %s) { %s }", u, variant(i), read(i))
+			return " && " + tag("!=")(i+1)
 		}
-		s.WriteString(" else { null }")
-		pc.expr = s.String()
-	case "in":
-		pc.expr = "if (" + u + ".k in [" + joinN(max(n-1, 1), ", ", func(i int) string { return fmt.Sprintf(`"a%d"`, i) }) + "]) { " + common + " } else { " + common + " }"
+		return "(" + b.opChain(pc, stem, tag("!=")(0), m, seg, false) + ")", u
+	case "is":
+		link := func(i int) string { return fmt.Sprintf("if (%s is %s) { %s } else ", u, variant(i), read(i)) }
+		return b.condChain(pc, stem, n, link, "{ null }", block, false), u
 	}
-	pc.export = &ref{name: u, kind: "record"}
-	return pc
+	// in
+	return "if (" + u + ".k in [" + joinN(max(n-1, 1), ", ", func(i int) string { return fmt.Sprintf(`"a%d"`, i) }) + "]) { " + common + " } else { " + common + " }", u
 }
 
 // leafText gives the text of a leaf of a doubling.
@@ -924,7 +1115,9 @@ func buildDoubling(b *sb, p *Part) piece {
 }
 
 // buildChain is a long chain of member reads or indexes, under a fact about
-// another value or about the chain itself.
+// another value or about the chain itself. More than MaxChain links are
+// split, as evenly as can be, into separate chains of at most MaxChain
+// links, each read from the same variable, and the result is a list of them.
 func buildChain(b *sb, p *Part) piece {
 	n := p.Sizes[0]
 	form := pick(b.r, []string{"other", "same", "index", "optional", "mixed"})
@@ -943,16 +1136,36 @@ func buildChain(b *sb, p *Part) piece {
 		}
 		return ".x"
 	}
-	chain := func(m int) string { return bv + joinN(m, "", seg) }
+	// chain gives a chain of m links whose segments are those from off.
+	chain := func(off, m int) string {
+		return bv + joinN(m, "", func(i int) string { return seg(off + i) })
+	}
 	pc := piece{kind: "any", desc: "chain " + form}
-	switch form {
-	case "same":
-		h := chain(n / 2)
-		pc.expr = "(" + h + " != null ? " + h + " : null)"
-	case "optional":
-		pc.expr = chain(n)
-	default:
-		pc.expr = "(" + y + " != null ? " + chain(n) + " : null)"
+	total := n
+	if form == "same" {
+		total = n / 2 // the chain is written twice
+	}
+	lens := splitEven(total, MaxChain)
+	if b.over() {
+		lens[0] = MaxChain + 1
+	}
+	var exprs []string
+	off := 0
+	for _, m := range lens {
+		h := chain(off, m)
+		off += m
+		switch form {
+		case "same":
+			exprs = append(exprs, "("+h+" != null ? "+h+" : null)")
+		case "optional":
+			exprs = append(exprs, h)
+		default:
+			exprs = append(exprs, "("+y+" != null ? "+h+" : null)")
+		}
+	}
+	pc.expr = exprs[0]
+	if len(exprs) > 1 {
+		pc.expr = "[" + strings.Join(exprs, ", ") + "]"
 	}
 	return pc
 }
@@ -994,7 +1207,13 @@ func buildRecType(b *sb, p *Part) piece {
 			}
 			return fmt.Sprintf(`{k: "a%d", f: %s}`, i, kinds[i%len(kinds)])
 		}
-		pc.types = append(pc.types, "type "+t+" = "+joinN(n, " | ", variant))
+		// The union has at most MaxVariants variants; n still sizes the
+		// lists and the test of || below.
+		v := min(n, MaxVariants)
+		if b.over() {
+			v = MaxVariants + 1
+		}
+		pc.types = append(pc.types, "type "+t+" = "+joinN(v, " | ", variant))
 		var val any
 		if form == "any" {
 			val = recValue(depth, func(in any) any { return map[string]any{"k": "a0", "f": in, "d": []any{1.0, "s"}} }, nil)
@@ -1023,11 +1242,11 @@ func buildRecType(b *sb, p *Part) piece {
 			pc.consts = append(pc.consts, fmt.Sprintf(`const %s = (q: %s): int => match q.k { "a0" => %s, _ => 0 }`, w, t, down))
 			pc.expr = w + "(" + r + ")"
 		case "match":
-			pc.expr = "match " + r + ".k {" + joinN(n, ", ", func(i int) string { return fmt.Sprintf(`"a%d" => %s.f`, i, r) }) + "}"
+			pc.expr = "match " + r + ".k {" + joinN(v, ", ", func(i int) string { return fmt.Sprintf(`"a%d" => %s.f`, i, r) }) + "}"
 		case "join":
 			pc.expr = "[" + joinN(n, ", ", func(int) string { return c + " ? " + r + " : " + r + ".f" }) + "]"
 		case "isor":
-			pc.expr = "(" + joinN(n, " || ", func(int) string { return x + " is " + t }) + ")"
+			pc.expr = "(" + b.opChain(&pc, "o", x+" is "+t, n-1, func(int) string { return " || " + x + " is " + t }, false) + ")"
 		case "list":
 			pc.expr = "[" + joinN(n, ", ", func(int) string { return r }) + "]"
 		default:
@@ -1045,16 +1264,17 @@ func buildRecType(b *sb, p *Part) piece {
 		}
 		val := recValue(depth, func(in any) any { return map[string]any{"k": "a", "n": in, "v": 1.0} }, nil)
 		b.addVar(x, "any", val)
+		// The tests of || and the joins of ? : are chains: past MaxChain
+		// links they are const lines. With over, one has MaxChain+1 links,
+		// and goes round the n types again.
 		switch use {
 		case "is", "isor", "match":
-			pc.expr = "(" + joinN(n, " || ", func(i int) string { return x + " is " + name(i) }) + ")"
+			seg := func(i int) string { return " || " + x + " is " + name((i+1)%n) }
+			pc.expr = "(" + b.opChain(&pc, "o", x+" is "+name(0), n-1, seg, b.over()) + ")"
 		case "join":
-			var s strings.Builder
-			for i := range n - 1 {
-				fmt.Fprintf(&s, "%s ? (%s as %s) : ", c, x, name(i))
-			}
-			fmt.Fprintf(&s, "(%s as %s)", x, name(n-1))
-			pc.expr = "(" + s.String() + ")"
+			link := func(i int) string { return fmt.Sprintf("%s ? (%s as %s) : ", c, x, name(i%n)) }
+			last := fmt.Sprintf("(%s as %s)", x, name(n-1))
+			pc.expr = "(" + b.condChain(&pc, "j", n-1, link, last, func(s string) string { return s }, b.over()) + ")"
 		case "walk":
 			w := b.name("w")
 			pc.consts = append(pc.consts, fmt.Sprintf("const %s = (q: %s | null): int => q == null ? 0 : 1 + %s(q.n)", w, name(0), w))
@@ -1150,7 +1370,8 @@ func buildLongStr(b *sb, p *Part) piece {
 	case "in":
 		pc.expr = "(" + s + " in " + many(s2) + ")"
 	case "concat":
-		pc.expr = "len(" + joinN(refs, " + ", alt) + ")"
+		// Past MaxChain links the sum is const lines.
+		pc.expr = "len(" + b.opChain(&pc, "q", alt(0), refs-1, func(i int) string { return " + " + alt(i+1) }, b.over()) + ")"
 	case "len":
 		pc.expr = many("len(" + s + ")")
 	case "groupBy":
