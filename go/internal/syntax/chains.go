@@ -3,7 +3,8 @@ package syntax
 import "github.com/deepnoodle-ai/risor/go/v3/internal/diag"
 
 // MaxLinks is the most links of one chain of the tree (01-language.md
-// 13.3). A host cannot change it.
+// 13.3), the parse's number. A host may set a lower limit, which the check
+// applies (05-types.md 20.9).
 const MaxLinks = 256
 
 // The chains of 13.3, as the node a child continues: a child that is the
@@ -64,12 +65,28 @@ func stepX(n Node) Node {
 // chainError is the diagnostic of 13.3 for a tree with a chain of more than
 // MaxLinks links, or nil: nesting-exceeded, template chain, at the node that
 // is link 257; of several, the one whose span starts first, then the one
-// that ends first (13.3 item 2). The tree is walked with a stack of its
-// own, and each chain from its outermost node, once, so the count costs no
-// Go stack and work that grows as the tree (13.3 item 8). The child that
-// continues a chain is pushed first, so the stack holds the other children
-// of the nodes open, not those of a whole chain.
+// that ends first (13.3 item 2).
 func chainError(roots ...Node) *Error {
+	best := ChainOver(MaxLinks, roots...)
+	if best == nil {
+		return nil
+	}
+	sp := best.Span()
+	return &Error{Code: diag.CodeNestingExceeded, Start: sp.Start, End: sp.End,
+		Message: "this chain has more than the limit of 256 links", Template: "chain"}
+}
+
+// ChainOver is the node that is link limit+1 of a chain of the tree, or nil
+// when no chain has more than limit links (01-language.md 13.3); of
+// several, the one whose span starts first, then the one that ends first
+// (13.3 item 2). limit is from 1 to MaxLinks: the parse passes MaxLinks,
+// and the check a lower limit of the host (05-types.md 20.9). The tree is
+// walked with a stack of its own, and each chain from its outermost node,
+// once, so the count costs no Go stack and work that grows as the tree
+// (13.3 item 8). The child that continues a chain is pushed first, so the
+// stack holds the other children of the nodes open, not those of a whole
+// chain.
+func ChainOver(limit int, roots ...Node) Node {
 	type entry struct {
 		n    Node
 		cont int
@@ -106,9 +123,9 @@ func chainError(roots ...Node) *Error {
 			for x := n; x != nil && chainLevel(x) == l; x = operandX(x) {
 				links++
 			}
-			if links > MaxLinks {
+			if links > limit {
 				x := n
-				for k := links; k > MaxLinks+1; k-- {
+				for k := links; k > limit+1; k-- {
 					x = operandX(x)
 				}
 				found(x)
@@ -120,17 +137,17 @@ func chainError(roots ...Node) *Error {
 			for x := n; x != nil && stepX(x) != nil; x = stepX(x) {
 				links += stepLinks(x)
 			}
-			if links > MaxLinks {
+			if links > limit {
 				// The links of a step and those below it: the first step,
 				// from the outermost, whose own link is 257 or less holds
 				// link 257, itself or in its reads.
 				for x := n; ; x = stepX(x) {
 					own := links - stepLinks(x) + 1
-					if own <= MaxLinks+1 {
-						if own == MaxLinks+1 {
+					if own <= limit+1 {
+						if own == limit+1 {
 							found(x)
 						} else {
-							found(x.(*Each).Reads[MaxLinks-own])
+							found(x.(*Each).Reads[limit-own])
 						}
 						break
 					}
@@ -142,7 +159,7 @@ func chainError(roots ...Node) *Error {
 				// The outermost of a run of conditionals, from which
 				// its links are counted.
 				k := 1
-				for c != nil && k <= MaxLinks {
+				for c != nil && k <= limit {
 					c, _ = c.Else.(*Cond)
 					k++
 				}
@@ -152,8 +169,8 @@ func chainError(roots ...Node) *Error {
 			}
 		}
 		// A later star: its reads are a chain of their own.
-		if ea, ok := n.(*Each); ok && ea.X == nil && len(ea.Reads) > MaxLinks {
-			found(ea.Reads[MaxLinks])
+		if ea, ok := n.(*Each); ok && ea.X == nil && len(ea.Reads) > limit {
+			found(ea.Reads[limit])
 		}
 		kids = AppendChildren(kids[:0], n)
 		next, cont := continued(n)
@@ -170,12 +187,7 @@ func chainError(roots ...Node) *Error {
 			}
 		}
 	}
-	if best == nil {
-		return nil
-	}
-	sp := best.Span()
-	return &Error{Code: diag.CodeNestingExceeded, Start: sp.Start, End: sp.End,
-		Message: "this chain has more than the limit of 256 links", Template: "chain"}
+	return best
 }
 
 // continued is the child of n that continues a chain n is a link of, and

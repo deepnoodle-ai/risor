@@ -166,6 +166,6 @@ func TestChildRedeclaresNamedType(t *testing.T) {
 	}
 	// The description shows the inherited declarations with those types.
 	assert.Equal(t, describe(t, child), `{"functions":{"mk":"() => {id: int}"},`+
-		`"limits":{"allocation":1000000,"depth":200,"steps":1000000},"opaque":{},"reject":["constant-condition"],"removed":[],`+
+		`"limits":{"allocation":1000000,"chain":256,"depth":200,"merges":32,"steps":1000000,"variants":256},"opaque":{},"reject":["constant-condition"],"removed":[],`+
 		`"types":{"Order":"{id: string}"},"variables":{"fresh":"{id: string}","order":"{id: int}","orders":"{id: int}[]"},"version":"3.0"}`)
 }

@@ -455,6 +455,9 @@ Limits are declared on the environment and enforced deterministically for every 
 | `Deadline` | `0` (off) | `time.Duration` measured from run start | `deadline-exceeded` |
 | `CheckDeadline` | 1 second (`risor.DefaultCheckDeadline`) | `time.Duration` measured from the start of each check; `risor.NoLimit` (off), `risor.ZeroLimit` (`0`) | `check-limit`, phase `check` |
 | `Depth` | `200` | `1` to `400` (cannot be disabled) | `depth-exceeded` |
+| `Chain` | `256` links in one chain | `1` to `256` (cannot be raised or disabled) | `check-limit`, template `chain`, phase `check` |
+| `Variants` | `256` variants in one union | `1` to `256`; holds for types the program writes only | `check-limit`, template `variants` |
+| `Merges` | `32` spreads and computed keys in one map literal | `0` to `32`; `risor.ZeroLimit` (`0`) | `check-limit`, template `merges` |
 | `SourceLimit` | `risor.MaxSource` (1,048,576 code points) | Option on `Parse`, `ParseTemplate`, `Format`, `Load`, `Complete`, `Hover` | `source-too-large` |
 
 All five runtime limit codes (`steps-exceeded`, `allocation-exceeded`, `deadline-exceeded`, `depth-exceeded`, `cancelled`) have class `limit` and **cannot be caught** by `try { ... } catch`.
@@ -525,6 +528,49 @@ func main() {
 	cancel()
 	_, err = env.CompileContext(ctx, expr)
 	fmt.Printf("cancelled=%s\n", diag(err))
+}
+```
+
+### The counts of a check
+
+Three counts bound the work of a check: the links of one chain (`a + b + c`, `x.a.b.c`, `if ... else if ...`), the variants of one union, and the spreads and computed keys of one map literal ([`spec/core/05-types.md`](../../spec/core/05-types.md) 20.9). Each default is the most the language allows: 256, 256 and 32. A host that checks programs it does not trust may lower them with `Limits.Chain`, `Limits.Variants` and `Limits.Merges` ([`spec/core/03-host.md`](../../spec/core/03-host.md) 3.6.1). A field of `0` keeps the default, or the parent's in a child environment; `Merges: risor.ZeroLimit` refuses every spread and computed key. A value out of range is `bad-limit`, at declare.
+
+- **Only the check applies a lower limit.** The parse still refuses a chain of more than 256 links on its own, so a program compiled with `risor.NoCheck` is held to the defaults.
+- **A chain past a lower limit is the only diagnostic.** The check reports `check-limit` with the message "this chain has more than N links" at the link one past the limit, before any other rule, and the program has no type.
+- **A lower union limit holds for the program's own types:** an `as`, an `is`, an annotation or a `type` line, and the union that `d || e` makes of two facts. Type text and schemas the host declares stay at 256, so a host type of 200 variants still reaches a program whose limit is 16.
+- `Complete` and `Hover` do not read the lower limits.
+
+The description of an environment holds all three under `limits`, as `chain`, `variants` and `merges`, and `FromDescription` reads them back.
+
+<!-- risor-verify: {"mode": "go", "expectStdout": "check-limit: this chain has more than 4 links\ncheck-limit: this map literal has more than 1 spreads and computed keys\n"} -->
+```go
+package main
+
+import (
+	"errors"
+	"fmt"
+	"log"
+
+	risor "github.com/deepnoodle-ai/risor/go/v3"
+)
+
+func main() {
+	env, err := risor.NewEnv(risor.Var("m", "map<int>"),
+		risor.Limits{Chain: 4, Variants: 16, Merges: 1})
+	if err != nil {
+		log.Fatal(err)
+	}
+	for _, src := range []string{"1 + 2 + 3 + 4 + 5 + 6", "{...m, ...m}"} {
+		expr, err := risor.Parse(src)
+		if err != nil {
+			log.Fatal(err)
+		}
+		_, err = env.Check(expr)
+		var re *risor.Error
+		if errors.As(err, &re) {
+			fmt.Printf("%s: %s\n", re.Diagnostics[0].Code, re.Diagnostics[0].Message)
+		}
+	}
 }
 ```
 

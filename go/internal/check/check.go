@@ -54,6 +54,32 @@ type Env struct {
 	// Facts are the host facts someNotNull of package F14, each the
 	// indexes of its members in VarTypes.
 	Facts [][]int
+	// Caps are a host's lower limits of variants and map merges
+	// (03-host.md 3.6.1, 05-types.md 20.9), or nil for the defaults.
+	Caps *Caps
+}
+
+// Caps are the limits of variants and map merges a check applies: each from
+// 1 to types.MaxVariants, and from 0 to MaxMerges.
+type Caps struct {
+	Variants int
+	Merges   int
+}
+
+// variants is the limit of variants of the Unite of facts (F5 2.6 item 5).
+func (e *Env) variants() int {
+	if e == nil || e.Caps == nil {
+		return types.MaxVariants
+	}
+	return e.Caps.Variants
+}
+
+// merges is the limit of map merges of one map literal (20.9).
+func (e *Env) merges() int {
+	if e == nil || e.Caps == nil {
+		return MaxMerges
+	}
+	return e.Caps.Merges
 }
 
 // Diag is one diagnostic of the type rules.

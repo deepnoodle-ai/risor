@@ -384,6 +384,18 @@ func buildEnv(base *risor.Env, c *casefile.Case, st *stubState) (*risor.Env, err
 		if c.Limits.Depth != nil {
 			l.Depth = int(*c.Limits.Depth)
 		}
+		if c.Limits.Chain != nil {
+			l.Chain = int(*c.Limits.Chain)
+		}
+		if c.Limits.Variants != nil {
+			l.Variants = int(*c.Limits.Variants)
+		}
+		if c.Limits.Merges != nil {
+			l.Merges = int(*c.Limits.Merges)
+			if l.Merges == 0 {
+				l.Merges = int(zeroLimit)
+			}
+		}
 		decls = append(decls, l)
 	}
 	if c.Returns != nil && *c.Returns != "condition" {

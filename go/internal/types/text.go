@@ -30,6 +30,19 @@ type conv struct {
 type Scope struct {
 	Opaque map[string]bool
 	Named  map[string]*Type
+	// Variants is the limit of variants of a program type resolved in the
+	// scope: a host's lower limit, from 1 to MaxVariants, or 0 for
+	// MaxVariants (F5 2.6 item 3). Type text the host declares is held to
+	// MaxVariants whatever it is.
+	Variants int
+}
+
+// VariantLimit is the limit of variants of a program type in the scope.
+func (sc *Scope) VariantLimit() int {
+	if sc == nil || sc.Variants <= 0 || sc.Variants > MaxVariants {
+		return MaxVariants
+	}
+	return sc.Variants
 }
 
 func (c *conv) check(t *Type) *Type {

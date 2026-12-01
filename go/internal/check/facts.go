@@ -450,11 +450,12 @@ func intersect(m *types.Meter, a, b facts) facts {
 // which each side has exactly one conforms fact, one fact of their Unite,
 // where the left one stood (F4 6.4 item 4, F5 5.4). A Unite that passes the
 // bound of pairs gives no conforms fact about the path, and ends nothing
-// (F17 12.5 item 10); so does one whose union would have more than 256
-// variants (F5 5.4 item 4). The Unite of two plain types is made when first
-// read, unless the variants of the two sides could pass the limit: then it
-// is made now, to know whether there is a fact.
-func orFacts(m *types.Meter, a, b facts) facts {
+// (F17 12.5 item 10); so does one whose union would have more than
+// variants, the environment's limit (F5 2.6 item 5, 5.4 item 4). The Unite
+// of two plain types is made when first read, unless the variants of the
+// two sides could pass the limit: then it is made now, to know whether
+// there is a fact.
+func orFacts(m *types.Meter, a, b facts, variants int) facts {
 	one := func(fs facts, p path) (fact, bool) {
 		e := fs.entry(p)
 		if e == nil || e.conforms != 1 {
@@ -472,13 +473,13 @@ func orFacts(m *types.Meter, a, b facts) facts {
 			if _, ok := one(a, p.p); ok {
 				if q, ok := one(b, p.p); ok {
 					if p.plainType() && q.plainType() {
-						if n := p.bound() + q.bound(); n <= types.MaxVariants {
+						if n := p.bound() + q.bound(); n <= variants {
 							out = append(out, fact{p: p.p, kind: factConforms, unite: &lazyUnite{a: p, b: q, m: m, bound: n}, field: p.field || q.field})
 							continue
 						}
 					}
 					var u *types.Type
-					if !types.Guard(func() { u = m.Unite(p.typ(), q.typ()) }) && !types.UnionOver(u) {
+					if !types.Guard(func() { u = m.Unite(p.typ(), q.typ()) }) && !types.UnionOverLimit(u, variants) {
 						out = append(out, fact{p: p.p, kind: factConforms, t: u, field: p.field || q.field}) // F5 5.4
 					}
 					continue
