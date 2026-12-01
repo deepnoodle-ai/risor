@@ -1223,12 +1223,7 @@ func (c *checker) fitForm(e syntax.Node, t, want *types.Type, k formKind) {
 		}
 		c.diag(code, sp)
 	}
-	tyOf := func(n syntax.Node) *types.Type {
-		if t, ok := c.ty[n]; ok {
-			return t
-		}
-		return types.Never
-	}
+	tyOf := c.tyOf
 	switch e := e.(type) {
 	case *syntax.List:
 		if el := want.Elem(); el != nil {

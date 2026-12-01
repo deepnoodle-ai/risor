@@ -29,6 +29,10 @@ func Parse(f *File) (prog *Program, err *Error) {
 	p.reach()
 	prog = p.program()
 	f.deepest = p.deepest
+	if e := chainError(prog); e != nil { // 13.3, once the text has parsed
+		e.keepCore()
+		return nil, e
+	}
 	return prog, nil
 }
 

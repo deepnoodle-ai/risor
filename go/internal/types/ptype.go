@@ -7,7 +7,7 @@ type PDiag struct {
 	Code string
 	Span syntax.Span
 	Name string // an undefined name
-	Tmpl string // check-limit: depth or size
+	Tmpl string // check-limit: depth, variants or size
 }
 
 // FromPType resolves a program type in a scope (F4 3.5, 6.1). It returns
@@ -58,6 +58,9 @@ func FromPTypeList(pt *syntax.PType, sc *Scope, look func(name string, guarded b
 	}
 	if Depth(t) > MaxDepth {
 		return nil, []PDiag{{Code: "check-limit", Span: pt.Span, Tmpl: "depth"}}
+	}
+	if OverVariants(t) { // F5 2.6 item 4
+		return nil, []PDiag{{Code: "check-limit", Span: pt.Span, Tmpl: "variants"}}
 	}
 	if Size(t) > MaxSize {
 		return nil, []PDiag{{Code: "check-limit", Span: pt.Span, Tmpl: "size"}}

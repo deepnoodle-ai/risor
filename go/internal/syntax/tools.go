@@ -147,7 +147,11 @@ func parseTokens(toks []Token, end int, src []rune) (prog *Program, at int) {
 		}
 	}()
 	p.reach()
-	return p.program(), 0
+	prog = p.program()
+	if chainError(prog) != nil { // 01-language.md 13.3: it does not parse
+		return nil, -1
+	}
+	return prog, 0
 }
 
 // ParseTokens parses a program from the tokens of a whole text, as Parse

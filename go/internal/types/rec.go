@@ -244,7 +244,7 @@ func identical(m *Meter, a, b *Type) bool {
 	if a.any != b.any || a.null != b.null || a.boolean != b.boolean || a.num != b.num || a.str != b.str {
 		return false
 	}
-	if !eqStrings(m, a.lits, b.lits) || !eqStrings(m, a.opaque, b.opaque) || !eqStrings(m, a.vars, b.vars) {
+	if !eqLits(m, a, b) || !eqStrings(m, a.opaque, b.opaque) || !eqStrings(m, a.vars, b.vars) {
 		return false
 	}
 	if len(a.refs) != len(b.refs) {

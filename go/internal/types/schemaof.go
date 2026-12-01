@@ -75,11 +75,12 @@ func (w *schemaWriter) schema(t *Type) any {
 		alts = append(alts, kind("string"))
 	case strLits:
 		s := kind("string")
-		if len(t.lits) == 1 {
-			s["const"] = t.lits[0]
+		lits := t.lits()
+		if len(lits) == 1 {
+			s["const"] = lits[0]
 		} else {
-			e := make([]any, len(t.lits))
-			for i, l := range t.lits {
+			e := make([]any, len(lits))
+			for i, l := range lits {
 				e[i] = l
 			}
 			s["enum"] = e

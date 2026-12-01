@@ -354,13 +354,17 @@ func TestFlatPrograms(t *testing.T) {
 		fmt.Fprintf(&consts, "const a%d = %d;\n", i, i)
 	}
 	fmt.Fprintf(&consts, "a%d", n-1)
+	// A chain has at most 256 links (01-language.md 13.3); chains of 256
+	// joined by a node of another kind make a tree as deep as one chain of
+	// 20,000 links.
+	k := 20000
 	cases := map[string]any{
-		strings.Repeat("1 + ", n) + "1":                                          float64(n + 1),
-		"m" + strings.Repeat("?.a", n):                                           nil,
-		strings.Repeat("c ? 1 : ", n) + "2":                                      2.0,
-		"if (c) { 1 }" + strings.Repeat(" else if (c) { 1 }", n) + " else { 2 }": 2.0,
-		consts.String():                     float64(n - 1),
-		strings.Repeat("null ?? ", n) + "3": 3.0,
+		opChain("1", links(" + 1", k)):                  float64(k + 1),
+		stepChain("m", links("?.a", k)):                 nil,
+		condChain(links("c ? 1 : ", k), "2"):            2.0,
+		ifChain(links("(c) { 1 }", k), "{ 2 }"):         2.0,
+		consts.String():                                 float64(n - 1),
+		opChain("null", links(" ?? null", k)) + " ?? 3": 3.0,
 	}
 	for src, want := range cases {
 		x, err := risor.Parse(src)

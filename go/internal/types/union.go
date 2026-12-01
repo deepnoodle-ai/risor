@@ -4,6 +4,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync/atomic"
 )
 
 // This file is the tagged union of package F5 (spec/packages/f05-unions.md):
@@ -40,6 +41,157 @@ type keyStat struct {
 	// with no description: the flat's type of the key, which a Join of it
 	// with itself does not change.
 	same bool
+	// cls, when same is not set, are the types the variants give the key,
+	// each once by structure, with the number of variants that give each
+	// (classes); nil when the classes cannot stand for the types.
+	cls []tclass
+}
+
+// tclass is one type that variants of a union give a key, and the number
+// of those variants.
+type tclass struct {
+	t *Type
+	n int32
+}
+
+// maxClasses bounds the classes of a key.
+const maxClasses = 16
+
+// Classes. A key's type in the flat is the fold of the Joins of the types
+// the variants give it (flatPlainStats). The classes of a key let the flat
+// of a union with some variants gone keep a key's type when every class
+// still has a variant, and make it from the classes left when one has
+// none, not from every variant left (subFlat). This holds when the fold of
+// the types in any order, each any number of times, is the Join of the
+// classes: when the Join of two types is the same in either order, of a
+// type with itself is that type, and of three is the same however they
+// are grouped. A Join of types with no reference, no description and no
+// mark of a schema has those three laws unless two records of distinct
+// types meet in it, which may form a union or not by which of them meet
+// first. So the classes are kept only when at most one of them has a map
+// alternative at any depth, none has a reference at any depth (as
+// flatPlainStats asks), and none has a description or a mark (hasMarks).
+// TestPickClassesMatchFlat compares the flats so made with flatOfUnion.
+
+// litSet reports whether a type is a literal set of one or more strings
+// and nothing else.
+func litSet(t *Type) bool { return litOnly(t) && litLen(t) > 0 }
+
+// hasMarks reports whether t has, at any depth, a description, a record
+// marked closable, or a field with a fill or a base (package F1 4.4): marks
+// that Equal and identical do not compare.
+func hasMarks(m *Meter, t *Type) bool {
+	for t.list != nil && t.rec == nil {
+		t = t.list
+	}
+	if t.list != nil && hasMarks(m, t.list) {
+		return true
+	}
+	for _, r := range ownVariants(t) {
+		m.Tick()
+		if r.Closable {
+			return true
+		}
+		for _, f := range r.Fields {
+			m.Tick()
+			if f.Doc != "" || f.Fill != nil || f.Base != nil || hasMarks(m, f.Type) {
+				return true
+			}
+		}
+		if r.Rest != nil && hasMarks(m, r.Rest) {
+			return true
+		}
+	}
+	return false
+}
+
+// hasMap reports whether t has a map alternative at any depth: its own,
+// or one of the element of its list.
+func hasMap(t *Type) bool {
+	for ; t != nil; t = t.list {
+		if t.rec != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// classOf is the index of the class of cls that t falls in, or -1: the
+// class whose type is t, or one the same as t by structure (identical)
+// when t has no mark. No type of a class has a mark.
+func classOf(m *Meter, cls []tclass, t *Type) int {
+	for i, c := range cls {
+		if c.t == t {
+			return i
+		}
+	}
+	if hasMarks(m, t) {
+		return -1
+	}
+	for i, c := range cls {
+		m.Tick()
+		if identical(m, c.t, t) {
+			return i
+		}
+	}
+	return -1
+}
+
+// newClass reports whether t may be a class of its own beside cls: it has
+// no mark, cls has fewer than maxClasses, and t has no map alternative or
+// no class has one.
+func newClass(m *Meter, cls []tclass, t *Type) bool {
+	if len(cls) >= maxClasses || hasMarks(m, t) {
+		return false
+	}
+	if hasMap(t) {
+		for _, c := range cls {
+			if hasMap(c.t) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// withClass is a copy of cls with t counted once more, or nil when t
+// falls in no class and may not be one of its own.
+func withClass(m *Meter, cls []tclass, t *Type) []tclass {
+	if i := classOf(m, cls, t); i >= 0 {
+		out := append([]tclass(nil), cls...)
+		out[i].n++
+		return out
+	}
+	if !newClass(m, cls, t) {
+		return nil
+	}
+	return append(append(make([]tclass, 0, len(cls)+1), cls...), tclass{t: t, n: 1})
+}
+
+// joinClasses is the fold of flatPlainStats over the types of the classes,
+// in their order.
+func joinClasses(m *Meter, cls []tclass) *Type {
+	t := cls[0].t
+	var lits []string
+	for _, c := range cls[1:] {
+		m.Tick()
+		f := c.t
+		switch {
+		case lits != nil && litSet(f):
+			lits = append(lits, f.lits()...)
+		case lits != nil:
+			t = m.Join(&Type{str: strLits, lit0: sortedSet(m, lits)}, f)
+			lits = nil
+		case t != f && litSet(t) && litSet(f):
+			lits = append(append([]string(nil), t.lits()...), f.lits()...)
+		default:
+			t = m.Join(t, f)
+		}
+	}
+	if lits != nil {
+		t = &Type{str: strLits, lit0: sortedSet(m, lits)}
+	}
+	return t
 }
 
 // Union returns the tagged union of t's map alternative, or nil.
@@ -106,7 +258,7 @@ func tagOf(m *Meter, recs []*Record, k string) bool {
 		if !has || g.Optional || g.Fill != nil || !litOnly(g.Type) {
 			return false
 		}
-		ls := g.Type.lits // sorted, each once
+		ls := g.Type.lits() // sorted, each once
 		if i > 0 && ls[0] <= last {
 			inOrder = false
 		}
@@ -120,7 +272,7 @@ func tagOf(m *Meter, recs []*Record, k string) bool {
 	for _, r := range recs {
 		m.Tick()
 		g, _ := r.field(k)
-		all = append(all, g.Type.lits...)
+		all = append(all, g.Type.lits()...)
 	}
 	sortStrings(m, all)
 	for i := 1; i < len(all); i++ {
@@ -137,7 +289,7 @@ func tagOf(m *Meter, recs []*Record, k string) bool {
 // tagSet is the tag set of a variant.
 func tagSet(r *Record, tag string) []string {
 	f, _ := r.field(tag)
-	return f.Type.lits
+	return f.Type.lits()
 }
 
 // newUnion makes the union of records that form one, or false.
@@ -191,7 +343,7 @@ func newUnion(m *Meter, recs []*Record) (*Union, bool) {
 	}
 	if disjoint {
 		// Distinct and in order: the literal set as it is.
-		u.tagType = &Type{str: strLits, lits: all}
+		u.tagType = &Type{str: strLits, lit0: all}
 	} else {
 		u.tagType = m.lit(all)
 	}
@@ -284,6 +436,10 @@ func flatPlainStats(m *Meter, vs []*Record, tag string, tagType *Type) (*Record,
 		// same, that each has that type, with no description.
 		first *Type
 		same  bool
+		// cls are the classes of the key's types so far, while they can
+		// stand for them; noCls once they cannot.
+		cls   []tclass
+		noCls bool
 	}
 	// The keys in the order first met, each with its place in accs: one
 	// slice of them, not one value for each key.
@@ -296,7 +452,20 @@ func flatPlainStats(m *Meter, vs []*Record, tag string, tagType *Type) (*Record,
 	}
 	keys := make(map[string]int, len(vs[0].Fields)+len(vs[len(vs)-1].Fields))
 	var accs []acc
-	lit := func(t *Type) bool { return litOnly(t) && len(t.lits) > 0 }
+	lit := litSet
+	// class counts t in the classes of a.
+	class := func(a *acc, t *Type) {
+		if a.noCls {
+			return
+		}
+		if i := classOf(m, a.cls, t); i >= 0 {
+			a.cls[i].n++
+		} else if newClass(m, a.cls, t) {
+			a.cls = append(a.cls, tclass{t: t, n: 1})
+		} else {
+			a.cls, a.noCls = nil, true
+		}
+	}
 	for _, v := range vs {
 		for _, f := range v.Fields {
 			m.Tick()
@@ -308,8 +477,10 @@ func flatPlainStats(m *Meter, vs []*Record, tag string, tagType *Type) (*Record,
 				}
 				if tag != "" && f.Key == tag {
 					a.t = tagType
+					a.noCls = true
 				} else {
 					a.same = !hasDocs(m, f.Type)
+					class(&a, f.Type)
 				}
 				if accs == nil {
 					accs = make([]acc, 0, min(nf, 2*len(vs[0].Fields)+8))
@@ -328,15 +499,16 @@ func flatPlainStats(m *Meter, vs []*Record, tag string, tagType *Type) (*Record,
 				// Each variant requires the tag with a set of its own.
 				continue
 			}
+			class(a, f.Type)
 			switch {
 			case a.lits != nil && lit(f.Type):
-				a.lits = append(a.lits, f.Type.lits...)
+				a.lits = append(a.lits, f.Type.lits()...)
 			case a.lits != nil:
-				a.t = m.Join(&Type{str: strLits, lits: sortedSet(m, a.lits)}, f.Type)
+				a.t = m.Join(&Type{str: strLits, lit0: sortedSet(m, a.lits)}, f.Type)
 				a.lits = nil
 			case a.t != f.Type && lit(a.t) && lit(f.Type):
 				// Two types, so the Join is a new set, not either one.
-				a.lits = append(append([]string(nil), a.t.lits...), f.Type.lits...)
+				a.lits = append(append([]string(nil), a.t.lits()...), f.Type.lits()...)
 			default:
 				a.t = m.Join(a.t, f.Type)
 			}
@@ -349,10 +521,13 @@ func flatPlainStats(m *Meter, vs []*Record, tag string, tagType *Type) (*Record,
 		a := &accs[i]
 		t := a.t
 		if a.lits != nil {
-			t = &Type{str: strLits, lits: sortedSet(m, a.lits)}
+			t = &Type{str: strLits, lit0: sortedSet(m, a.lits)}
 		}
 		fs[i] = Field{Key: a.key, Type: t, Optional: a.nopt > 0 || a.n < len(vs)}
 		st[i] = keyStat{n: int32(a.n), opt: int32(a.nopt), same: a.same}
+		if !a.same && !a.noCls {
+			st[i].cls = a.cls
+		}
 	}
 	return &Record{Fields: fs, Rest: vs[len(vs)-1].Rest}, st, true
 }
@@ -375,16 +550,30 @@ func (m *Meter) pick(x *Type, keep []int) *Type {
 	case len(vs):
 		return &Type{rec: x.rec, uni: u}
 	}
-	left := make([]*Record, len(keep))
-	gone := make([]*Record, 0, len(vs)-len(keep))
-	j := 0
-	for i, v := range vs {
+	// Variants kept in one run share the union's slices: a narrowing that
+	// takes them one at a time from either end, as a run of tests of the
+	// tag does, then makes a union of a few records for each, not one of
+	// all the variants left.
+	lo, hi := keep[0], keep[len(keep)-1]+1
+	run := hi-lo == len(keep)
+	var left, gone []*Record
+	if run {
 		m.Tick()
-		if j < len(keep) && keep[j] == i {
-			left[j] = v
-			j++
-		} else {
-			gone = append(gone, v)
+		left = vs[lo:hi:hi]
+		gone = make([]*Record, 0, len(vs)-len(keep))
+		gone = append(append(gone, vs[:lo]...), vs[hi:]...)
+	} else {
+		left = make([]*Record, len(keep))
+		gone = make([]*Record, 0, len(vs)-len(keep))
+		j := 0
+		for i, v := range vs {
+			m.Tick()
+			if j < len(keep) && keep[j] == i {
+				left[j] = v
+				j++
+			} else {
+				gone = append(gone, v)
+			}
 		}
 	}
 	for _, f := range left[0].Fields {
@@ -396,27 +585,61 @@ func (m *Meter) pick(x *Type, keep []int) *Type {
 			return m.MapOfVariants(left)
 		}
 	}
-	n := 0
-	for _, v := range left {
-		m.Tick()
-		n += len(tagSet(v, u.Tag))
-	}
-	all := make([]string, 0, n)
-	for _, v := range left {
-		m.Tick()
-		all = append(all, tagSet(v, u.Tag)...)
-	}
 	nu := &Union{Variants: left, Tag: u.Tag, ordered: u.ordered}
-	if u.ordered {
-		nu.tagType = &Type{str: strLits, lits: all}
-	} else {
+	switch {
+	case u.ordered && run && u.tagType.less == nil:
+		// The sets of a run of variants are a run of the tag type's strings.
+		ls := u.tagType.lits()
+		start, end := 0, len(ls)
+		if lo > 0 {
+			start = sort.SearchStrings(ls, tagSet(vs[lo], u.Tag)[0])
+		}
+		if hi < len(vs) {
+			end = sort.SearchStrings(ls, tagSet(vs[hi], u.Tag)[0])
+		}
+		nu.tagType = &Type{str: strLits, lit0: ls[start:end:end]}
+	case u.ordered:
+		nu.tagType = orderedTags(m, u, gone)
+	default:
+		n := 0
+		for _, v := range left {
+			m.Tick()
+			n += len(tagSet(v, u.Tag))
+		}
+		all := make([]string, 0, n)
+		for _, v := range left {
+			m.Tick()
+			all = append(all, tagSet(v, u.Tag)...)
+		}
 		nu.tagType = m.lit(all)
 	}
+	var out *Type
 	if rec, st, ok := subFlat(m, x.rec, u.stats, nu, gone); ok {
 		nu.stats = st
-		return &Type{rec: rec, uni: nu}
+		out = &Type{rec: rec, uni: nu}
+	} else {
+		out = &Type{rec: flatOfUnion(m, nu), uni: nu}
 	}
-	return &Type{rec: flatOfUnion(m, nu), uni: nu}
+	// Some of x's variants, and a flat made from them, have no reference
+	// and no description when x has none.
+	keepWalks(out, x, x)
+	return out
+}
+
+// orderedTags is the tag type of an ordered union's variants but those
+// gone, which come in the union's order. The tag type of an ordered union
+// holds the sets of its variants in their order, one after another, so it
+// is the tag type with the sets of the variants gone taken out: a set that
+// keeps the tag type and the strings taken out while they are fewer than
+// those left (withoutLits), not the set of each variant left, read from its
+// record.
+func orderedTags(m *Meter, u *Union, gone []*Record) *Type {
+	var drop []string // sorted: the sets are disjoint and in order
+	for _, g := range gone {
+		m.Tick()
+		drop = append(drop, tagSet(g, u.Tag)...)
+	}
+	return withoutLits(m, u.tagType, drop)
 }
 
 // subFlat is the flat of the union nu, whose variants are those of a
@@ -431,12 +654,29 @@ func subFlat(m *Meter, flat *Record, st []keyStat, nu *Union, gone []*Record) (*
 		return nil, nil, false
 	}
 	dec := make([]keyStat, len(st))
+	var decCls [][]int32 // of each key with classes, the variants gone of each class
 	for _, g := range gone {
 		for _, f := range g.Fields {
 			m.Tick()
 			i := sort.Search(len(flat.Fields), func(i int) bool { return flat.Fields[i].Key >= f.Key })
-			if i == len(flat.Fields) || flat.Fields[i].Key != f.Key || (f.Key != nu.Tag && !st[i].same) {
+			if i == len(flat.Fields) || flat.Fields[i].Key != f.Key {
 				return nil, nil, false
+			}
+			if f.Key != nu.Tag && !st[i].same {
+				k := -1
+				if st[i].cls != nil {
+					k = classOf(m, st[i].cls, f.Type)
+				}
+				if k < 0 {
+					return nil, nil, false
+				}
+				if decCls == nil {
+					decCls = make([][]int32, len(st))
+				}
+				if decCls[i] == nil {
+					decCls[i] = make([]int32, len(st[i].cls))
+				}
+				decCls[i][k]++
 			}
 			dec[i].n++
 			if f.Optional {
@@ -455,11 +695,26 @@ func subFlat(m *Meter, flat *Record, st []keyStat, nu *Union, gone []*Record) (*
 		}
 		o := st[i].opt - dec[i].opt
 		t := f.Type
-		if f.Key == nu.Tag {
+		s := keyStat{n: c, opt: o, same: st[i].same, cls: st[i].cls}
+		switch {
+		case f.Key == nu.Tag:
 			t = nu.tagType
+		case decCls != nil && decCls[i] != nil:
+			// The classes left; with one gone, the key's type is made
+			// from those left.
+			cls := make([]tclass, 0, len(s.cls))
+			for k, cl := range s.cls {
+				if r := cl.n - decCls[i][k]; r > 0 {
+					cls = append(cls, tclass{t: cl.t, n: r})
+				}
+			}
+			if len(cls) < len(s.cls) {
+				t = joinClasses(m, cls)
+			}
+			s.cls = cls
 		}
 		fs = append(fs, Field{Key: f.Key, Type: t, Optional: c < n || o > 0})
-		ns = append(ns, keyStat{n: c, opt: o, same: st[i].same})
+		ns = append(ns, s)
 	}
 	return &Record{Fields: fs, Rest: flat.Rest}, ns, true
 }
@@ -514,7 +769,20 @@ func FormUnion(vs []*Record) (*Type, bool) {
 func WithMap(t, m *Type) *Type {
 	c := t.clone()
 	c.rec, c.uni = m.rec, m.uni
+	keepWalks(c, t, m)
 	return c
+}
+
+// keepWalks gives c, made of the parts of a and b, what the walks of
+// hasDeepRefs and hasDocs found in them when they found nothing in
+// either: then they find nothing in c, and are not made again (#767).
+func keepWalks(c, a, b *Type) {
+	if atomic.LoadInt32(&a.deep) == 1 && atomic.LoadInt32(&b.deep) == 1 {
+		atomic.StoreInt32(&c.deep, 1)
+	}
+	if atomic.LoadInt32(&a.docs) == 1 && atomic.LoadInt32(&b.docs) == 1 {
+		atomic.StoreInt32(&c.docs, 1)
+	}
 }
 
 // WithoutMap is t with no map alternative.
@@ -688,10 +956,10 @@ func uniteInsert(m *Meter, j, a, b *Type) (*Type, bool) {
 		}
 	}
 	g, ok := v.field(u.Tag)
-	if !ok || g.Optional || !litOnly(g.Type) || len(g.Type.lits) == 0 {
+	if !ok || g.Optional || !litOnly(g.Type) || litLen(g.Type) == 0 {
 		return nil, false
 	}
-	set := g.Type.lits
+	set := g.Type.lits()
 	vs := u.Variants
 	p := sort.Search(len(vs), func(i int) bool { return tagSet(vs[i], u.Tag)[0] > set[0] })
 	if p > 0 {
@@ -726,7 +994,20 @@ func uniteInsert(m *Meter, j, a, b *Type) (*Type, bool) {
 			if f.Optional {
 				s.opt++
 			}
+			wasSame := s.same
 			s.same = s.same && f.Type == flat.Fields[i].Type
+			switch {
+			case f.Key == u.Tag || s.same:
+				s.cls = nil
+			case wasSame:
+				// The variants of a gave the key one type, the flat's.
+				s.cls = nil
+				if one := []tclass{{t: flat.Fields[i].Type, n: s.n - 1}}; !hasMarks(m, one[0].t) {
+					s.cls = withClass(m, one, f.Type)
+				}
+			case s.cls != nil:
+				s.cls = withClass(m, s.cls, f.Type)
+			}
 			st = append(st, s)
 			i, k = i+1, k+1
 		}
@@ -736,11 +1017,11 @@ func uniteInsert(m *Meter, j, a, b *Type) (*Type, bool) {
 	}
 	nvs := make([]*Record, 0, len(vs)+1)
 	nvs = append(append(append(nvs, vs[:p]...), v), vs[p:]...)
-	ls := u.tagType.lits
+	ls := u.tagType.lits()
 	q := sort.SearchStrings(ls, set[0])
 	lits := make([]string, 0, len(ls)+len(set))
 	lits = append(append(append(lits, ls[:q]...), set...), ls[q:]...)
-	nu := &Union{Variants: nvs, Tag: u.Tag, tagType: &Type{str: strLits, lits: lits}, ordered: true, stats: st}
+	nu := &Union{Variants: nvs, Tag: u.Tag, tagType: &Type{str: strLits, lit0: lits}, ordered: true, stats: st}
 	c := j.clone()
 	c.rec, c.uni = j.rec, nu
 	return c, true
@@ -771,7 +1052,7 @@ func (m *Meter) HitAll(t *Type, f string, s []string) (hit, all *Type) {
 		// is not disjoint from S when it holds a string of S, and surely
 		// fits S when each of its strings is in S. The variants of the
 		// strings of S are found by their tags, not tested one by one.
-		ss := m.lit(s).lits
+		ss := m.lit(s).lits()
 		var hi, ai []int
 		for _, str := range ss {
 			m.Tick()
@@ -846,6 +1127,7 @@ func MarkTested(t *Type) *Type {
 	}
 	c := t.clone()
 	c.tested = true
+	keepWalks(c, t, t)
 	return c
 }
 

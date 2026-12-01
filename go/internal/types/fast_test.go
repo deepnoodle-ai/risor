@@ -137,7 +137,7 @@ func TestListParenIsTheTextRule(t *testing.T) {
 			t.str = strAll
 		case 2:
 			if ls := pick(strs, 3); len(ls) > 0 {
-				t.str, t.lits = strLits, Lit(ls...).lits
+				t.str, t.lit0 = strLits, Lit(ls...).lits()
 			}
 		}
 		if depth > 0 && rng.Intn(4) == 0 {
@@ -165,12 +165,12 @@ func TestListParenIsTheTextRule(t *testing.T) {
 				t.rec, t.uni = m.rec, m.uni
 			}
 		}
-		t.opaque = Lit(pick(names, 2)...).lits
+		t.opaque = Lit(pick(names, 2)...).lits()
 		if rng.Intn(4) == 0 {
-			t.vars = Lit(pick(names, 1)...).lits
+			t.vars = Lit(pick(names, 1)...).lits()
 		}
 		if rng.Intn(5) == 0 {
-			for _, n := range Lit(pick(names, 2)...).lits {
+			for _, n := range Lit(pick(names, 2)...).lits() {
 				t.refs = append(t.refs, NewNamed(n))
 			}
 		}

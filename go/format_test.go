@@ -2,6 +2,7 @@ package risor_test
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
@@ -172,12 +173,21 @@ func TestFormatTemplateManyCommentedParts(t *testing.T) {
 // TestFormatLongConditionalChain checks that a broken `? :` chain is
 // written flat, so its output grows linearly with its length (issue #665).
 func TestFormatLongConditionalChain(t *testing.T) {
-	const n = 20000
-	src := strings.Repeat("true ? 1 : ", n) + "2"
-	out, err := risor.Format(src)
+	// A chain has at most 256 links (01-language.md 13.3); 80 const lines
+	// of such chains keep the size the test had.
+	const n, lines = 256, 80
+	var src, want strings.Builder
+	for i := 0; i < lines; i++ {
+		fmt.Fprintf(&src, "const a%d = %s2;\n", i, strings.Repeat("true ? 1 : ", n))
+		// Each link is a line: "true ? 1\n", then ": true ? 1\n", one
+		// level in from the const line.
+		fmt.Fprintf(&want, "const a%d =\n  true ? 1\n%s  : 2;\n", i, strings.Repeat("  : true ? 1\n", n-1))
+	}
+	src.WriteString("a0")
+	want.WriteString("a0\n")
+	out, err := risor.Format(src.String())
 	assert.NoError(t, err)
-	// Each link is a line: "true ? 1\n", then ": true ? 1\n".
-	assert.Equal(t, "true ? 1\n"+strings.Repeat(": true ? 1\n", n-1)+": 2\n", out)
+	assert.Equal(t, want.String(), out)
 }
 
 // TestFormatCommentsAndDocRecordTypes checks issues #701 and #702 directly,

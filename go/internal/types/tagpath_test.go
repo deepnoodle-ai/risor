@@ -83,6 +83,26 @@ func statsOK(t *Type) string {
 		if a.n != b.n || a.opt != b.opt || (b.same && !a.same) {
 			return fmt.Sprintf("stats of %s: %+v / %+v", r.Fields[i].Key, b, a)
 		}
+		// Classes left unset only make a flat again; classes set count
+		// each variant that has the key in one of them (#767).
+		if b.cls != nil {
+			key, sum := r.Fields[i].Key, int32(0)
+			for _, cl := range b.cls {
+				n := int32(0)
+				for _, v := range u.Variants {
+					if f, ok := v.field(key); ok && (f.Type == cl.t || (!hasMarks(nil, f.Type) && identical(nil, f.Type, cl.t))) {
+						n++
+					}
+				}
+				if n != cl.n {
+					return fmt.Sprintf("class %s of %s: %d variants, counted %d", cl.t, key, n, cl.n)
+				}
+				sum += n
+			}
+			if sum != b.n {
+				return fmt.Sprintf("classes of %s: %d variants, %d in the classes", key, b.n, sum)
+			}
+		}
 	}
 	return ""
 }

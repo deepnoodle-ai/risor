@@ -262,9 +262,19 @@ func (f fact) typ() *types.Type {
 // pair (F17 12.5) and cannot pass its bound: the fact is there whether or
 // not its type is made, and the type is the same whenever it is made.
 type lazyUnite struct {
-	a, b fact
-	t    *types.Type
-	m    *types.Meter // the meter of the check that made it
+	a, b  fact
+	t     *types.Type
+	m     *types.Meter // the meter of the check that made it
+	bound int          // a bound on its variants, at most MaxVariants
+}
+
+// bound is a bound on the variants of the map alternative of a fact's type,
+// read without making a lazy Unite (F5 5.4 item 4).
+func (f fact) bound() int {
+	if f.unite != nil {
+		return f.unite.bound
+	}
+	return types.UniteBound(f.t, types.Never)
 }
 
 func (u *lazyUnite) force() *types.Type {
@@ -317,16 +327,23 @@ type checker struct {
 	factSizes []int
 	// inPattern is set while a field of a map pattern with no default is
 	// read (F19 2).
-	inPattern  bool
-	curCall    syntax.Node
-	pend       pending
-	siteNode   syntax.Node
-	env        *Env
-	res        *static.Result
-	diags      []Diag
-	sites      []Site
-	slots      []*types.Type
+	inPattern bool
+	curCall   syntax.Node
+	pend      pending
+	siteNode  syntax.Node
+	env       *Env
+	res       *static.Result
+	diags     []Diag
+	sites     []Site
+	slots     []*types.Type
+	// ty holds the type of each node a rule reads back once its check is
+	// done (keepTypes); findUses enters those nodes, and setTy records the
+	// type only of a node entered. The type of any other node is dropped
+	// once its parent has it, so a check does not keep the type of each
+	// node it met: each narrowed type of a name read in many tests would
+	// stay to the end of the check (#767).
 	ty         map[syntax.Node]*types.Type
+	fieldMemo  map[syntax.Node]fieldMemo // fieldFactsOk
 	lambdas    map[*syntax.Lambda]*lamInfo
 	used       map[*syntax.Lambda]bool
 	uses       int
@@ -352,7 +369,9 @@ type checker struct {
 // setTy records the type of node n in the check under way, and, when the
 // assist stage asked, the first type it was given.
 func (c *checker) setTy(n syntax.Node, t *types.Type) {
-	c.ty[n] = t
+	if _, keep := c.ty[n]; keep || PlainKept {
+		c.ty[n] = t
+	}
 	if c.firstTy != nil {
 		if _, ok := c.firstTy[n]; !ok {
 			c.firstTy[n] = t
@@ -661,9 +680,73 @@ func (c *checker) findUses(prog *syntax.Program) {
 		case *syntax.MethodCall:
 			mark(n.Args)
 		}
+		c.keepTypes(n)
 		return true
 	})
 }
+
+// keepTypes enters in c.ty the children of n whose types a rule reads back
+// once their checks are done (c.ty): the parts of a form that fitForm and
+// the fits of a map literal read (15.1), and the receiver of a read of a
+// field, which fieldTest reads (F5 5.2).
+func (c *checker) keepTypes(n syntax.Node) {
+	keep := func(n syntax.Node) {
+		if n != nil {
+			c.ty[n] = nil
+		}
+	}
+	switch n := n.(type) {
+	case *syntax.List:
+		for _, it := range n.Items {
+			keep(it)
+		}
+	case *syntax.Map:
+		for _, en := range n.Entries {
+			switch en := en.(type) {
+			case *syntax.Entry:
+				keep(en.Value)
+			case *syntax.Spread:
+				keep(en)
+			}
+		}
+	case *syntax.Cond:
+		keep(n.Then)
+		keep(n.Else)
+	case *syntax.Match:
+		for _, a := range n.Arms {
+			keep(a.Result)
+		}
+	case *syntax.Block:
+		keep(n.Result)
+	case *syntax.Member:
+		keep(n.X)
+	case *syntax.Index:
+		keep(n.X)
+	}
+}
+
+// tyOf is the type recorded for n, or never when none is. n must be a node
+// keepTypes entered.
+func (c *checker) tyOf(n syntax.Node) *types.Type {
+	t, kept := c.ty[n]
+	if VerifyKept && !kept {
+		panic("check: the type of a node not kept is read")
+	}
+	if t == nil {
+		return types.Never
+	}
+	return t
+}
+
+// VerifyKept makes a read of the type of a node that keepTypes did not
+// enter a panic. The tests of the module set it.
+var VerifyKept bool
+
+// PlainKept turns off what keeps the checker from holding the type of
+// each node (keepTypes, fieldMemo), for the test that compares it with
+// the plain rule: the type of every node is kept, and the facts of a test
+// of a field are made again at each ask.
+var PlainKept bool
 
 // errorType is the type of the name of catch (err) (14.2).
 var errorType = func() *types.Type {

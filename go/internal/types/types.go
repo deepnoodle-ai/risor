@@ -37,9 +37,13 @@ type Type struct {
 	boolean bool
 	num     uint8
 	str     uint8
-	lits    []string // sorted and unique, when str is strLits
-	list    *Type    // the element type, or nil
-	rec     *Record  // or nil; flat(U) when uni is set
+	// lit0 is the literal set, sorted and unique, when str is strLits and
+	// less is nil; less is a set taken from another (litset.go). Read the
+	// strings through lits, litLen, hasLit or eachLit.
+	lit0 []string
+	less *litLess
+	list *Type   // the element type, or nil
+	rec  *Record // or nil; flat(U) when uni is set
 	// uni is a tagged union of package F5 (f05-unions.md 2.2), the map
 	// alternative, with rec its flat record. Nil for a record alone.
 	uni *Union
@@ -70,8 +74,9 @@ type Type struct {
 	// docs caches hasDocs the same way, and odd caches oddNames.
 	docs int32
 	odd  int32
-	// open caches HasDeepRest the same way.
-	open int32
+	// open caches HasDeepRest the same way, and vover OverVariants.
+	open  int32
+	vover int32
 }
 
 // Field is one field of a record.
@@ -146,7 +151,7 @@ func Lit(ss ...string) *Type { return (*Meter)(nil).lit(ss) }
 func (m *Meter) lit(ss []string) *Type {
 	l := append([]string(nil), ss...)
 	sortStrings(m, l)
-	return &Type{str: strLits, lits: uniq(m, l)}
+	return &Type{str: strLits, lit0: uniq(m, l)}
 }
 
 // sortStrings sorts ss in code point order, testing the meter at each
@@ -207,7 +212,7 @@ func uniq(m *Meter, s []string) []string {
 }
 
 func (t *Type) clone() *Type {
-	c := &Type{any: t.any, null: t.null, boolean: t.boolean, num: t.num, str: t.str, lits: t.lits,
+	c := &Type{any: t.any, null: t.null, boolean: t.boolean, num: t.num, str: t.str, lit0: t.lit0, less: t.less,
 		list: t.list, rec: t.rec, uni: t.uni, opaque: t.opaque, vars: t.vars, tested: t.tested, refs: t.refs,
 		litx: atomic.LoadInt32(&t.litx)}
 	return c
@@ -242,10 +247,14 @@ func (t *Type) OpaqueNames() []string { return t.u().opaque }
 func (t *Type) Vars() []string { return t.vars }
 
 // Lits are the strings of a literal set, or nil.
-func (t *Type) Lits() []string {
+func (t *Type) Lits() []string { return (*Meter)(nil).Lits(t) }
+
+// Lits is t.Lits, metered: a set taken from a larger one is made whole
+// once, a test of the meter in each 1,024 strings.
+func (m *Meter) Lits(t *Type) []string {
 	t = t.u()
 	if t.str == strLits {
-		return t.lits
+		return t.litsM(m)
 	}
 	return nil
 }
@@ -405,11 +414,12 @@ func (m *Meter) JoinAll(ts []*Type) *Type {
 		case strAll:
 			all = true
 		case strLits:
-			lits = append(lits, t.lits...)
+			lits = append(lits, t.litsM(m)...)
 		}
 		if t.str != strNone {
 			c := t.clone()
-			c.str, c.lits, c.litx = strNone, nil, 0
+			c.str, c.litx = strNone, 0
+			c.setLits(nil)
 			if c.IsNever() {
 				continue
 			}
@@ -646,7 +656,9 @@ func (c *rctx) joinPlain(a, b *Type) *Type {
 	case a.str == strLits || b.str == strLits:
 		r.str = strLits
 		var shared int
-		r.lits, shared = mergeStrings(c.m, a.lits, b.lits)
+		var l []string
+		l, shared = mergeStrings(c.m, a.litsM(c.m), b.litsM(c.m))
+		r.setLits(l)
 		r.litx = unionText(c.m, a, b, shared)
 	}
 	switch {
@@ -886,11 +898,11 @@ func (f *fitter) plain(s, t *Type) bool {
 		case strNone:
 			return false
 		case strLits:
-			for _, l := range s.lits {
-				f.c.m.Tick()
-				if !contains(t.lits, l) {
-					return false
-				}
+			if litLen(s) > litLen(t) {
+				return false // a string of s is not in t
+			}
+			if !eachLit(s, func(l string) bool { f.c.m.Tick(); return hasLit(t, l) }) {
+				return false
 			}
 		}
 	}
@@ -929,7 +941,7 @@ func (f *fitter) fitsMap(s, t *Type) bool {
 		ok := true
 		for _, sv := range variants(s) {
 			g, has := sv.field(tu.Tag)
-			if !has || g.Optional || !litOnly(g.Type) || len(g.Type.lits) == 0 {
+			if !has || g.Optional || !litOnly(g.Type) || litLen(g.Type) == 0 {
 				ok = false
 				break
 			}
@@ -938,7 +950,7 @@ func (f *fitter) fitsMap(s, t *Type) bool {
 			for _, sv := range variants(s) {
 				f.c.m.Tick()
 				g, _ := sv.field(tu.Tag)
-				i := findVariant(tu, g.Type.lits[0])
+				i := findVariant(tu, firstLit(g.Type))
 				if i < 0 {
 					return false
 				}
@@ -1156,15 +1168,22 @@ func (m *Meter) Truthy(t *Type) *Type {
 	case strAll:
 		r.str = strAll
 	case strLits:
-		l := t.lits
-		if len(l) > 0 && l[0] == "" {
-			// The strings are sorted, so "" is the first when it is there,
-			// and the rest of the set is shared.
-			l = l[1:]
-		}
-		if len(l) > 0 {
-			// Only "" is dropped, and it has no text.
-			r.str, r.lits, r.litx = strLits, l, atomic.LoadInt32(&t.litx)
+		switch {
+		case !hasLit(t, ""):
+			r.str, r.litx = strLits, atomic.LoadInt32(&t.litx)
+			r.sameLits(t)
+		case t.less == nil:
+			// The strings are sorted, so "" is the first, and the rest of
+			// the set is shared. Only "" is dropped, and it has no text.
+			if l := t.lit0[1:]; len(l) > 0 {
+				r.str, r.litx = strLits, atomic.LoadInt32(&t.litx)
+				r.setLits(l)
+			}
+		default:
+			if w := withoutLits(m, t, []string{""}); w != nil {
+				r.str, r.litx = strLits, atomic.LoadInt32(&w.litx)
+				r.sameLits(w)
+			}
 		}
 	}
 	if t.list != nil && !t.list.IsNever() {
@@ -1186,7 +1205,7 @@ func TruthyKeeps(t *Type) bool {
 	if t.any || t.IsNever() {
 		return true
 	}
-	if t.null || (t.str == strLits && len(t.lits) > 0 && t.lits[0] == "") || (t.list != nil && t.list.IsNever()) {
+	if t.null || (t.str == strLits && hasLit(t, "")) || (t.list != nil && t.list.IsNever()) {
 		return false
 	}
 	return t.rec == nil || len(t.rec.Fields) > 0 || !t.rec.Rest.IsNever()
@@ -1197,7 +1216,7 @@ func TruthyKeeps(t *Type) bool {
 // never[] and no record that can be empty, one with no required field. A
 // union cannot be empty: each variant requires its tag.
 func truthyWhole(m *Meter, d *Type) bool {
-	if d.any || d.null || (d.str == strLits && contains(d.lits, "")) || (d.list != nil && d.list.IsNever()) {
+	if d.any || d.null || (d.str == strLits && hasLit(d, "")) || (d.list != nil && d.list.IsNever()) {
 		return false
 	}
 	if d.rec == nil || d.uni != nil {
@@ -1224,10 +1243,10 @@ func (m *Meter) Falsy(t *Type) *Type {
 	r := &Type{null: t.null, boolean: t.boolean, num: t.num}
 	switch t.str {
 	case strAll:
-		r.str, r.lits = strLits, []string{""}
+		r.str, r.lit0 = strLits, []string{""}
 	case strLits:
-		if contains(t.lits, "") {
-			r.str, r.lits = strLits, []string{""}
+		if hasLit(t, "") {
+			r.str, r.lit0 = strLits, []string{""}
 		}
 	}
 	if t.list != nil {
@@ -1267,11 +1286,12 @@ func (m *Meter) Overlap(a, b *Type) bool {
 	}
 	if a.str != strNone && b.str != strNone {
 		if a.str == strLits && b.str == strLits {
-			for _, l := range a.lits {
-				m.Tick()
-				if contains(b.lits, l) {
-					return true
-				}
+			small, large := a, b
+			if litLen(small) > litLen(large) {
+				small, large = large, small
+			}
+			if !eachLit(small, func(l string) bool { m.Tick(); return !hasLit(large, l) }) {
+				return true
 			}
 		} else {
 			return true
@@ -1433,6 +1453,70 @@ func (m *Meter) Depth(t *Type) int {
 // The specification fixes it.
 const MaxSize = 100000
 
+// MaxVariants is the most variants of one tagged union (package F5 2.6
+// item 3, 05-types.md 20.9). The specification fixes it.
+const MaxVariants = 256
+
+// UniteBound is a bound on the variants of the map alternative of a Unite
+// of a and b, plain types: the variants of each side, which uniteMap takes
+// or drops, never adds to (4.5).
+func UniteBound(a, b *Type) int { return len(ownVariants(a)) + len(ownVariants(b)) }
+
+// UnionOver reports whether the map alternative of t, a Unite, is a union
+// of more than MaxVariants variants: a Unite of two facts that gives no
+// fact (F5 5.4 item 4). The parts of t, from types within the limit, are
+// within it.
+func UnionOver(t *Type) bool { return t.uni != nil && len(t.uni.Variants) > MaxVariants }
+
+// OverVariants reports whether a union in t, at any depth of its parts, has
+// more than MaxVariants variants (F5 2.6 item 3). Each union is counted
+// alone. As for Size, the variants of a union are its parts and its flat is
+// not, and a reference's definition is not entered: it was tested where it
+// was declared.
+func OverVariants(t *Type) bool { return (*Meter)(nil).OverVariants(t) }
+
+// OverVariants is OverVariants, metered: a part not measured before is a
+// turn. The answer is kept with each type, as the size is.
+func (m *Meter) OverVariants(t *Type) bool {
+	if t.list == nil && t.rec == nil {
+		return false
+	}
+	switch atomic.LoadInt32(&t.vover) {
+	case 1:
+		return false
+	case 2:
+		return true
+	}
+	m.Tick()
+	over := len(ownVariants(t)) > MaxVariants
+	if !over && t.list != nil {
+		over = m.OverVariants(t.list)
+	}
+	if !over && t.rec != nil {
+	recs:
+		for _, r := range ownVariants(t) {
+			m.Tick()
+			for _, f := range r.Fields {
+				m.Tick() // a field's answer may be known already
+				if m.OverVariants(f.Type) {
+					over = true
+					break recs
+				}
+			}
+			if m.OverVariants(r.Rest) {
+				over = true
+				break
+			}
+		}
+	}
+	v := int32(1)
+	if over {
+		v = 2
+	}
+	atomic.StoreInt32(&t.vover, v)
+	return over
+}
+
 // Size is the size of a type written out with no sharing (20.7), saturated
 // at MaxSize + 1. It is computed once per type from the sizes of its parts,
 // so it never expands the type.
@@ -1468,7 +1552,7 @@ func (m *Meter) Size(t *Type) int {
 			add(1)
 		case strLits:
 			// Each string counts 1 and its text (20.7).
-			add(len(t.lits))
+			add(litLen(t))
 			add(litText(m, t))
 		}
 		if t.list != nil {
@@ -1530,10 +1614,11 @@ func litText(m *Meter, t *Type) int {
 		return int(x - 1)
 	}
 	n := 0
-	for _, l := range t.lits {
+	eachLit(t, func(l string) bool {
 		m.Tick()
 		n = sat(n + StrSize(l))
-	}
+		return true
+	})
 	atomic.StoreInt32(&t.litx, int32(n+1))
 	return n
 }
@@ -1583,7 +1668,7 @@ func (m *Meter) Equal(a, b *Type) bool {
 // differs, so a list or map compared before a null that differs still
 // counts its pairs.
 func (c *rctx) equalPlain(a, b *Type) bool {
-	if a.any != b.any || a.boolean != b.boolean || a.num != b.num || a.str != b.str || !eqStrings(c.m, a.lits, b.lits) {
+	if a.any != b.any || a.boolean != b.boolean || a.num != b.num || a.str != b.str || !eqLits(c.m, a, b) {
 		return false
 	}
 	if (a.list == nil) != (b.list == nil) || (a.list != nil && !c.equal(a.list, b.list)) {
@@ -1787,7 +1872,7 @@ func (t *Type) writeText(w *textBuf) {
 			w.str("string")
 		}
 	case strLits:
-		for _, l := range t.lits {
+		for _, l := range t.lits() {
 			if !sep() {
 				return
 			}
@@ -1862,7 +1947,7 @@ func (t *Type) listParen(m *Meter) bool {
 		}
 	}
 	if t.str == strLits {
-		k += len(t.lits)
+		k += litLen(t)
 	}
 	if t.uni != nil {
 		k += len(t.uni.Variants)

@@ -622,6 +622,33 @@ func TestAdversarialCheckCost(t *testing.T) {
 	union := func(n int) string {
 		return "type Un = " + gen(n, func(i int) string { return fmt.Sprintf(`{k: "a%d", v: int}`, i) }, " | ") + "; const u = x as Un; "
 	}
+	// union4 is a union whose variants have four shapes (#767).
+	union4 := func(n int) string {
+		shapes := []string{"int", "string", "{w: int}", "int[]"}
+		return "type Un = " + gen(n, func(i int) string { return fmt.Sprintf(`{k: "a%d", v: %s}`, i, shapes[i%4]) }, " | ") + "; const u = x as Un; "
+	}
+	// reps is k const lines of the construct f gives, and the first.
+	reps := func(k int, f func(j int) string) string {
+		return gen(k, func(j int) string { return fmt.Sprintf("const r%d = %s; ", j, f(j)) }, "") + "r0"
+	}
+	matchTag := func(n int, arm string) string {
+		return "match u.k {" + gen(n, func(i int) string { return fmt.Sprintf(`"a%d" => %s`, i, arm) }, ", ") + "}"
+	}
+	ifTag := func(n int) string {
+		return `if (u.k == "a0") { u.v }` + gen(n-2, func(i int) string { return fmt.Sprintf(` else if (u.k == "a%d") { u.v }`, i+1) }, "") + " else { u.v }"
+	}
+	orTag := func(n int) string {
+		return "(" + gen(n, func(i int) string { return fmt.Sprintf(`u.k == "a%d"`, i) }, " || ") + ") ? u.v : u.v"
+	}
+	// spreads is a map literal of n entries, a spread before each 1,000.
+	spreads := func(n int, spread, v string) string {
+		return "{" + gen(n, func(i int) string {
+			if i%1000 == 0 {
+				return fmt.Sprintf("%s, a%d: %s", spread, i, v)
+			}
+			return fmt.Sprintf("a%d: %s", i, v)
+		}, ", ") + "}"
+	}
 	members := gen(2000, func(i int) string { return fmt.Sprintf("v%d", i) }, ",")
 	factDecls := []risor.Decl{risor.SomeNotNull(strings.Split(members, ",")...)}
 	for _, m := range strings.Split(members, ",") {
@@ -642,62 +669,86 @@ func TestAdversarialCheckCost(t *testing.T) {
 	}{
 		// The facts of a left spine of && and || were gathered again at
 		// each step: 28 s for 2,000 terms.
-		{"and chain", []risor.Decl{risor.Var("c", "bool")}, "c" + strings.Repeat("&&c", 2000), false},
-		{"or and chain", []risor.Decl{risor.Var("c", "bool")}, "c" + strings.Repeat("&&c||c", 1000), false},
+		// A chain has at most 256 links (01-language.md 13.3). Chains of
+		// 256 joined by a list read at 0 (opChain) make a spine as long, a
+		// shape the checker still meets.
+		{"and chain", []risor.Decl{risor.Var("c", "bool")}, opChain("c", links("&&c", 2000)), false},
+		{"or and chain", []risor.Decl{risor.Var("c", "bool")}, opChain("c&&c", append(links("||c&&c", 999), "||c")), false},
 		// Each test of a path searched every fact: 21 s.
-		{"not-null and chain", []risor.Decl{risor.Var("m", "any")}, gen(2000, func(i int) string { return fmt.Sprintf("m.a%d!=null", i) }, "&&"), false},
+		{"not-null and chain", []risor.Decl{risor.Var("m", "any")}, opChain("m.a0!=null", linksOf(1999, func(i int) string { return fmt.Sprintf("&&m.a%d!=null", i+1) })), false},
 		// Each read of a narrowed path replayed every fact, and each
 		// union of the || was made from all variants: over 30 s.
-		{"or of is", []risor.Decl{risor.Var("v", "any")}, "if (" + gen(500, func(i int) string { return fmt.Sprintf(`v is {tag: "t%d"}`, i) }, " || ") + ") { v.tag } else { 2 }", false},
+		{"or of is", []risor.Decl{risor.Var("v", "any")}, "if (" + opChain(`v is {tag: "t0"}`, linksOf(499, func(i int) string { return fmt.Sprintf(` || v is {tag: "t%d"}`, i+1) })) + ") { v.tag } else { 2 }", false},
 		{"match of a tag", []risor.Decl{risor.Var("x", "any")}, union(200) + "match u.k {" + gen(200, func(i int) string { return fmt.Sprintf(`"a%d" => u.v`, i) }, ", ") + "}", false},
-		{"else-if of a tag", []risor.Decl{risor.Var("x", "any")}, union(300) + gen(300, func(i int) string { return fmt.Sprintf(`if (u.k == "a%d") { u.v } else `, i) }, "") + "{ 0 }", false},
+		// A union has at most 256 variants (F5 2.6).
+		{"else-if of a tag", []risor.Decl{risor.Var("x", "any")}, union(256) + gen(256, func(i int) string { return fmt.Sprintf(`if (u.k == "a%d") { u.v } else `, i) }, "") + "{ 0 }", false},
 		// The duplicate arms were found by comparing each pair: 12 s.
 		{"match of strings", []risor.Decl{risor.Var("x", "string")}, "match x {" + gen(32000, func(i int) string { return fmt.Sprintf(`"a%d"=>1,`, i) }, "") + "_=>0}", false},
 		// The record was copied and sorted for each key: over 30 s.
 		{"map literal", nil, "{" + gen(32000, func(i int) string { return fmt.Sprintf("a%d:1", i) }, ",") + "}", false},
-		{"map of spreads", nil, "{" + gen(16000, func(i int) string { return fmt.Sprintf("...{a%d: 1}", i) }, ",") + "}", false},
+		// A map literal has at most 32 spreads and computed keys (20.9):
+		// 32 spreads of 500 fields each.
+		{"map of spreads", nil, "{" + gen(32, func(j int) string {
+			return "...{" + gen(500, func(i int) string { return fmt.Sprintf("a%d: 1", 500*j+i) }, ",") + "}"
+		}, ",") + "}", false},
 		// Each diagnostic copied the whole text of its span: 21 s.
-		{"is any chain", []risor.Decl{risor.Var("x", "any")}, "x" + strings.Repeat(" is any", 32000), false},
+		{"is any chain", []risor.Decl{risor.Var("x", "any")}, opChain("x", links(" is any", 24000)), false},
 		// A ?? over the members of a host fact read the whole fact: 19 s.
-		{"?? over a host fact", factDecls, strings.ReplaceAll(members, ",", " ?? "), false},
+		{"?? over a host fact", factDecls, opChain("v0", linksOf(1999, func(i int) string { return fmt.Sprintf(" ?? v%d", i+1) })), false},
 		// The whole type was printed before the message cut it: 1.1 GB.
 		{"diagnostic of a large type", nil, `const a0 = {l: "` + strings.Repeat("x", 65536) + `", r: 1}; ` + dag("a0", 12)[len("const a0 = {l: a0, r: a0}; "):] + "a12 + 1", false},
 		// Join kept no memo, so a shared type was expanded: 503 MB.
 		{"join of shared types", []risor.Decl{risor.Var("c", "bool")}, dag("1", 13) + strings.ReplaceAll(dag(`"s"`, 13), "const a", "const b") + gen(50, func(i int) string { return fmt.Sprintf("const j%d = c ? a13 : b13; ", i) }, "") + "1", false},
 		// Each node of a ?? chain of literals kept its type: 1 GB.
-		{"?? chain of literals", []risor.Decl{risor.Var("x", `"q" | null`)}, "x" + gen(8000, func(i int) string { return fmt.Sprintf(` ?? "a%d"`, i) }, ""), false},
-		{"hover on a ?? chain of literals", []risor.Decl{risor.Var("x", `"q" | null`)}, "x" + gen(8000, func(i int) string { return fmt.Sprintf(` ?? "a%d"`, i) }, ""), true},
+		{"?? chain of literals", []risor.Decl{risor.Var("x", `"q" | null`)}, opChain("x", linksOf(8000, func(i int) string { return fmt.Sprintf(` ?? "a%d"`, i) })), false},
+		{"hover on a ?? chain of literals", []risor.Decl{risor.Var("x", `"q" | null`)}, opChain("x", linksOf(8000, func(i int) string { return fmt.Sprintf(` ?? "a%d"`, i) })), true},
 		// A member chain read while a fact is in force walks down the index
-		// of the facts one key at a time. A chain has no nesting limit, and
-		// a lookup of the whole path at each key was quadratic: over 30 s
-		// for 200,000 keys, and for 100,000 on the fact's own path.
-		{"member chain beside a fact", []risor.Decl{risor.Var("a", "any"), risor.Var("b", "any")}, "a != null ? b" + strings.Repeat(".x", 200_000) + " : null", false},
-		{"member chain on a fact's path", []risor.Decl{risor.Var("b", "any")}, "b" + strings.Repeat(".x", 100_000) + " != null ? b" + strings.Repeat(".x", 100_000) + " : null", false},
+		// of the facts one key at a time. A lookup of the whole path at each
+		// key was quadratic: over 30 s for 200,000 keys, and for 100,000 on
+		// the fact's own path. With the limit of 256 links of a chain,
+		// chains joined by a list read at 0 (stepChain): 24,000 keys.
+		{"member chain beside a fact", []risor.Decl{risor.Var("a", "any"), risor.Var("b", "any")}, "a != null ? " + stepChain("b", links(".x", 24_000)) + " : null", false},
+		{"member chain on a fact's path", []risor.Decl{risor.Var("b", "any")}, stepChain("b", links(".x", 24_000)) + " != null ? " + stepChain("b", links(".x", 24_000)) + " : null", false},
 		// Each string index made a type of its own, and each site was kept
 		// in a set as well as a list: 352 MB for the outcome command at
 		// 200,000 steps, of which this tests half.
-		{"index chain beside a fact", []risor.Decl{risor.Var("a", "any"), risor.Var("b", "any")}, "a != null ? b" + strings.Repeat(`["x"]`, 100_000) + " : null", false},
-		{"|| chain of literals", []risor.Decl{risor.Var("x", `"q" | null`)}, "x" + gen(16000, func(i int) string { return fmt.Sprintf(` || "a%d"`, i) }, ""), false},
+		{"index chain beside a fact", []risor.Decl{risor.Var("a", "any"), risor.Var("b", "any")}, "a != null ? " + stepChain("b", links(`["x"]`, 24_000)) + " : null", false},
+		{"|| chain of literals", []risor.Decl{risor.Var("x", `"q" | null`)}, opChain("x", linksOf(16000, func(i int) string { return fmt.Sprintf(` || "a%d"`, i) })), false},
 		// Each Join of two records looked up each key of both: 25 s for
 		// 16,000 terms. The type of each step holds every key so far, so
 		// joined one step at a time the work grew with the square of the
 		// terms: 4 s. A run of them is joined at once.
-		{"?? chain of records", []risor.Decl{risor.VarRecord("{x: {q: int} | null}")}, "x" + gen(16000, func(i int) string { return fmt.Sprintf(" ?? {a%d: 1}", i) }, ""), false},
-		{"|| chain of records", []risor.Decl{risor.VarRecord("{x: {q: int} | null}")}, "x" + gen(16000, func(i int) string { return fmt.Sprintf(" || {a%d: 1}", i) }, ""), false},
-		{"|| chain of records, rejecting constant conditions", []risor.Decl{risor.VarRecord("{x: {q: int} | null}"), risor.Reject("constant-condition")}, "x" + gen(16000, func(i int) string { return fmt.Sprintf(" || {a%d: 1}", i) }, ""), false},
+		{"?? chain of records", []risor.Decl{risor.VarRecord("{x: {q: int} | null}")}, opChain("x", linksOf(16000, func(i int) string { return fmt.Sprintf(" ?? {a%d: 1}", i) })), false},
+		{"|| chain of records", []risor.Decl{risor.VarRecord("{x: {q: int} | null}")}, opChain("x", linksOf(16000, func(i int) string { return fmt.Sprintf(" || {a%d: 1}", i) })), false},
+		{"|| chain of records, rejecting constant conditions", []risor.Decl{risor.VarRecord("{x: {q: int} | null}"), risor.Reject("constant-condition")}, opChain("x", linksOf(16000, func(i int) string { return fmt.Sprintf(" || {a%d: 1}", i) })), false},
 		// Each narrowing of a union by its tag made a type for each
 		// variant, a memo for each test, and a set of the tags: 3 to 5 s
-		// for 2,000 variants. Each arm still narrows a union of the
-		// variants left, so the work grows with the square of them.
-		{"match of a tag, 2000", []risor.Decl{risor.Var("x", "any")}, union(2000) + "match u.k {" + gen(2000, func(i int) string { return fmt.Sprintf(`"a%d" => u.v`, i) }, ", ") + "}", false},
-		{"else-if of a tag, 2000", []risor.Decl{risor.Var("x", "any")}, union(2000) + `if (u.k == "a0") { u.v }` + gen(1998, func(i int) string { return fmt.Sprintf(` else if (u.k == "a%d") { u.v }`, i+1) }, "") + " else { u.v }", false},
-		{"|| of a tag", []risor.Decl{risor.Var("x", "any")}, union(2000) + "if (" + gen(1999, func(i int) string { return fmt.Sprintf(`u.k == "a%d"`, i) }, " || ") + ") { u.v } else { u.v }", false},
-		{"&& of != on a tag", []risor.Decl{risor.Var("x", "any")}, union(2000) + gen(1999, func(i int) string { return fmt.Sprintf(`u.k != "a%d"`, i) }, " && ") + " && u.v == 1", false},
+		// for 2,000 variants. A union now has at most 256 variants (F5
+		// 2.6), so the same work is 32 constructs over one union of 256.
+		{"match of a tag, 32 x 256", []risor.Decl{risor.Var("x", "any")}, union(256) + reps(32, func(int) string { return matchTag(256, "u.v") }), false},
+		{"else-if of a tag, 32 x 256", []risor.Decl{risor.Var("x", "any")}, union(256) + reps(32, func(int) string { return ifTag(256) }), false},
+		{"|| of a tag, 32 x 256", []risor.Decl{risor.Var("x", "any")}, union(256) + reps(32, func(int) string { return orTag(255) }), false},
+		{"&& of != on a tag, 32 x 256", []risor.Decl{risor.Var("x", "any")}, union(256) + reps(32, func(int) string {
+			return gen(255, func(i int) string { return fmt.Sprintf(`u.k != "a%d"`, i) }, " && ") + " && u.v == 1"
+		}), false},
+		// The same over a union whose variants have four shapes, so that a
+		// field of the flat record has a Join of four types: each test
+		// made the flat of the variants left again, and the work of one
+		// construct grew with the square of the variants: 5 s for 100
+		// matches over 256 variants (#767).
+		{"match of a tag, four shapes", []risor.Decl{risor.Var("x", "any")}, union4(256) + reps(32, func(int) string { return matchTag(256, "u.v") }), false},
+		{"else-if of a tag, four shapes", []risor.Decl{risor.Var("x", "any")}, union4(256) + reps(32, func(int) string { return ifTag(256) }), false},
+		{"|| of a tag, four shapes", []risor.Decl{risor.Var("x", "any")}, union4(256) + reps(32, func(int) string { return orTag(255) }), false},
+		{"is chain, four shapes", []risor.Decl{risor.Var("x", "any")}, union4(256) + reps(32, func(int) string {
+			return gen(255, func(i int) string { return fmt.Sprintf(`u is {k: "a%d", ...} ? u.v : `, i) }, "") + "u.v"
+		}), false},
 		// The memo of each test kept the union it left, each as large as
 		// the union when each variant has a field of its own: 349 MB.
 		{"match of a tag with a field for each variant", []risor.Decl{risor.Var("x", "any")},
-			"type Un = " + gen(2000, func(i int) string { return fmt.Sprintf(`{k: "a%d", v%d: int}`, i, i) }, " | ") + "; const u = x as Un; " +
-				"match u.k {" + gen(2000, func(i int) string { return fmt.Sprintf(`"a%d" => u.v%d`, i, i) }, ", ") + "}", false},
+			"type Un = " + gen(256, func(i int) string { return fmt.Sprintf(`{k: "a%d", v%d: int}`, i, i) }, " | ") + "; const u = x as Un; " +
+				reps(32, func(int) string {
+					return "match u.k {" + gen(256, func(i int) string { return fmt.Sprintf(`"a%d" => u.v%d`, i, i) }, ", ") + "}"
+				}), false},
 		// A read by a computed key joined the field types one at a time,
 		// each Join copying the literal set or the record so far: 10 s for
 		// 55,000 literal fields, over 30 s for 45,000 record fields.
@@ -711,29 +762,53 @@ func TestAdversarialCheckCost(t *testing.T) {
 		{"reads in turn under two histories", []risor.Decl{risor.Var("a", "any"), risor.Var("b", "any")},
 			"const p = a as " + gen(305, func(i int) string { return fmt.Sprintf(`"x%d"`, i) }, " | ") +
 				"; const q = b as " + gen(305, func(i int) string { return fmt.Sprintf(`"y%d"`, i) }, " | ") +
-				"; if (" + gen(300, func(i int) string { return fmt.Sprintf(`p is "x%d"`, i) }, " || ") + " || " +
-				gen(300, func(i int) string { return fmt.Sprintf(`q is "y%d"`, i) }, " || ") + ") { [] } else { [" +
+				"; if (" + opChain(`p is "x0"`, append(linksOf(299, func(i int) string { return fmt.Sprintf(` || p is "x%d"`, i+1) }),
+				linksOf(300, func(i int) string { return fmt.Sprintf(` || q is "y%d"`, i) })...)) + ") { [] } else { [" +
 				gen(8000, func(i int) string { return []string{"p", "q"}[i%2] }, ", ") + "] }", false},
 		// A map literal fitted to a record or a map scanned every entry
 		// for the contributors of each key, and for each required field:
 		// 4 s for 16,000 spreads, 1.2 s for 16,000 entries, for the
 		// outcome command. A spread of any made each field so far any
 		// again: 1.6 s for 8,000 spreads.
-		{"fit of spreads of a record", []risor.Decl{risor.Var("m", "{q: string}")}, "{" + gen(32000, func(i int) string { return fmt.Sprintf(`...m, a%d: "x"`, i) }, ", ") + "}", false},
-		{"fit of spreads of any", []risor.Decl{risor.Var("y", "any")}, "{" + gen(32000, func(i int) string { return fmt.Sprintf(`...y, a%d: "x"`, i) }, ", ") + "}", false},
-		{"map of spreads of any", []risor.Decl{risor.Var("y", "any")}, "{" + gen(32000, func(i int) string { return fmt.Sprintf("...y, a%d: 1", i) }, ", ") + "}", false},
+		// A map literal has at most 32 spreads (20.9): 32 of them, each
+		// followed by 1,000 entries.
+		{"fit of spreads of a record", []risor.Decl{risor.Var("m", "{q: string}")}, spreads(32000, "...m", `"x"`), false},
+		{"fit of spreads of any", []risor.Decl{risor.Var("y", "any")}, spreads(32000, "...y", `"x"`), false},
+		{"map of spreads of any", []risor.Decl{risor.Var("y", "any")}, spreads(32000, "...y", "1"), false},
 		{"fit to a record of 64,000 fields", nil, "{" + gen(64000, func(i int) string { return fmt.Sprintf(`a%d: "x"`, i) }, ", ") + "}", false},
 		{"fit to a map of 64,000 entries", nil, "{" + gen(64000, func(i int) string { return fmt.Sprintf(`a%d: "x"`, i) }, ", ") + "}", false},
 		// Each list of facts on the way kept the index it had, and the
 		// facts for the right operands were a second list: 308 MB for
 		// the outcome command.
 		{"|| of two && chains of is", []risor.Decl{risor.Var("m", "any")},
-			"if ((" + gen(16000, func(i int) string { return fmt.Sprintf("m.a%d is int", i) }, " && ") + ") || (" +
-				gen(16000, func(i int) string { return fmt.Sprintf("m.a%d is int", i) }, " && ") + ")) { 1 } else { 2 }", false},
-		{"tests of a tag on a long history", []risor.Decl{risor.Var("x", "any")}, union(2016) +
-			gen(1000, func(i int) string { return fmt.Sprintf(`u.k != "a%d" && `, i) }, "") + "[" +
+			"if ((" + opChain("m.a0 is int", linksOf(15999, func(i int) string { return fmt.Sprintf(" && m.a%d is int", i+1) })) + ") || (" +
+				opChain("m.a0 is int", linksOf(15999, func(i int) string { return fmt.Sprintf(" && m.a%d is int", i+1) })) + ")) { 1 } else { 2 }", false},
+		// Each is test of a set of literals made the set without the
+		// literal by testing each string, and each node kept its type:
+		// 4.8 GB for the outcome command at 40,800 tests (#767). 32 runs of
+		// 255 tests over a set of 4,001 strings.
+		{"is tests over a set of 4,001 strings, 32 x 255", []risor.Decl{risor.Var("s", gen(4001, func(i int) string { return fmt.Sprintf(`"a%d"`, i) }, " | "))},
+			reps(32, func(k int) string {
+				return gen(255, func(i int) string { return fmt.Sprintf(`s is "a%d" ? %d : `, (255*k+i)%4001, i) }, "") + "0"
+			}), false},
+		// A set made by taking a few strings out of a larger one keeps the
+		// larger set and the strings taken out, not a copy of the strings
+		// left (#767): a copy at each test held 32 x 255 sets of 40,000
+		// strings, 5.2 GB of string headers.
+		{"is tests over a set of 40,001 strings, 32 x 255", []risor.Decl{risor.Var("s", gen(40001, func(i int) string { return fmt.Sprintf(`"a%d"`, i) }, " | "))},
+			reps(32, func(k int) string {
+				return gen(255, func(i int) string { return fmt.Sprintf(`s is "a%d" ? %d : `, (255*k+i)%40001, i) }, "") + "0"
+			}), false},
+		// A union of more than 256 variants, and a map literal of more
+		// than 32 spreads, are refused before they are built (F5 2.6,
+		// 20.9): a union of 4,000 variants, a map of 20,000 spreads.
+		{"a union of 4,000 variants", []risor.Decl{risor.Var("x", "any")}, union(4000) + "u", false},
+		{"a map of 20,000 spreads", []risor.Decl{risor.Var("y", "any")}, "{" + gen(20000, func(int) string { return "...y" }, ", ") + "}", false},
+		// A union has at most 256 variants: a history of 240 tests.
+		{"tests of a tag on a long history", []risor.Decl{risor.Var("x", "any")}, union(256) +
+			gen(240, func(i int) string { return fmt.Sprintf(`u.k != "a%d" && `, i) }, "") + "[" +
 			gen(1000, func(i int) string {
-				return gen(4, func(j int) string { return fmt.Sprintf(`u.k != "a%d" && `, 2000+8*(i%2)+j) }, "") + "u.v"
+				return gen(4, func(j int) string { return fmt.Sprintf(`u.k != "a%d" && `, 240+8*(i%2)+j) }, "") + "u.v"
 			}, ", ") + "] != null", false},
 	} {
 		env, err := risor.NewEnv(tc.decls...)
@@ -741,7 +816,9 @@ func TestAdversarialCheckCost(t *testing.T) {
 		code := "none"
 		d, peak := checkCost(func() {
 			if tc.hover {
-				h := env.Hover(tc.src, risor.Pos{Line: 1, Column: 1})
+				// At the first token after the brackets of opChain.
+				col := len(tc.src) - len(strings.TrimLeft(tc.src, "[")) + 1
+				h := env.Hover(tc.src, risor.Pos{Line: 1, Column: col})
 				assert.True(t, h != nil, tc.name)
 				return
 			}
@@ -762,6 +839,8 @@ func TestAdversarialCheckCost(t *testing.T) {
 		// or comes with its shape. A hover has a result (above).
 		want := map[string]string{
 			"is any chain":                     "always-truthy",
+			"a union of 4,000 variants":        "check-limit",
+			"a map of 20,000 spreads":          "check-limit",
 			"diagnostic of a large type":       "check-limit",
 			"|| chain of literals":             "always-truthy",
 			"fit of spreads of a record":       "result-mismatch",
@@ -782,5 +861,54 @@ func TestAdversarialCheckCost(t *testing.T) {
 		}
 		assert.True(t, d < 5*time.Second, tc.name)
 		assert.True(t, peak < 300<<20, tc.name)
+	}
+}
+
+// A chain of more than 256 links is refused when the text has parsed
+// (01-language.md 13.3), by a count that walks each chain once and keeps
+// no list of its links: chains of 150,000 links, by Parse, by the
+// formatter, and by the editor tools, which repair the text and parse it
+// again. Most of the heap is the tokens and the tree, as for any text of
+// that size.
+func TestAdversarialLongChainsRefused(t *testing.T) {
+	env, err := risor.NewEnv(risor.VarRecord("{c: bool, x: any}"))
+	assert.NoError(t, err)
+	n := 150_000
+	for _, src := range []string{
+		strings.Repeat("1 + ", n) + "1",
+		strings.Repeat("c && ", n) + "c",
+		"x" + strings.Repeat(" is any", n/2),
+		"x" + strings.Repeat(".a", n),
+		"x" + strings.Repeat("?.[0]", n/2),
+		"x[*]" + strings.Repeat(".a", n),
+		strings.Repeat("c ? 1 : ", n/2) + "2",
+		"if (c) { 1 }" + strings.Repeat(" else if (c) { 1 }", n/4) + " else { 2 }",
+	} {
+		name := src[:12]
+		for tool, f := range map[string]func(){
+			"parse": func() {
+				_, err := risor.Parse(src)
+				assert.Equal(t, risorErrCode(t, err), "nesting-exceeded", name)
+			},
+			"format": func() {
+				_, err := risor.Format(src)
+				assert.Equal(t, risorErrCode(t, err), "nesting-exceeded", name)
+			},
+			"template": func() {
+				_, err := risor.ParseTemplate("${{ " + src + " }}")
+				assert.Equal(t, risorErrCode(t, err), "nesting-exceeded", name)
+			},
+			"hover":    func() { env.Hover(src, risor.Pos{Line: 1, Column: 1}) },
+			"complete": func() { env.Complete(src, risor.Pos{Line: 1, Column: len(src) + 1}) },
+		} {
+			d, peak := checkCost(f)
+			t.Logf("%s %s: %v, %d MB", name, tool, d, peak>>20)
+			if raceBuild {
+				assert.True(t, d < 60*time.Second, name, tool)
+				continue
+			}
+			assert.True(t, d < 5*time.Second, name, tool)
+			assert.True(t, peak < 300<<20, name, tool)
+		}
 	}
 }

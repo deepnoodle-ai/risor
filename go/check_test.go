@@ -8,7 +8,12 @@ import (
 
 	risor "github.com/deepnoodle-ai/risor/go/v3"
 	"github.com/deepnoodle-ai/risor/go/v3/internal/assert"
+	"github.com/deepnoodle-ai/risor/go/v3/internal/check"
 )
+
+// Every test of the module, the suite with them, verifies that the checker
+// reads back only the types of the nodes it keeps.
+func init() { check.VerifyKept = true }
 
 func checkErr(t *testing.T, env *risor.Env, src string, opts ...risor.CheckOption) []risor.Diagnostic {
 	t.Helper()
@@ -161,13 +166,17 @@ func TestCheckFlatPrograms(t *testing.T) {
 		consts.WriteString("const a" + strings.Repeat("x", 0) + itoa(i) + " = " + itoa(i) + ";\n")
 	}
 	consts.WriteString("a0")
+	// A chain has at most 256 links (01-language.md 13.3); chains of 256
+	// joined by a node of another kind make a tree as deep as one chain of
+	// 20,000 links.
+	k := 20000
 	for src, want := range map[string]string{
-		strings.Repeat("1 + ", n) + "1":                                          "int",
-		"m" + strings.Repeat("?.a", n):                                           "any",
-		strings.Repeat("c ? 1 : ", n) + "2":                                      "int",
-		"if (c) { 1 }" + strings.Repeat(" else if (c) { 1 }", n) + " else { 2 }": "int",
-		consts.String():                      "int",
-		"[" + strings.Repeat("1, ", n) + "]": "int[]",
+		opChain("1", links(" + 1", k)):          "int",
+		stepChain("m", links("?.a", k)):         "any",
+		condChain(links("c ? 1 : ", k), "2"):    "int",
+		ifChain(links("(c) { 1 }", k), "{ 2 }"): "int",
+		consts.String():                         "int",
+		"[" + strings.Repeat("1, ", n) + "]":    "int[]",
 	} {
 		x, err := risor.Parse(src)
 		assert.NoError(t, err)
