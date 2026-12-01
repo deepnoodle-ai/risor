@@ -4,11 +4,17 @@ package outcome
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"hash"
+	"io"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // Line is one line of an outcome command.
@@ -22,7 +28,10 @@ type Line struct {
 	HasPhase bool
 	Value    any
 	HasValue bool
-	Diags    []map[string]any
+	// Large is set when the line has "large": true: the run gave a value too
+	// large to write, and the line has no value (suite/README.md, item 4).
+	Large bool
+	Diags []map[string]any
 	// Description (package F1) and Analysis (package F2), when the
 	// implementation writes them; Has* is false when it does not.
 	Description, Analysis       any
@@ -35,6 +44,22 @@ type Line struct {
 	Fields map[string]any
 	Raw    string
 }
+
+// BigField is the size past which a field of a line is not decoded. A value
+// can be 64 MB, the most the default text limit lets an outcome command write
+// (03-host.md 3.2.4 item 2), and the sites and the analysis of a large
+// program take tens of megabytes as decoded values. Such a field is kept as a
+// digest of its value, and the line's Raw is cut. The diagnostics are always
+// decoded.
+//
+// The size is not of the text but of the value's canonical form (see digest),
+// which every spelling of one value shares: so 2 and 2.0, a and \u0061, and
+// keys in any order fall on the same side, and compare equal.
+const BigField = 64 << 10
+
+// Big is the digest of a field whose canonical form is longer than BigField.
+// Two fields with one value have one digest.
+type Big string
 
 // nonPhaseKeys are top-level keys that identify valid outcome lines without a
 // phase field: render (F8), runner (F9), and successful tools cases (F12).
@@ -51,7 +76,28 @@ func Parse(raw string) (*Line, error) {
 		return nil, fmt.Errorf("text after the object")
 	}
 	l := &Line{Fields: make(map[string]any, len(m)), Raw: raw}
+	if len(raw) > BigField {
+		l.Raw = Cut(raw, 2000)
+	}
 	for k, v := range m {
+		// A canonical form is at most three times its text (a number 1e5 is
+		// 100000; a byte that is not UTF-8 is U+FFFD), so a text up to a
+		// fourth of BigField is surely small.
+		if len(v) > BigField/4 && k != "diagnostics" {
+			// The decoder of the line has checked v is JSON. Its kind is
+			// checked here: a digest would hide it.
+			if err := fieldKind(k, v); err != nil {
+				return nil, err
+			}
+			size, d, err := digest(v)
+			if err != nil {
+				return nil, fmt.Errorf("%s: %w", k, err)
+			}
+			if size > BigField {
+				l.Fields[k] = d
+				continue
+			}
+		}
 		var val any
 		if err := json.Unmarshal(v, &val); err != nil {
 			return nil, fmt.Errorf("%s: %w", k, err)
@@ -71,17 +117,24 @@ func Parse(raw string) (*Line, error) {
 	if _, ok := m["name"]; !ok {
 		return nil, fmt.Errorf("no name")
 	}
-	if v, ok := m["type"]; ok {
+	if v, ok := l.Fields["type"]; ok {
 		l.HasType = true
-		if err := json.Unmarshal(v, &l.Type); err != nil {
-			return nil, fmt.Errorf("type: %w", err)
+		switch t := v.(type) {
+		case string:
+			l.Type = t
+		case Big:
+			// Too large to read: IsBig("type") says so.
+		default:
+			return nil, fmt.Errorf("type: not a string")
 		}
 	}
-	if v, ok := m["sites"]; ok {
+	if v, ok := l.Fields["sites"]; ok {
 		l.HasSites = true
-		if err := json.Unmarshal(v, &l.Sites); err != nil {
-			return nil, fmt.Errorf("sites: %w", err)
+		sites, isList := v.([]any)
+		if _, big := v.(Big); !isList && !big && v != nil {
+			return nil, fmt.Errorf("sites: not an array")
 		}
+		l.Sites = sites
 	}
 	var phase *string
 	if err := get("phase", &phase); err != nil {
@@ -104,26 +157,25 @@ func Parse(raw string) (*Line, error) {
 			return nil, fmt.Errorf("no phase")
 		}
 	}
-	if v, ok := m["value"]; ok {
+	if v, ok := l.Fields["value"]; ok {
 		l.HasValue = true
-		if err := json.Unmarshal(v, &l.Value); err != nil {
-			return nil, fmt.Errorf("value: %w", err)
+		l.Value = v
+	}
+	if v, ok := m["large"]; ok {
+		if err := json.Unmarshal(v, &l.Large); err != nil {
+			return nil, fmt.Errorf("large: %w", err)
 		}
 	}
 	if err := get("diagnostics", &l.Diags); err != nil {
 		return nil, fmt.Errorf("diagnostics: %w", err)
 	}
-	if v, ok := m["description"]; ok {
+	if v, ok := l.Fields["description"]; ok {
 		l.HasDescription = true
-		if err := json.Unmarshal(v, &l.Description); err != nil {
-			return nil, fmt.Errorf("description: %w", err)
-		}
+		l.Description = v
 	}
-	if v, ok := m["analysis"]; ok {
+	if v, ok := l.Fields["analysis"]; ok {
 		l.HasAnalysis = true
-		if err := json.Unmarshal(v, &l.Analysis); err != nil {
-			return nil, fmt.Errorf("analysis: %w", err)
-		}
+		l.Analysis = v
 	}
 	if err := get("steps", &l.Steps); err != nil {
 		return nil, err
@@ -132,6 +184,44 @@ func Parse(raw string) (*Line, error) {
 		return nil, err
 	}
 	return l, nil
+}
+
+// fieldKind checks the JSON kind of a field whose kind is fixed, from its
+// text: type is a string, sites an array or null. A field decoded is checked
+// as it is read.
+func fieldKind(k string, v []byte) error {
+	t := bytes.TrimLeft(v, " \t\r\n")
+	if len(t) == 0 {
+		return fmt.Errorf("%s: empty", k)
+	}
+	switch {
+	case k == "type" && t[0] != '"':
+		return fmt.Errorf("type: not a string")
+	case k == "sites" && t[0] != '[' && t[0] != 'n':
+		return fmt.Errorf("sites: not an array")
+	}
+	return nil
+}
+
+// IsBig says whether field k of the line was too large to decode: it is kept
+// as a digest, which can be compared but not read.
+func (l *Line) IsBig(k string) bool {
+	_, big := l.Fields[k].(Big)
+	return big
+}
+
+// Cut gives a long line as a JSON object {"cut": text} that holds its first
+// n bytes, ending at a whole character; a line of n bytes or fewer is given
+// as it is.
+func Cut(raw string, n int) string {
+	if len(raw) <= n {
+		return raw
+	}
+	for n > 0 && !utf8.RuneStart(raw[n]) {
+		n--
+	}
+	j, _ := json.Marshal(map[string]string{"cut": raw[:n]})
+	return string(j)
 }
 
 // ParseAll reads the standard output of one run of a command.
@@ -174,9 +264,13 @@ func (l *Line) Code() string {
 	return c
 }
 
-// Kind names the outcome: "value", or the phase and the first code.
+// Kind names the outcome: "value", "large" for a value too large to write,
+// or the phase and the first code.
 func (l *Line) Kind() string {
 	if l.Phase == "" {
+		if l.Large {
+			return "large"
+		}
 		return "value"
 	}
 	return l.Phase + ":" + l.Code()
@@ -207,7 +301,9 @@ func Diff(a, b *Line) string {
 	if a.HasDescription != b.HasDescription || (a.HasDescription && !Equal(a.Description, b.Description)) {
 		return "description"
 	}
-	if a.HasType != b.HasType || a.Type != b.Type {
+	// The field, not Line.Type, which is empty for a type too large to
+	// decode: two such types compare by their digests.
+	if a.HasType != b.HasType || !sameField(a.Fields, b.Fields, "type") {
 		return "type"
 	}
 	if a.HasSites != b.HasSites || !sameField(a.Fields, b.Fields, "sites") {
@@ -216,23 +312,30 @@ func Diff(a, b *Line) string {
 	if a.HasPhase != b.HasPhase || a.Phase != b.Phase {
 		return "phase"
 	}
+	if !sameField(a.Fields, b.Fields, "large") {
+		return "large"
+	}
 	if a.HasValue != b.HasValue || !Equal(a.Value, b.Value) {
 		return "value"
 	}
 	diagA, hasDiagsA := a.Fields["diagnostics"]
 	diagB, hasDiagsB := b.Fields["diagnostics"]
-	if hasDiagsA != hasDiagsB || (diagA == nil) != (diagB == nil) || len(a.Diags) != len(b.Diags) {
+	da, db := a.Diags, b.Diags
+	if a.Phase == "declare" && b.Phase == "declare" {
+		da, db = declareCodes(da), declareCodes(db)
+	}
+	if hasDiagsA != hasDiagsB || (diagA == nil) != (diagB == nil) || len(da) != len(db) {
 		return "diagnostics.count"
 	}
 	limit := a.IsLimit() || b.IsLimit()
-	for i := range a.Diags {
-		if d := diffDiag(a.Diags[i], b.Diags[i], limit); d != "" {
+	for i := range da {
+		if d := diffDiag(da[i], db[i], limit); d != "" {
 			return "diagnostics." + d
 		}
 	}
 	checked := map[string]bool{
 		"name": true, "description": true, "type": true, "sites": true,
-		"phase": true, "value": true, "diagnostics": true,
+		"phase": true, "value": true, "large": true, "diagnostics": true,
 		"steps": true, "units": true, "analysis": true,
 	}
 	for _, k := range canonicalExtraTopFields {
@@ -272,6 +375,30 @@ func Diff(a, b *Line) string {
 		}
 	}
 	return ""
+}
+
+// declareCodes gives the diagnostics of a declare failure as their codes
+// alone, each code once, sorted. A declare failure is compared by its codes:
+// for an environment with several bad types, 03-host.md 3.3.4 allows one
+// bad-type for each component or one for each named type ("one or more"),
+// with no rule on their messages; and suite/README.md writes a declare
+// diagnostic with its code only.
+func declareCodes(ds []map[string]any) []map[string]any {
+	seen := map[string]bool{}
+	var codes []string
+	for _, d := range ds {
+		c, _ := d["code"].(string)
+		if !seen[c] {
+			seen[c] = true
+			codes = append(codes, c)
+		}
+	}
+	sort.Strings(codes)
+	out := make([]map[string]any, len(codes))
+	for i, c := range codes {
+		out[i] = map[string]any{"code": c}
+	}
+	return out
 }
 
 func sameField(a, b map[string]any, k string) bool {
@@ -323,6 +450,9 @@ func diffDiag(a, b map[string]any, limit bool) string {
 // and 2.0 are equal, and so are 0 and -0; keys compare as sets.
 func Equal(a, b any) bool {
 	switch a := a.(type) {
+	case Big:
+		y, ok := b.(Big)
+		return ok && a == y
 	case nil:
 		return b == nil
 	case bool:
@@ -359,6 +489,226 @@ func Equal(a, b any) bool {
 		return true
 	}
 	return false
+}
+
+// digest reads one JSON value and gives the size of its canonical form and
+// a digest of it, without decoding the value into Go values. The canonical
+// form is what Equal compares: a number is the double it reads as (so 2,
+// 2.0 and 2e0 are one number, and -0 is 0), a string is its decoded text
+// (so a and \u0061 are one string), and an object is a set of keys (so the
+// order of keys does not matter, and of two equal keys the last counts, as
+// json.Unmarshal does). The size counts the value written as compact JSON in
+// that form, with a string counted as its bytes and two quotes.
+func digest(text []byte) (int, Big, error) {
+	c := &canon{s: text}
+	h := sha256.New()
+	size, err := c.value(h)
+	if err != nil {
+		return 0, "", err
+	}
+	if c.ws(); c.i != len(c.s) {
+		return 0, "", fmt.Errorf("text after the value")
+	}
+	return size, Big(fmt.Sprintf("sha256:%x", h.Sum(nil))), nil
+}
+
+// canon is a reader of the canonical form of a JSON text. It writes to the
+// hash a stream that two values share only when they are equal: each part
+// starts with a tag, a string carries its length, a number ends with ';',
+// and an object is its count and the sorted digests of its members.
+type canon struct {
+	s     []byte
+	i     int
+	num   []byte
+	depth int
+	hs    []hash.Hash // a hash of members for each depth, reused
+}
+
+type member struct {
+	key  string
+	d    [sha256.Size]byte
+	size int
+}
+
+var errJSON = fmt.Errorf("not valid JSON")
+
+func (c *canon) ws() {
+	for c.i < len(c.s) && (c.s[c.i] == ' ' || c.s[c.i] == '\n' || c.s[c.i] == '\t' || c.s[c.i] == '\r') {
+		c.i++
+	}
+}
+
+func (c *canon) next(b byte) bool {
+	c.ws()
+	if c.i < len(c.s) && c.s[c.i] == b {
+		c.i++
+		return true
+	}
+	return false
+}
+
+func writeString(h hash.Hash, s string) {
+	var n [binary.MaxVarintLen64 + 1]byte
+	n[0] = 's'
+	k := binary.PutUvarint(n[1:], uint64(len(s)))
+	h.Write(n[:1+k])
+	io.WriteString(h, s)
+}
+
+func (c *canon) value(h hash.Hash) (int, error) {
+	c.ws()
+	if c.i >= len(c.s) {
+		return 0, errJSON
+	}
+	switch ch := c.s[c.i]; {
+	case ch == '{':
+		c.i++
+		if c.depth == len(c.hs) {
+			c.hs = append(c.hs, sha256.New())
+		}
+		mh := c.hs[c.depth]
+		c.depth++
+		defer func() { c.depth-- }()
+		var ms []member
+		if !c.next('}') {
+			for {
+				c.ws()
+				key, err := c.str()
+				if err != nil {
+					return 0, err
+				}
+				if !c.next(':') {
+					return 0, errJSON
+				}
+				mh.Reset()
+				writeString(mh, key)
+				n, err := c.value(mh)
+				if err != nil {
+					return 0, err
+				}
+				m := member{key: key, size: len(key) + 3 + n}
+				mh.Sum(m.d[:0])
+				ms = append(ms, m)
+				if c.next('}') {
+					break
+				}
+				if !c.next(',') {
+					return 0, errJSON
+				}
+			}
+		}
+		// Of two equal keys the last counts; then the members are a set.
+		sort.SliceStable(ms, func(i, j int) bool { return ms[i].key < ms[j].key })
+		kept := ms[:0]
+		for i, m := range ms {
+			if i+1 < len(ms) && ms[i+1].key == m.key {
+				continue
+			}
+			kept = append(kept, m)
+		}
+		sort.Slice(kept, func(i, j int) bool { return bytes.Compare(kept[i].d[:], kept[j].d[:]) < 0 })
+		size := 2 + max(len(kept)-1, 0)
+		var n [binary.MaxVarintLen64 + 1]byte
+		n[0] = '{'
+		k := binary.PutUvarint(n[1:], uint64(len(kept)))
+		h.Write(n[:1+k])
+		for _, m := range kept {
+			h.Write(m.d[:])
+			size += m.size
+		}
+		return size, nil
+	case ch == '[':
+		c.i++
+		h.Write([]byte{'['})
+		size := 2
+		if !c.next(']') {
+			for first := true; ; first = false {
+				if !first {
+					size++
+				}
+				n, err := c.value(h)
+				if err != nil {
+					return 0, err
+				}
+				size += n
+				if c.next(']') {
+					break
+				}
+				if !c.next(',') {
+					return 0, errJSON
+				}
+			}
+		}
+		h.Write([]byte{']'})
+		return size, nil
+	case ch == '"':
+		s, err := c.str()
+		if err != nil {
+			return 0, err
+		}
+		writeString(h, s)
+		return len(s) + 2, nil
+	case ch == 't' || ch == 'f' || ch == 'n':
+		for _, w := range []string{"true", "false", "null"} {
+			if bytes.HasPrefix(c.s[c.i:], []byte(w)) {
+				c.i += len(w)
+				h.Write([]byte{w[0]})
+				return len(w), nil
+			}
+		}
+		return 0, errJSON
+	}
+	j := c.i
+	for j < len(c.s) && strings.IndexByte("-0123456789.eE+", c.s[j]) >= 0 {
+		j++
+	}
+	if j == c.i {
+		return 0, errJSON
+	}
+	f, err := strconv.ParseFloat(string(c.s[c.i:j]), 64)
+	if err != nil {
+		return 0, fmt.Errorf("number %s: %w", c.s[c.i:j], err)
+	}
+	c.i = j
+	c.num = append(c.num[:0], 'n')
+	if f == 0 {
+		c.num = append(c.num, '0')
+	} else {
+		c.num = strconv.AppendFloat(c.num, f, 'g', -1, 64)
+	}
+	c.num = append(c.num, ';')
+	h.Write(c.num)
+	return len(c.num) - 2, nil
+}
+
+// str reads a JSON string and gives its decoded text, as json.Unmarshal
+// decodes it.
+func (c *canon) str() (string, error) {
+	if c.i >= len(c.s) || c.s[c.i] != '"' {
+		return "", errJSON
+	}
+	j := c.i + 1
+	plain := true
+	for j < len(c.s) && c.s[j] != '"' {
+		if c.s[j] == '\\' {
+			plain = false
+			j++
+		}
+		j++
+	}
+	if j >= len(c.s) {
+		return "", errJSON
+	}
+	tok := c.s[c.i : j+1]
+	c.i = j + 1
+	if plain && utf8.Valid(tok) {
+		return string(tok[1 : len(tok)-1]), nil
+	}
+	var s string
+	if err := json.Unmarshal(tok, &s); err != nil {
+		return "", err
+	}
+	return s, nil
 }
 
 var noMethod = regexp.MustCompile(`has no method (\w+)$`)

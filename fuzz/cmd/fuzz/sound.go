@@ -95,6 +95,10 @@ func soundness(cfg *config) int {
 					if p.Careful {
 						st[k].carefulClean++
 					}
+					if first.line.IsBig("sites") {
+						// Kept as a digest: its sites cannot be counted by class.
+						st[k].sites["not counted (a long list)"]++
+					}
 					for _, s := range first.line.Sites {
 						if m, ok := s.(map[string]any); ok {
 							c, _ := m["class"].(string)
