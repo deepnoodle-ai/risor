@@ -692,7 +692,8 @@ checkers cannot keep different ones (`17` 3.6, 17-11).
 
 | Rule | Descriptions |
 | --- | --- |
-| Fits, Equal, size, depth, the walk of F4, conformance, every site and every diagnostic | Not read. Two types that differ only in descriptions are one type |
+| Fits, Equal, depth, the walk of F4, conformance, every site and every diagnostic | Not read. Two types that differ only in descriptions are one type |
+| Size (`05-types.md` 20.7) | Each field's description adds its size as a string (`02-evaluation.md` 4 item 2: `floor(weight / 64)`), so descriptions under 64 UTF-16 code units add 0, and a type whose shared descriptions push it past 100,000 is `check-limit` (or `bad-type` / `bad-signature` in a declaration or schema) (`15-build-rulings.md` R436) |
 | Printing (`05-types.md` 3.9), a message, the description of an environment (F1 5.3) | Not written |
 | A field passed on unchanged from one source: a read (`05-types.md` 9), narrowing by a fact (10), `filter` and `find` (13.8), Close (F1 4.1), a named type or a type line replaced by its type, a reference replaced by its definition (F17 12.1) | Kept |
 | A field of a record that a Join of two records builds (`05-types.md` 4.1; F5 4.1 for the flat record of a union), and a field of a Meet (F1 3.6) | None, even when both sources had the same description and even when the two are one type: in `c ? a : a` no field of the result has one |
@@ -755,6 +756,9 @@ order. So two implementations give the same text for one type.
    types apart (F16 3.1, F17 12.4).
 4. **No bounds.** `int` gives no `minimum` or `maximum`. A value outside the
    safe range fails conformance (`not-conforming`), so the host learns of it.
+   `SchemaOf` has no output size limit of its own: counting each field's
+   description in `Size(T)` (11.4; `15-build-rulings.md` R436) bounds its
+   expansion.
 5. **F1 reads `description`.** F1 3.8 gains a row: the `description` of a
    property's own schema object, when it is a string that is not empty, is the
    field's description; also when that object has a `$ref`, as F1 4.3 item 1
