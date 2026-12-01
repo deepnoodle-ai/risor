@@ -662,6 +662,27 @@
      ]
     }
    }
+  },
+  {
+   "name": "a completion detail longer than 256 code points is cut to 253 code points plus ...",
+   "complete": "const bigval = {f01: 1, f02: 1, f03: 1, f04: 1, f05: 1, f06: 1, f07: 1, f08: 1, f09: 1, f10: 1, f11: 1, f12: 1, f13: 1, f14: 1, f15: 1, f16: 1, f17: 1, f18: 1, f19: 1, f20: 1, f21: 1, f22: 1, f23: 1, f24: 1, f25: 1, f26: 1, f27: 1, f28: 1, f29: 1, f30: 1};\nbigv‸",
+   "expect": {
+    "completion": {
+     "span": [
+      2,
+      1,
+      2,
+      5
+     ],
+     "items": [
+      {
+       "label": "bigval",
+       "kind": "name",
+       "detail": "{f01: int, f02: int, f03: int, f04: int, f05: int, f06: int, f07: int, f08: int, f09: int, f10: int, f11: int, f12: int, f13: int, f14: int, f15: int, f16: int, f17: int, f18: int, f19: int, f20: int, f21: int, f22: int, f23: int, f24: int, f25: int, f2..."
+      }
+     ]
+    }
+   }
   }
  ]
 }
