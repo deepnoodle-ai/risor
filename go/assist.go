@@ -67,6 +67,19 @@ type Hover struct {
 // the tests: assist never fails, but a fault is still a fault.
 var assistPanics atomic.Int64
 
+// assistStopped is the panic of an assist whose check passed the check
+// deadline (05-types.md 20.8 item 6): it gives the empty result, and is not
+// a fault.
+type assistStopped struct{}
+
+// assistFault counts a recovered panic as a fault unless it is the end of
+// a check past its deadline.
+func assistFault(r any) {
+	if _, ok := r.(assistStopped); !ok {
+		assistPanics.Add(1)
+	}
+}
+
 func strp(s string) *string { return &s }
 
 func isWordPart(r rune) bool {
@@ -117,8 +130,11 @@ type assist struct {
 }
 
 // analyze checks a repaired program (F12 3.3 item 4), ignoring its
-// diagnostics.
+// diagnostics. A check past the check deadline ends the assist with its
+// empty result (05-types.md 20.8 item 6).
 func (a *assist) analyze(prog *syntax.Program, opts []CheckOption) {
+	m := a.e.meter(nil)
+	defer m.Close()
 	a.prog = prog
 	names, varNames := a.e.staticNames()
 	a.names = names
@@ -127,7 +143,11 @@ func (a *assist) analyze(prog *syntax.Program, opts []CheckOption) {
 	if err != nil {
 		exp = check.Expect{}
 	}
-	_, a.ty = check.CheckTypes(prog, a.res, a.e.checkEnv(names, varNames), exp)
+	cr, ty := check.CheckTypes(prog, a.res, a.e.checkEnv(names, varNames), exp, m)
+	if cr.Stopped != "" {
+		panic(assistStopped{})
+	}
+	a.ty = ty
 	if exp.Kind == check.ExpectType {
 		a.exp = exp.Type
 	}
@@ -172,7 +192,7 @@ func (e *Env) Complete(source string, pos Pos, opts ...CheckOption) (out Complet
 	}
 	defer func() {
 		if r := recover(); r != nil { // assist never fails
-			assistPanics.Add(1)
+			assistFault(r)
 			out.Items = []Candidate{}
 		}
 	}()
@@ -1197,7 +1217,7 @@ func (e *Env) Hover(source string, pos Pos, opts ...CheckOption) (h *Hover) {
 	}
 	defer func() {
 		if r := recover(); r != nil { // assist never fails
-			assistPanics.Add(1)
+			assistFault(r)
 			h = nil
 		}
 	}()

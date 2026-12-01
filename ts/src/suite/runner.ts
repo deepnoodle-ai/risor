@@ -31,9 +31,9 @@ import {
   programSource,
   RisorError,
   tryCompile,
+  lineSitesOf,
 } from "../host/api.ts";
 import type { Analysis, Entry, Expr } from "../host/api.ts";
-import { lineSpanOf } from "../host/error.ts";
 import type { Env, Expected as Expectation, HostFunction, OpaqueType } from "../host/api.ts";
 import type { NamedType } from "../host/api.ts";
 import type { Type as HostType } from "../host/type.ts";
@@ -504,7 +504,7 @@ export function executeCase(c: Case, run: boolean, checker = true, testFixtures 
       if (!t.ok) return done({ kind: "failure", phase: "parse", diagnostics: t.diagnostics, source: t.source });
       input = newExpr(t.template.source, templateProgram(t.template, c.template));
     }
-    compiled = tryCompile(env, input, { check: checker, expected, entryExpected: c.entryReturns }, sourceLimit);
+    compiled = tryCompile(env, input, { check: checker, expected, entryExpected: c.entryReturns }, sourceLimit, true);
     if (c.load === true) loadType = envExpectedType(env, expected!);
   } catch (x) {
     if (!(x instanceof RisorError)) throw x;
@@ -517,7 +517,7 @@ export function executeCase(c: Case, run: boolean, checker = true, testFixtures 
   const typeInfo = {
     type: prog.checkResult?.type.toString() ?? null,
     checked: prog.checkResult?.type,
-    sites: (prog.checkResult?.sites ?? []).map((x) => ({ class: x.class, span: lineSpanOf(x.span) })),
+    sites: prog.checkResult === null ? [] : lineSitesOf(prog.checkResult),
     entries: prog.entries(),
   };
   // Step 5: run (or Call stage when `entry` is set, f16 12.10 item 4).

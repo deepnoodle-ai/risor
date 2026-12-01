@@ -30,8 +30,8 @@ text and the checker).
 | Stage | Takes | Gives | Fails with a list of diagnostics of phase |
 | --- | --- | --- | --- |
 | Parse | The source text of a program, and a source limit (3.6.1) | A parsed program | `parse` |
-| Check | A parsed program, an environment, and an expected result (3.2.3) | The result type, the sites, and the diagnostics found | `check` |
-| Compile | A parsed program, an environment, and an expected result | A runnable program | `check`, or `declare` for `no-implementation` |
+| Check | A parsed program, an environment, an expected result (3.2.3), and a cancellation signal (`05-types.md` 20.8) | The result type, the sites, and the diagnostics found | `check` |
+| Compile | A parsed program, an environment, an expected result, and a cancellation signal | A runnable program | `check`, or `declare` for `no-implementation` |
 | Run | A runnable program, a supply of variables (3.4.1), and a cancellation signal | A value, or exactly one diagnostic; and the usage (3.6.3) in both cases | `run` |
 
 1. Parse needs no environment. A text gives the same parsed program, or the
@@ -331,7 +331,7 @@ then, with phase `declare`, except `no-implementation`, which compile reports.
 | An `env` record with an optional field (`{a?: int}`) or a rest (`{a: int, ...}`), or `env` text that is not a record by the grammar, parentheses included (`({a: int})`). In every implementation | `bad-type` |
 | A removed entry whose name names no entry of the library, in the version the environment has: `lenn`, `repeat` (a method is named with its kind), `string.map`, `list`, `number.abs`. Removing one entry twice, in one environment or in a child, is no error | `bad-name` |
 | A rejected class that is not a check class | `bad-class` |
-| A step or allocation limit that is negative or not a whole number, a negative deadline, or a depth limit that is not a whole number from 1 to 400, or a source limit that is not a whole number from 0 to 1,048,576 (3.6.1). A binding whose types cannot hold such a limit never reports it | `bad-limit` |
+| A step or allocation limit that is negative or not a whole number, a negative deadline or check deadline, or a depth limit that is not a whole number from 1 to 400, or a source limit that is not a whole number from 0 to 1,048,576 (3.6.1). A binding whose types cannot hold such a limit never reports it | `bad-limit` |
 | A version the implementation does not offer (3.9) | `unsupported-version` |
 | A compile against an environment that has a function or a method with no implementation | `no-implementation` |
 
@@ -648,6 +648,7 @@ host sets the limits as a declaration of the environment.
 | Steps | 1,000,000 | Set a whole number, or turn it off | `steps-exceeded` |
 | Allocation | 1,000,000 units | Set a whole number, or turn it off | `allocation-exceeded` |
 | Deadline | Off | Give it as a duration of wall-clock time, measured from the start of the run, or turn it off | `deadline-exceeded` |
+| Check deadline | Off | Give it as a duration of wall-clock time, measured from the start of a check, or turn it off (`05-types.md` 20.8) | `check-limit`, of phase `check` |
 | Depth | 200 | Set a whole number from 1 to 400. It cannot be turned off | `depth-exceeded` |
 | Source nesting | 100 levels | Nothing. It is fixed | `nesting-exceeded`, of phase `parse` |
 | Source size | 1,048,576 code points | Set a whole number from 0 to 1,048,576. It cannot be raised past the default or turned off | `source-too-large`, of phase `parse` |
@@ -676,7 +677,7 @@ host sets the limits as a declaration of the environment.
 ### 3.6.2 Determinism
 
 Steps, allocation and depth are deterministic. The deadline and cancellation
-are not.
+are not, and neither is the check deadline.
 
 Determinism covers the run's **interactions** with the host, in the order the
 run makes them:

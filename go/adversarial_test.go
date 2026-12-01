@@ -627,6 +627,13 @@ func TestAdversarialCheckCost(t *testing.T) {
 	for _, m := range strings.Split(members, ",") {
 		factDecls = append(factDecls, risor.Var(m, "int | null"))
 	}
+	// The expected result of the cases that fit a map literal to a type.
+	expect := map[string]string{
+		"fit of spreads of a record":       "map<int>",
+		"fit of spreads of any":            "map<int>",
+		"fit to a record of 64,000 fields": "{" + gen(64000, func(i int) string { return fmt.Sprintf("a%d: int", i) }, ", ") + "}",
+		"fit to a map of 64,000 entries":   "map<int>",
+	}
 	for _, tc := range []struct {
 		name  string
 		decls []risor.Decl
@@ -666,10 +673,72 @@ func TestAdversarialCheckCost(t *testing.T) {
 		// for 200,000 keys, and for 100,000 on the fact's own path.
 		{"member chain beside a fact", []risor.Decl{risor.Var("a", "any"), risor.Var("b", "any")}, "a != null ? b" + strings.Repeat(".x", 200_000) + " : null", false},
 		{"member chain on a fact's path", []risor.Decl{risor.Var("b", "any")}, "b" + strings.Repeat(".x", 100_000) + " != null ? b" + strings.Repeat(".x", 100_000) + " : null", false},
+		// Each string index made a type of its own, and each site was kept
+		// in a set as well as a list: 352 MB for the outcome command at
+		// 200,000 steps, of which this tests half.
+		{"index chain beside a fact", []risor.Decl{risor.Var("a", "any"), risor.Var("b", "any")}, "a != null ? b" + strings.Repeat(`["x"]`, 100_000) + " : null", false},
+		{"|| chain of literals", []risor.Decl{risor.Var("x", `"q" | null`)}, "x" + gen(16000, func(i int) string { return fmt.Sprintf(` || "a%d"`, i) }, ""), false},
+		// Each Join of two records looked up each key of both: 25 s for
+		// 16,000 terms. The type of each step holds every key so far, so
+		// joined one step at a time the work grew with the square of the
+		// terms: 4 s. A run of them is joined at once.
+		{"?? chain of records", []risor.Decl{risor.VarRecord("{x: {q: int} | null}")}, "x" + gen(16000, func(i int) string { return fmt.Sprintf(" ?? {a%d: 1}", i) }, ""), false},
+		{"|| chain of records", []risor.Decl{risor.VarRecord("{x: {q: int} | null}")}, "x" + gen(16000, func(i int) string { return fmt.Sprintf(" || {a%d: 1}", i) }, ""), false},
+		{"|| chain of records, rejecting constant conditions", []risor.Decl{risor.VarRecord("{x: {q: int} | null}"), risor.Reject("constant-condition")}, "x" + gen(16000, func(i int) string { return fmt.Sprintf(" || {a%d: 1}", i) }, ""), false},
+		// Each narrowing of a union by its tag made a type for each
+		// variant, a memo for each test, and a set of the tags: 3 to 5 s
+		// for 2,000 variants. Each arm still narrows a union of the
+		// variants left, so the work grows with the square of them.
+		{"match of a tag, 2000", []risor.Decl{risor.Var("x", "any")}, union(2000) + "match u.k {" + gen(2000, func(i int) string { return fmt.Sprintf(`"a%d" => u.v`, i) }, ", ") + "}", false},
+		{"else-if of a tag, 2000", []risor.Decl{risor.Var("x", "any")}, union(2000) + `if (u.k == "a0") { u.v }` + gen(1998, func(i int) string { return fmt.Sprintf(` else if (u.k == "a%d") { u.v }`, i+1) }, "") + " else { u.v }", false},
+		{"|| of a tag", []risor.Decl{risor.Var("x", "any")}, union(2000) + "if (" + gen(1999, func(i int) string { return fmt.Sprintf(`u.k == "a%d"`, i) }, " || ") + ") { u.v } else { u.v }", false},
+		{"&& of != on a tag", []risor.Decl{risor.Var("x", "any")}, union(2000) + gen(1999, func(i int) string { return fmt.Sprintf(`u.k != "a%d"`, i) }, " && ") + " && u.v == 1", false},
+		// The memo of each test kept the union it left, each as large as
+		// the union when each variant has a field of its own: 349 MB.
+		{"match of a tag with a field for each variant", []risor.Decl{risor.Var("x", "any")},
+			"type Un = " + gen(2000, func(i int) string { return fmt.Sprintf(`{k: "a%d", v%d: int}`, i, i) }, " | ") + "; const u = x as Un; " +
+				"match u.k {" + gen(2000, func(i int) string { return fmt.Sprintf(`"a%d" => u.v%d`, i, i) }, ", ") + "}", false},
+		// A read by a computed key joined the field types one at a time,
+		// each Join copying the literal set or the record so far: 10 s for
+		// 55,000 literal fields, over 30 s for 45,000 record fields.
+		{"computed-key read of literal fields", []risor.Decl{risor.Var("s", "string")},
+			"const r = {" + gen(55000, func(i int) string { return fmt.Sprintf(`k%d: "a%d"`, i, i) }, ", ") + "}; r?.[s]", false},
+		{"computed-key read of record fields", []risor.Decl{risor.Var("s", "string")},
+			"const r = {" + gen(30000, func(i int) string { return fmt.Sprintf("k%d: {a%d: 1}", i, i) }, ", ") + "}; r?.[s]", false},
+		// Two paths read in turn, each under facts of its own: a replay
+		// of one dropped the memos of the other, so each read replayed
+		// every fact: 18 s.
+		{"reads in turn under two histories", []risor.Decl{risor.Var("a", "any"), risor.Var("b", "any")},
+			"const p = a as " + gen(305, func(i int) string { return fmt.Sprintf(`"x%d"`, i) }, " | ") +
+				"; const q = b as " + gen(305, func(i int) string { return fmt.Sprintf(`"y%d"`, i) }, " | ") +
+				"; if (" + gen(300, func(i int) string { return fmt.Sprintf(`p is "x%d"`, i) }, " || ") + " || " +
+				gen(300, func(i int) string { return fmt.Sprintf(`q is "y%d"`, i) }, " || ") + ") { [] } else { [" +
+				gen(8000, func(i int) string { return []string{"p", "q"}[i%2] }, ", ") + "] }", false},
+		// A map literal fitted to a record or a map scanned every entry
+		// for the contributors of each key, and for each required field:
+		// 4 s for 16,000 spreads, 1.2 s for 16,000 entries, for the
+		// outcome command. A spread of any made each field so far any
+		// again: 1.6 s for 8,000 spreads.
+		{"fit of spreads of a record", []risor.Decl{risor.Var("m", "{q: string}")}, "{" + gen(32000, func(i int) string { return fmt.Sprintf(`...m, a%d: "x"`, i) }, ", ") + "}", false},
+		{"fit of spreads of any", []risor.Decl{risor.Var("y", "any")}, "{" + gen(32000, func(i int) string { return fmt.Sprintf(`...y, a%d: "x"`, i) }, ", ") + "}", false},
+		{"map of spreads of any", []risor.Decl{risor.Var("y", "any")}, "{" + gen(32000, func(i int) string { return fmt.Sprintf("...y, a%d: 1", i) }, ", ") + "}", false},
+		{"fit to a record of 64,000 fields", nil, "{" + gen(64000, func(i int) string { return fmt.Sprintf(`a%d: "x"`, i) }, ", ") + "}", false},
+		{"fit to a map of 64,000 entries", nil, "{" + gen(64000, func(i int) string { return fmt.Sprintf(`a%d: "x"`, i) }, ", ") + "}", false},
+		// Each list of facts on the way kept the index it had, and the
+		// facts for the right operands were a second list: 308 MB for
+		// the outcome command.
+		{"|| of two && chains of is", []risor.Decl{risor.Var("m", "any")},
+			"if ((" + gen(16000, func(i int) string { return fmt.Sprintf("m.a%d is int", i) }, " && ") + ") || (" +
+				gen(16000, func(i int) string { return fmt.Sprintf("m.a%d is int", i) }, " && ") + ")) { 1 } else { 2 }", false},
+		{"tests of a tag on a long history", []risor.Decl{risor.Var("x", "any")}, union(2016) +
+			gen(1000, func(i int) string { return fmt.Sprintf(`u.k != "a%d" && `, i) }, "") + "[" +
+			gen(1000, func(i int) string {
+				return gen(4, func(j int) string { return fmt.Sprintf(`u.k != "a%d" && `, 2000+8*(i%2)+j) }, "") + "u.v"
+			}, ", ") + "] != null", false},
 	} {
 		env, err := risor.NewEnv(tc.decls...)
 		assert.NoError(t, err, tc.name)
-		var code string
+		code := "none"
 		d, peak := checkCost(func() {
 			if tc.hover {
 				h := env.Hover(tc.src, risor.Pos{Line: 1, Column: 1})
@@ -678,11 +747,32 @@ func TestAdversarialCheckCost(t *testing.T) {
 			}
 			x, err := risor.Parse(tc.src)
 			assert.NoError(t, err, tc.name)
-			if _, err := env.Check(x); err != nil {
+			code = ""
+			var opts []risor.CheckOption
+			if want, ok := expect[tc.name]; ok {
+				opts = append(opts, risor.Expect(want))
+			}
+			if _, err := env.Check(x, opts...); err != nil {
 				code = risorErrCode(t, err)
 			}
 		})
 		t.Logf("%s: %v, %d MB, %q", tc.name, d, peak>>20, code)
+		// The check gives what it gave before it was made fast: each
+		// program passes but these, whose diagnostic is the case's point
+		// or comes with its shape. A hover has a result (above).
+		want := map[string]string{
+			"is any chain":                     "always-truthy",
+			"diagnostic of a large type":       "check-limit",
+			"|| chain of literals":             "always-truthy",
+			"fit of spreads of a record":       "result-mismatch",
+			"fit of spreads of any":            "result-mismatch",
+			"fit to a record of 64,000 fields": "result-mismatch",
+			"fit to a map of 64,000 entries":   "result-mismatch",
+		}[tc.name]
+		if tc.hover {
+			want = "none"
+		}
+		assert.Equal(t, code, want, tc.name)
 		// The race detector slows the checker several times over, and its
 		// shadow memory and GC timing make the heap sample unsteady: under
 		// it the time bound is wider and the heap is not bounded.

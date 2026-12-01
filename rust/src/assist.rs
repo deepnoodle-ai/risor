@@ -258,6 +258,13 @@ fn repair(src: &Source, pre: &[Token], post: &[Token], at: usize) -> Option<Ast>
         v
     };
     for _ in 0..(4 * limit + 64) {
+        // `05-types.md` 20.8 item 6: completion and hover are under the check
+        // deadline, and each try parses the whole text, so the clock is read
+        // before each; past it the repair fails and they give their empty
+        // result.
+        if crate::check::clock::node() {
+            return None;
+        }
         let k = limit + ins.len();
         match parse_repair(src, &build(&ins), limit) {
             Ok(a) => return Some(a),
@@ -282,6 +289,9 @@ fn repair(src: &Source, pre: &[Token], post: &[Token], at: usize) -> Option<Ast>
         cands.extend(insert_list());
         let mut accepted = false;
         for c in cands {
+            if crate::check::clock::node() {
+                return None;
+            }
             ins.push(mk(c, at));
             match parse_repair(src, &build(&ins), limit) {
                 Ok(a) => return Some(a),
@@ -963,6 +973,29 @@ pub(crate) fn complete(
     offset: usize,
     opts: ParseOptions,
 ) -> RawCompletion {
+    // `05-types.md` 20.8 item 6: completion never fails. Past the check
+    // deadline it gives its empty result: no items, at the position.
+    let clock = crate::check::clock::start(env.data().limits.check_deadline, None);
+    let out =
+        (!crate::check::clock::read()).then(|| complete_timed(env, text, expected, offset, opts));
+    // A stop that came while the result was made, or after the last test,
+    // still gives the empty result.
+    match out {
+        Some(out) if clock.finish().is_none() => out,
+        _ => RawCompletion {
+            span: Range::new(offset, offset),
+            items: Vec::new(),
+        },
+    }
+}
+
+fn complete_timed(
+    env: &Env,
+    text: &str,
+    expected: &Want,
+    offset: usize,
+    opts: ParseOptions,
+) -> RawCompletion {
     let at = Range::new(offset, offset);
     let empty = |span: Range| RawCompletion {
         span,
@@ -1338,6 +1371,26 @@ fn strings_at(env: &Env, parsed: &Expr, expected: &Want, span: Range, q: char) -
 /// RawHover at `offset` (3.13). A text the options do not admit gives no
 /// hover (3.1 item 5).
 pub(crate) fn hover(
+    env: &Env,
+    text: &str,
+    expected: &Want,
+    offset: usize,
+    opts: ParseOptions,
+) -> Option<RawHover> {
+    // `05-types.md` 20.8 item 6: hover never fails. Past the check deadline
+    // it gives its empty result, no hover.
+    let clock = crate::check::clock::start(env.data().limits.check_deadline, None);
+    if crate::check::clock::read() {
+        return None;
+    }
+    let out = hover_timed(env, text, expected, offset, opts);
+    if clock.finish().is_some() {
+        return None;
+    }
+    out
+}
+
+fn hover_timed(
     env: &Env,
     text: &str,
     expected: &Want,

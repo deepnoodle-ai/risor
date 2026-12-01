@@ -109,7 +109,9 @@ assert_eq!(program.run(&vars).unwrap().as_bool(), Some(true));
 ## Limits
 
 Steps, allocation units, a deadline, and a depth limit bound every run. The
-depth limit defaults to `200` and may be set up to `400`:
+depth limit defaults to `200` and may be set up to `400`. A check deadline,
+off by default, bounds each check, compile, completion and hover; a host that
+checks text it did not write should set it:
 
 ```rust
 use risor::{parse, CompileOptions, Data, Env, Limits};
@@ -123,6 +125,7 @@ let env = Env::builder()
         allocation: Some(100_000),
         depth: 200,
         deadline: Some(Duration::from_millis(50)),
+        check_deadline: Some(Duration::from_millis(50)),
     })
     .build()
     .unwrap();

@@ -24,6 +24,7 @@ func (c *checker) chain(n syntax.Node, fs facts) *types.Type {
 	x := n
 loop:
 	for {
+		c.mt.Tick() // the steps are nodes; each is tested again as it is checked
 		switch t := x.(type) {
 		case *syntax.Member:
 			if _, ok := c.res.Consts[t]; ok {
@@ -66,6 +67,7 @@ loop:
 	skipped := false
 	var recv syntax.Node = x
 	for i := len(nodes) - 1; i >= 0; i-- {
+		c.mt.Tick() // each step of a chain is a node (20.8)
 		s := nodes[i]
 		rs := recv.Span()
 		optional := false
@@ -88,7 +90,7 @@ loop:
 			} else {
 				c.m("", ty("type", cur)).diag("maybe-null", rs)
 			}
-			cur = types.Nonnull(cur)
+			cur = c.mt.Nonnull(cur)
 		}
 		if !cur.IsAny() && !cur.IsNever() && cur.Kinds() != 1 {
 			c.m("receiver", ty("type", cur)).diag("kind", rs)
@@ -102,7 +104,7 @@ loop:
 			}
 			cur = c.readKey(cur, s.Name, s.NameSpan, rs, keyOptional, isPath && pc.covers())
 			if isPath {
-				cur = pc.apply(cur, false)
+				cur = pc.apply(c.mt, &c.memos, cur, false)
 			}
 		case *syntax.Index:
 			idx := c.synth(s.Index, fs)
@@ -112,7 +114,7 @@ loop:
 				}
 				cur = c.readKey(cur, str.Value, s.Index.Span(), rs, keyOptional, isPath && pc.covers())
 				if isPath { // a fact applies to a path only (10.4)
-					cur = pc.apply(cur, false)
+					cur = pc.apply(c.mt, &c.memos, cur, false)
 				}
 			} else {
 				isPath = false
@@ -147,7 +149,7 @@ func (c *checker) readKey(cur *types.Type, key string, keySpan, recvSpan syntax.
 	case cur.Record() != nil:
 		t := c.readField(cur.Record(), types.Shown(cur), key, keySpan, recvSpan, optional, present)
 		if present {
-			t = types.Nonnull(t)
+			t = c.mt.Nonnull(t)
 		}
 		return t
 	}
@@ -180,11 +182,14 @@ func (c *checker) index(s *syntax.Index, cur, idx *types.Type, recvSpan syntax.S
 			return types.Never // one mistake, one diagnostic
 		}
 		r := cur.Record()
-		v := r.Rest
-		for _, f := range r.Fields {
-			v = types.Join(v, f.Type)
+		v, over := c.keyRead(r)
+		if over {
+			c.limitAt(s.Span(), v)
 		}
 		if optional {
+			if over {
+				return types.Never
+			}
 			return types.WithNull(v)
 		}
 		if r.Rest.IsAny() {
@@ -193,6 +198,9 @@ func (c *checker) index(s *syntax.Index, cur, idx *types.Type, recvSpan syntax.S
 			}
 		} else {
 			c.m("index", ty("type", cur)).diag("maybe-absent", isp)
+		}
+		if over {
+			return types.Never
 		}
 		return v
 	case cur.Elem() != nil || cur.HasString():
@@ -214,6 +222,74 @@ func (c *checker) index(s *syntax.Index, cur, idx *types.Type, recvSpan syntax.S
 
 // lambdaArg reports whether an argument is a lambda argument (13.2), and
 // gives its lambda.
+// PlainIndex turns the batches of keyRead off, for the test that compares
+// them with the plain rule.
+var PlainIndex bool
+
+// keyRead is V of a read of record r by a key that is not a literal
+// (05-types.md 20.7): the Join of every field type, in the code point
+// order of the keys, the rest last, with the size tested after each Join.
+// One that passes the limit makes the read check-limit, whatever comes
+// after it, and no work goes on past it: over reports it, and V is that
+// Join. The depth is not tested, as the rule tests none here, and a Join
+// is never deeper than its inputs (20.4).
+//
+// Joined one at a time, a wide record of literal types would merge the set
+// so far once for each field. So the parts are joined in batches, each at
+// once (JoinAll), which gives the Join one at a time would, as neither V
+// before a batch nor a part of it has a reference at any depth. No test
+// inside a batch can fail, so none is made: the sizes of V before it and of
+// its parts add up to at most the limit, and each Join in it is no larger
+// than its two types together. A Join is not, with no reference and no
+// rest at any depth (types.HasDeepRest), or with a part of no list, record
+// or reference, whatever the rest of V. A part that fits neither is joined
+// alone and tested, as the rule writes it.
+func (c *checker) keyRead(r *types.Record) (v *types.Type, over bool) {
+	parts := make([]*types.Type, 0, len(r.Fields)+1)
+	for _, f := range r.Fields {
+		c.mt.Tick()
+		parts = append(parts, f.Type)
+	}
+	parts = append(parts, r.Rest)
+	v = types.Never
+	for i := 0; i < len(parts); {
+		c.mt.Tick()
+		if j := c.batch(v, parts, i); j-i >= 2 {
+			v = c.mt.JoinAll(append([]*types.Type{v}, parts[i:j]...))
+			i = j
+			continue
+		}
+		v = c.mt.Join(v, parts[i])
+		i++
+		if c.mt.Size(v) > types.MaxSize {
+			return v, true
+		}
+	}
+	return v, false
+}
+
+// batch is the end of the batch of keyRead that starts at parts[i] with V
+// so far v: i when none can start there.
+func (c *checker) batch(v *types.Type, parts []*types.Type, i int) int {
+	if PlainIndex || c.mt.HasDeepRefs(v) {
+		return i
+	}
+	open := c.mt.HasDeepRest(v)
+	sum := c.mt.Size(v)
+	j := i
+	for ; j < len(parts); j++ {
+		c.mt.Tick()
+		p := parts[j]
+		if c.mt.HasDeepRefs(p) || ((p.Elem() != nil || p.Record() != nil) && (open || c.mt.HasDeepRest(p))) {
+			break
+		}
+		if sum += c.mt.Size(p); sum > types.MaxSize {
+			break
+		}
+	}
+	return j
+}
+
 func (c *checker) lambdaArg(a syntax.Node) (*syntax.Lambda, bool) {
 	switch a := a.(type) {
 	case *syntax.Lambda:
@@ -279,7 +355,7 @@ func (c *checker) fnParamPassed(b *static.Binding, qs []*types.Type) {
 		if g == nil || i >= len(qs) || qs[i] == nil {
 			continue
 		}
-		if !fitsK(qs[i], g, formAnnotArg) {
+		if !c.fitsK(qs[i], g, formAnnotArg) {
 			c.m("argument", ty("expected", g), ty("found", qs[i])).diag("arg-mismatch", b.Param.Fn.Params[i].Type.Span)
 		}
 	}
@@ -552,7 +628,7 @@ func (c *checker) userFnArg(p *syntax.Param, a syntax.Node, fs facts, name strin
 		}
 		c.fnParamPassed(b, qs)
 		if !unknown && r != nil {
-			if s := c.fnParamResult(b); !fitsK(s, r, formAnnot) {
+			if s := c.fnParamResult(b); !c.fitsK(s, r, formAnnot) {
 				c.m("body", word("name", name), ty("found", s), ty("expected", r)).diag("arg-mismatch", a.Span())
 			}
 		}
@@ -601,7 +677,7 @@ func (c *checker) userFnArg(p *syntax.Param, a syntax.Node, fs facts, name strin
 		c.tested(l.Body, b) // a predicate (13.7)
 		return
 	}
-	if r != nil && !fitsK(b, r, formAnnot) {
+	if r != nil && !c.fitsK(b, r, formAnnot) {
 		c.m("body", word("name", name), ty("found", b), ty("expected", r)).diag("arg-mismatch", l.Body.Span())
 	}
 }
@@ -618,7 +694,7 @@ func (c *checker) passed(p *syntax.Param, q *types.Type) {
 		if !ok {
 			return
 		}
-		if !fitsK(q, want, formAnnotArg) {
+		if !c.fitsK(q, want, formAnnotArg) {
 			c.m("argument", ty("expected", want), ty("found", q)).diag("arg-mismatch", p.Type.Span)
 		}
 	}
@@ -699,43 +775,44 @@ type plainArg struct {
 }
 
 // bind gathers the solutions of the type variables of P from A (13.4).
-func bind(p, a *types.Type, sol map[string]*types.Type) {
+func (c *checker) bind(p, a *types.Type, sol map[string]*types.Type) {
+	c.mt.Tick()
 	if a.IsAny() {
 		vs := map[string]bool{}
-		types.VarsIn(p, vs)
+		c.mt.VarsIn(p, vs)
 		for v := range vs {
-			gain(sol, v, types.Any)
+			c.gain(sol, v, types.Any)
 		}
 		return
 	}
 	switch {
 	case len(p.Vars()) == 1 && p.Kinds() == 0:
-		gain(sol, p.Vars()[0], a)
+		c.gain(sol, p.Vars()[0], a)
 	case p.HasNull():
-		bind(types.Nonnull(p), types.Nonnull(a), sol)
+		c.bind(c.mt.Nonnull(p), c.mt.Nonnull(a), sol)
 	case p.Elem() != nil && p.Kinds() == 1 && a.Elem() != nil:
-		bind(p.Elem(), a.Elem(), sol)
+		c.bind(p.Elem(), a.Elem(), sol)
 	case p.Record() != nil && p.Kinds() == 1 && a.Record() != nil:
 		pr, ar := p.Record(), a.Record()
 		if len(pr.Fields) == 0 {
 			j := ar.Rest
 			for _, f := range ar.Fields {
-				j = types.Join(j, f.Type)
+				j = c.mt.Join(j, f.Type)
 			}
-			bind(pr.Rest, j, sol)
+			c.bind(pr.Rest, j, sol)
 			return
 		}
 		for _, f := range pr.Fields {
 			if g, ok := ar.Field(f.Key); ok {
-				bind(f.Type, g.Type, sol)
+				c.bind(f.Type, g.Type, sol)
 			}
 		}
 	}
 }
 
-func gain(sol map[string]*types.Type, v string, t *types.Type) {
+func (c *checker) gain(sol map[string]*types.Type, v string, t *types.Type) {
 	if s, ok := sol[v]; ok {
-		sol[v] = types.Join(s, t)
+		sol[v] = c.mt.Join(s, t)
 	} else {
 		sol[v] = t
 	}
@@ -755,7 +832,7 @@ func (c *checker) callSig(n syntax.Node, sig *types.Sig, entry *library.Entry, r
 	}
 	sol := map[string]*types.Type{}
 	if recv != nil && sig.Recv != nil {
-		bind(sig.Recv, recv, sol)
+		c.bind(sig.Recv, recv, sol)
 	}
 	var plains []plainArg
 	type lamArg struct {
@@ -808,14 +885,14 @@ func (c *checker) callSig(n syntax.Node, sig *types.Sig, entry *library.Entry, r
 				}
 			}
 		}
-		bind(p.Type, t, sol)
+		c.bind(p.Type, t, sol)
 		plains = append(plains, plainArg{a, t, p.Type})
 	}
 	// 20.7: each solution is tested when it is made; over the limit, the
 	// call is not checked further.
 	solOver := func() bool {
 		for _, t := range sol {
-			if over(t) {
+			if c.over(t) {
 				c.m(limitTmpl(t)).diag("check-limit", sp)
 				return true
 			}
@@ -853,10 +930,10 @@ func (c *checker) callSig(n syntax.Node, sig *types.Sig, entry *library.Entry, r
 		if s == nil {
 			s = types.Never
 		}
-		okF, usedF := types.Fits(s, types.Float)
+		okF, usedF := c.mt.Fits(s, types.Float)
 		ok, used := okF, usedF
 		if sig.Bounds[v] == "ordered" && !okF {
-			ok, used = types.Fits(s, types.String)
+			ok, used = c.mt.Fits(s, types.String)
 		}
 		if !ok {
 			c.m(boundTmpl(sig.Bounds[v]), word("name", c.callName(n)), ty("found", s)).diag("arg-mismatch", sp)
@@ -865,19 +942,19 @@ func (c *checker) callSig(n syntax.Node, sig *types.Sig, entry *library.Entry, r
 		}
 	}
 	if recv != nil && sig.Recv != nil {
-		c.fitForm(recvNode, recv, types.Subst(sig.Recv, sol), formArg)
+		c.fitForm(recvNode, recv, c.mt.Subst(sig.Recv, sol), formArg)
 	}
 	for _, pa := range plains {
-		c.fitForm(pa.node, pa.t, types.Subst(pa.p, sol), formArg)
+		c.fitForm(pa.node, pa.t, c.mt.Subst(pa.p, sol), formArg)
 	}
 	// 13.11: list.indexOf compares its argument as by == with the receiver's
 	// element type, reporting never-equal as in does on a list (8.4).
 	if isMethod && entry != nil && entry.Name == "indexOf" && recv != nil && recv.Elem() != nil && len(plains) == 1 {
-		if neverEqual(plains[0].t, recv.Elem()) {
+		if c.neverEqual(plains[0].t, recv.Elem()) {
 			c.m("in", ty("left", plains[0].t), ty("right", recv)).diag("never-equal", sp)
 		}
 	}
-	res := types.Subst(sig.Result, sol)
+	res := c.mt.Subst(sig.Result, sol)
 	if narrowed != nil {
 		if entry.Name == "filter" {
 			res = types.List(narrowed)
@@ -909,14 +986,14 @@ func (c *checker) checkLambda(at syntax.Node, l *syntax.Lambda, named bool, fn *
 	qs := make([]*types.Type, len(fn.Params))
 	for i, q := range fn.Params {
 		vs := map[string]bool{}
-		types.VarsIn(q, vs)
+		c.mt.VarsIn(q, vs)
 		for v := range vs {
 			if _, ok := sol[v]; !ok && i < len(l.Params) {
 				c.m("", word("name", c.callName(name))).diag("cannot-infer", at.Span())
 				return nil
 			}
 		}
-		qs[i] = types.Subst(q, sol)
+		qs[i] = c.mt.Subst(q, sol)
 	}
 	lf := fs
 	base, depth := c.base, c.lamDepth
@@ -1000,14 +1077,14 @@ func (c *checker) checkFnParam(at syntax.Node, b *static.Binding, fn *types.Fn, 
 	qs := make([]*types.Type, len(fn.Params))
 	for i, q := range fn.Params {
 		vs := map[string]bool{}
-		types.VarsIn(q, vs)
+		c.mt.VarsIn(q, vs)
 		for v := range vs {
 			if _, ok := sol[v]; !ok && i < len(gp) {
 				c.m("", word("name", c.callName(name))).diag("cannot-infer", at.Span())
 				return
 			}
 		}
-		qs[i] = types.Subst(q, sol)
+		qs[i] = c.mt.Subst(q, sol)
 	}
 	check := func() *types.Type {
 		c.fnParamPassed(b, qs)
@@ -1022,19 +1099,19 @@ func (c *checker) checkFnParam(at syntax.Node, b *static.Binding, fn *types.Fn, 
 }
 
 // fnResult is the end of 13.5 step 3 for a lambda argument whose body, or
-// result, has type b: the seed rule of 3a, then bind(R, B) and the fit of
+// result, has type b: the seed rule of 3a, then c.bind(R, B) and the fit of
 // B to R at body. check checks the lambda again under qs. dl and sl are the
 // diagnostics and sites before the first check.
 func (c *checker) fnResult(fn *types.Fn, sol map[string]*types.Type, qs []*types.Type, check func() *types.Type,
 	b *types.Type, body syntax.Span, name syntax.Node, dl, sl int) {
 	r := fn.Result
 	rv := map[string]bool{}
-	types.VarsIn(r, rv)
+	c.mt.VarsIn(r, rv)
 	// The seed rule (13.5 step 3a): it fires also when B fits
 	// A0 only by a fit that used any. The second check binds nothing.
 	// It reads with R in place of the Var, for walk, whose R is T[] | null
 	// (F17 5.6): B is fitted to R under A0, and the new solution is the Join
-	// of A0 and what bind(R, B) gathers for the Var. For reduce, whose R is
+	// of A0 and what c.bind(R, B) gathers for the Var. For reduce, whose R is
 	// its Var, that is the rule as 13.5 states it.
 	vars := make([]string, 0, len(rv))
 	for x := range rv {
@@ -1045,30 +1122,30 @@ func (c *checker) fnResult(fn *types.Fn, sol map[string]*types.Type, qs []*types
 		inQ := false
 		for _, q := range fn.Params {
 			vs := map[string]bool{}
-			types.VarsIn(q, vs)
+			c.mt.VarsIn(q, vs)
 			inQ = inQ || vs[x]
 		}
 		a0, had := sol[x]
 		if inQ && had {
-			if ok, used := types.Fits(b, types.Subst(r, sol)); !ok || used {
+			if ok, used := c.mt.Fits(b, c.mt.Subst(r, sol)); !ok || used {
 				c.diags, c.sites = c.diags[:dl], c.sites[:sl]
 				gathered := map[string]*types.Type{}
-				bind(r, b, gathered)
+				c.bind(r, b, gathered)
 				if g, ok := gathered[x]; ok {
-					sol[x] = types.Join(a0, g)
+					sol[x] = c.mt.Join(a0, g)
 				}
 				for i, q := range fn.Params {
-					qs[i] = types.Subst(q, sol)
+					qs[i] = c.mt.Subst(q, sol)
 				}
 				b = check()
-				c.mustFitM(body, b, types.Subst(r, sol), "arg-mismatch", "body", c.callName(name))
+				c.mustFitM(body, b, c.mt.Subst(r, sol), "arg-mismatch", "body", c.callName(name))
 				return
 			}
 		}
 	}
-	bind(r, b, sol)
+	c.bind(r, b, sol)
 	// The body is always fitted (13.5 step 3).
-	c.mustFitM(body, b, types.Subst(r, sol), "arg-mismatch", "body", c.callName(name))
+	c.mustFitM(body, b, c.mt.Subst(r, sol), "arg-mismatch", "body", c.callName(name))
 }
 
 // narrowed is the narrowed type N of 13.8, or nil when the first parameter
@@ -1090,7 +1167,7 @@ func (c *checker) narrowed(l *syntax.Lambda, q *types.Type) *types.Type {
 		t = q
 	}
 	tf, _ := c.factsOf(l.Body)
-	return tf.apply(t, tf.covers(path{root: slot}), path{root: slot}) // F4 6.5
+	return tf.apply(c.mt, &c.memos, t, tf.covers(path{root: slot}), path{root: slot}) // F4 6.5
 }
 
 type formKind uint8
@@ -1109,8 +1186,8 @@ const (
 func (k formKind) strict() bool { return k == formAnnot || k == formAnnotArg }
 
 // fitsK is Fits, or for a strict kind surely fits (F4 6.2).
-func fitsK(t, want *types.Type, k formKind) bool {
-	ok, used := types.Fits(t, want)
+func (c *checker) fitsK(t, want *types.Type, k formKind) bool {
+	ok, used := c.mt.Fits(t, want)
 	return ok && !(used && k.strict())
 }
 
@@ -1118,7 +1195,7 @@ func fitsK(t, want *types.Type, k formKind) bool {
 // each place of failure. For the kinds of F16 3.3, a fit that used any is a
 // place of failure, with the template any.
 func (c *checker) fitForm(e syntax.Node, t, want *types.Type, k formKind) {
-	ok, used := types.Fits(t, want)
+	ok, used := c.mt.Fits(t, want)
 	if ok && !(used && k.strict()) {
 		if used {
 			c.dyn(e.Span())
@@ -1132,7 +1209,7 @@ func (c *checker) fitForm(e syntax.Node, t, want *types.Type, k formKind) {
 		code, tmpl := "arg-mismatch", "argument"
 		if k == formResult || k == formAnnot {
 			code, tmpl = "result-mismatch", "result"
-		} else if at != nil && at.HasNull() && !types.Nonnull(at).IsNever() && fitsK(types.Nonnull(at), w, k) {
+		} else if at != nil && at.HasNull() && !c.mt.Nonnull(at).IsNever() && c.fitsK(c.mt.Nonnull(at), w, k) {
 			c.m("", ty("type", at)).diag("maybe-null", sp)
 			return
 		}
@@ -1158,7 +1235,7 @@ func (c *checker) fitForm(e syntax.Node, t, want *types.Type, k formKind) {
 			for _, it := range e.Items {
 				if s, ok := it.(*syntax.Spread); ok {
 					st := tyOf(s)
-					if ok, used := types.Fits(st, types.List(el)); !ok || (used && k.strict()) {
+					if ok, used := c.mt.Fits(st, types.List(el)); !ok || (used && k.strict()) {
 						fail(s.Value.Span(), st, types.List(el), nil, "")
 					} else if used {
 						c.dyn(s.Value.Span())
@@ -1182,6 +1259,7 @@ func (c *checker) fitForm(e syntax.Node, t, want *types.Type, k formKind) {
 		}
 	case *syntax.Cond:
 		for {
+			c.mt.Tick()
 			c.fitForm(e.Then, tyOf(e.Then), want, k)
 			next, ok := e.Else.(*syntax.Cond)
 			if !ok {
@@ -1310,7 +1388,7 @@ func (c *checker) project(e *syntax.Each, cur *types.Type, rs syntax.Span, fs fa
 				} else {
 					c.m("", ty("type", el)).diag("maybe-null", recvSpan)
 				}
-				el = types.Nonnull(el)
+				el = c.mt.Nonnull(el)
 			}
 			if !el.IsAny() && !el.IsNever() && el.Kinds() != 1 {
 				c.m("receiver", ty("type", el)).diag("kind", recvSpan)
@@ -1347,7 +1425,7 @@ func (c *checker) project(e *syntax.Each, cur *types.Type, rs syntax.Span, fs fa
 				} else {
 					c.m("", ty("type", el)).diag("maybe-null", recvSpan)
 				}
-				el = types.Nonnull(el)
+				el = c.mt.Nonnull(el)
 			} else if next.Optional && el.IsAny() {
 				skippedElem = true
 			}

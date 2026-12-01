@@ -7,7 +7,7 @@ import type { Description, Diagnostic, Span } from "@deepnoodle/risor";
 import { TextIndex } from "./positions.ts";
 import type { CheckOptions, Completion, FormatResult, Hover, Problem, RunOptions, RunResult } from "./types.ts";
 
-import { DEFAULT_TIMEOUT_MS } from "./defaults.ts";
+import { DEFAULT_CHECK_TIMEOUT_MS, DEFAULT_TIMEOUT_MS } from "./defaults.ts";
 
 interface Held {
   description: Description | undefined;
@@ -50,7 +50,12 @@ function serviceProblem(code: string, message: string): Problem {
 export class Engine {
   private readonly held = new Map<number, Held>();
 
-  open(id: number, description: Description | undefined): void {
+  /**
+   * Open an environment. Every check in it, and the check of each run, has
+   * the deadline `checkTimeoutMs` (null for none): past it the check fails
+   * with the problem `check-limit`, and completion and hover give nothing.
+   */
+  open(id: number, description: Description | undefined, checkTimeoutMs: number | null = DEFAULT_CHECK_TIMEOUT_MS): void {
     let env: Env;
     if (description === undefined || description === null) env = createEnv();
     else {
@@ -66,6 +71,7 @@ export class Engine {
         if (typeof console !== "undefined") console.error(`@deepnoodle/risor-service: ${message}`);
       }
     }
+    if (checkTimeoutMs !== null) env = env.with({ limits: { checkDeadlineMs: checkTimeoutMs } });
     const fns = description && (Object.keys(description.functions ?? {}).length > 0 || Object.values(description.opaque ?? {}).some((m) => Object.keys(m).length > 0));
     const noRun = fns
       ? serviceProblem("host-functions", "This environment declares host functions, which run only on the host. Give the preview a `run` callback that runs the program on your server.")

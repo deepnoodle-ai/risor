@@ -18,13 +18,22 @@ import (
 // no fact's path starts with ends the walk. nil is no facts.
 type facts = *factList
 
+// factList is the head of a list of facts. Only the head holds the index:
+// the nodes of the list hold none, so a list made one fact at a time, as
+// the facts of a long chain of && are, does not keep the index of each
+// list on the way once nothing else holds that list.
 type factList struct {
-	f    fact
-	prev *factList
-	n    int    // the facts in the list
-	idx  *hnode // the index of the list, by root; set on its head
-	// nulls counts the paths with a null fact (F14 4.1), on the head too.
+	last *factNode // the newest fact
+	n    int       // the facts in the list
+	idx  *hnode    // the index of the list, by root
+	// nulls counts the paths with a null fact (F14 4.1).
 	nulls int
+}
+
+// factNode is one fact of a list, and the older ones.
+type factNode struct {
+	f    fact
+	prev *factNode
 }
 
 // pnode is the node of a path in the index: the facts about the path, and
@@ -56,9 +65,45 @@ type pathFacts struct {
 // A path read again under facts that add one test takes one step, not one
 // for each fact.
 type appFact struct {
-	f    fact
-	prev *appFact
-	memo map[applyKey]*types.Type
+	f     fact
+	prev  *appFact
+	depth int // the facts in the list from this one back, this one included
+	memo  map[applyKey]*types.Type
+	// next are the facts added after this one so far, the first maxNext
+	// of them, so that one fact added again after it is the same appFact,
+	// and its memos serve both: the reads of two lists of facts that are
+	// one list (two arms that test the same after the same tests) share
+	// what apply gives, as they share the types it gives.
+	next []*appFact
+}
+
+// maxNext is the most facts an appFact keeps as next.
+const maxNext = 4
+
+// PlainApplied turns the reuse of pushApplied off, for the test that
+// compares it with the plain rule: a new appFact for each fact added.
+var PlainApplied bool
+
+// pushApplied adds fact x to the list of facts that apply narrows by. A
+// fact already added after l is the same fact when it is one by each part,
+// its type the same type: then apply gives the same for both.
+func pushApplied(l *appFact, x fact) *appFact {
+	d := 1
+	if l != nil {
+		d = l.depth + 1
+		if !PlainApplied && x.unite == nil {
+			for _, n := range l.next {
+				if n.f.kind == x.kind && n.f.t == x.t && n.f.field == x.field && n.f.unite == nil && n.f.p.equal(x.p) {
+					return n
+				}
+			}
+		}
+	}
+	a := &appFact{f: x, prev: l, depth: d}
+	if l != nil && len(l.next) < maxNext && x.unite == nil && !PlainApplied {
+		l.next = append(l.next, a)
+	}
+	return a
 }
 
 type applyKey struct {
@@ -80,7 +125,10 @@ func (f facts) len() int {
 // slice gives the facts, oldest first.
 func (f facts) slice() []fact {
 	out := make([]fact, f.len())
-	for x, i := f, f.len()-1; x != nil; x, i = x.prev, i-1 {
+	if f == nil {
+		return out
+	}
+	for x, i := f.last, f.n-1; x != nil; x, i = x.prev, i-1 {
 		out[i] = x.f
 	}
 	return out
@@ -103,22 +151,21 @@ func push(f facts, fs []fact) facts {
 		return f
 	}
 	var idx *hnode
+	var cur *factNode
 	n, nulls := 0, 0
 	if f != nil {
-		idx, n, nulls = f.idx, f.n, f.nulls
+		cur, idx, n, nulls = f.last, f.idx, f.n, f.nulls
 	}
-	cur := f
 	for _, x := range fs {
 		n++
-		cur = &factList{f: x, prev: cur, n: n}
+		cur = &factNode{f: x, prev: cur}
 		var isNew bool
 		idx, isNew = indexFact(idx, x)
 		if isNew && x.kind == factNull {
 			nulls++
 		}
 	}
-	cur.idx, cur.nulls = idx, nulls
-	return cur
+	return &factList{last: cur, n: n, idx: idx, nulls: nulls}
 }
 
 // nullCount is the number of paths with a null fact.
@@ -161,11 +208,11 @@ func indexFact(idx *hnode, x fact) (*hnode, bool) {
 		}
 		e.null = true
 	case factConforms:
-		e.applied = &appFact{f: x, prev: e.applied}
+		e.applied = pushApplied(e.applied, x)
 		e.conforms++
 		e.lastConforms = e.applied
 	default: // factNotConforms
-		e.applied = &appFact{f: x, prev: e.applied}
+		e.applied = pushApplied(e.applied, x)
 	}
 	n := &leaf
 	for i := len(x.p.keys) - 1; i >= 0; i-- {
@@ -244,19 +291,86 @@ func (f facts) isNull(p path) bool {
 // nn is set. A test that passes the bound of pairs ends nothing (F17 12.5
 // item 10): a type does not surely fit, and in without an alternative or a
 // variant stays.
-func (f facts) apply(t *types.Type, nn bool, p path) *types.Type {
-	return f.at(p).apply(t, nn)
+func (f facts) apply(m *types.Meter, r *memoRing, t *types.Type, nn bool, p path) *types.Type {
+	return f.at(p).apply(m, r, t, nn)
+}
+
+// memoCap is the most memos of apply a check keeps in each of its two
+// queues. Each memo holds a type, and the types of a chain of tests that
+// each leave one variant fewer of a union are each as large as the union:
+// a check that keeps them all holds them all at once. A memo is only a
+// store of what apply gives, so the result of apply does not depend on
+// which are kept.
+//
+// The memos kept are of three sorts, so that one replay of a long list of
+// facts does not drop what a read of another path needs (two paths read in
+// turn, each under facts of its own, would each replay every fact):
+//
+//   - the result of each apply, the newest memoCap of them, which a read
+//     of the same path again, or under one more test, takes in one step;
+//   - the memos on the way, the newest memoCap of them;
+//   - the memo at each memoEvery-th fact of a list, up to memoPins of them,
+//     never dropped, so that a read whose result was dropped replays fewer
+//     than memoEvery facts, not the whole list.
+const (
+	memoCap   = 256
+	memoEvery = 64
+	memoPins  = 4096
+)
+
+// memoRing holds the memos of apply a check keeps. Each memo held is in one
+// queue once, as apply puts a memo only where there is none.
+type memoRing struct {
+	reads, steps memoQueue
+	pins         int
+}
+
+// memoQueue holds memos oldest first from next; one put past memoCap drops
+// the oldest.
+type memoQueue struct {
+	at   []memoAt
+	next int
+}
+
+type memoAt struct {
+	x   *appFact
+	key applyKey
+}
+
+// put adds the memo of x for key: read reports that it is the result of an
+// apply.
+func (r *memoRing) put(x *appFact, key applyKey, t *types.Type, read bool) {
+	if x.memo == nil {
+		x.memo = map[applyKey]*types.Type{}
+	}
+	x.memo[key] = t
+	if x.depth%memoEvery == 0 && r.pins < memoPins {
+		r.pins++
+		return
+	}
+	q := &r.steps
+	if read {
+		q = &r.reads
+	}
+	if len(q.at) < memoCap {
+		q.at = append(q.at, memoAt{x, key})
+		return
+	}
+	old := q.at[q.next]
+	delete(old.x.memo, old.key)
+	q.at[q.next] = memoAt{x, key}
+	q.next = (q.next + 1) % memoCap
 }
 
 // apply is facts.apply for the cursor's path.
-func (c cursor) apply(t *types.Type, nn bool) *types.Type {
+func (c cursor) apply(m *types.Meter, r *memoRing, t *types.Type, nn bool) *types.Type {
 	var last *appFact
 	if c.n != nil {
 		last = c.n.pf.applied
 	}
 	if last == nil {
 		if nn {
-			return types.Nonnull(t)
+			return m.Nonnull(t)
 		}
 		return t
 	}
@@ -266,6 +380,7 @@ func (c cursor) apply(t *types.Type, nn bool) *types.Type {
 	cur := t
 	found := false
 	for x := last; x != nil; x = x.prev {
+		m.Tick()
 		if r, ok := x.memo[key]; ok {
 			cur, found = r, true
 			break
@@ -273,31 +388,29 @@ func (c cursor) apply(t *types.Type, nn bool) *types.Type {
 		todo = append(todo, x)
 	}
 	if !found && nn {
-		cur = types.Nonnull(t)
+		cur = m.Nonnull(t)
 	}
 	for i := len(todo) - 1; i >= 0; i-- {
+		m.Tick()
 		x := todo[i]
 		q := x.f
 		if q.kind == factConforms {
-			if qt := q.typ(); !types.SurelyFitsFact(cur, qt) {
+			if qt := q.typ(); !m.SurelyFitsFact(cur, qt) {
 				cur = qt
 			}
 		} else {
-			cur = types.WithoutType(cur, q.typ())
+			cur = m.WithoutType(cur, q.typ())
 		}
 		if q.field {
 			cur = types.MarkTested(cur)
 		}
-		if x.memo == nil {
-			x.memo = map[applyKey]*types.Type{}
-		}
-		x.memo[key] = cur
+		r.put(x, key, cur, i == 0)
 	}
 	return cur
 }
 
 // hasSame reports whether f has a fact that is one fact with p (same).
-func (f facts) hasSame(p fact) bool {
+func (f facts) hasSame(m *types.Meter, p fact) bool {
 	e := f.entry(p.p)
 	if e == nil {
 		return false
@@ -309,7 +422,8 @@ func (f facts) hasSame(p fact) bool {
 		return e.null
 	}
 	for x := e.applied; x != nil; x = x.prev {
-		if p.same(x.f) {
+		m.Tick()
+		if p.same(m, x.f) {
 			return true
 		}
 	}
@@ -318,13 +432,14 @@ func (f facts) hasSame(p fact) bool {
 
 func union(a, b facts) facts { return a.with(b) }
 
-func intersect(a, b facts) facts {
+func intersect(m *types.Meter, a, b facts) facts {
 	if a == nil || b == nil {
 		return nil
 	}
 	var out []fact
 	for _, p := range a.slice() {
-		if b.hasSame(p) {
+		m.Tick()
+		if b.hasSame(m, p) {
 			out = append(out, p)
 		}
 	}
@@ -336,7 +451,7 @@ func intersect(a, b facts) facts {
 // where the left one stood (F4 6.4 item 4, F5 5.4). A Unite that passes the
 // bound of pairs gives no conforms fact about the path, and ends nothing
 // (F17 12.5 item 10).
-func orFacts(a, b facts) facts {
+func orFacts(m *types.Meter, a, b facts) facts {
 	one := func(fs facts, p path) (fact, bool) {
 		e := fs.entry(p)
 		if e == nil || e.conforms != 1 {
@@ -349,22 +464,23 @@ func orFacts(a, b facts) facts {
 	}
 	var out []fact
 	for _, p := range a.slice() {
+		m.Tick()
 		if p.kind == factConforms {
 			if _, ok := one(a, p.p); ok {
 				if q, ok := one(b, p.p); ok {
 					if p.plainType() && q.plainType() {
-						out = append(out, fact{p: p.p, kind: factConforms, unite: &lazyUnite{a: p, b: q}, field: p.field || q.field})
+						out = append(out, fact{p: p.p, kind: factConforms, unite: &lazyUnite{a: p, b: q, m: m}, field: p.field || q.field})
 						continue
 					}
 					var u *types.Type
-					if !types.Guard(func() { u = types.Unite(p.typ(), q.typ()) }) {
+					if !types.Guard(func() { u = m.Unite(p.typ(), q.typ()) }) {
 						out = append(out, fact{p: p.p, kind: factConforms, t: u, field: p.field || q.field}) // F5 5.4
 					}
 					continue
 				}
 			}
 		}
-		if b.hasSame(p) {
+		if b.hasSame(m, p) {
 			out = append(out, p)
 		}
 	}

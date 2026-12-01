@@ -10,6 +10,7 @@ import "github.com/deepnoodle-ai/risor/go/v3/internal/syntax"
 func (c *checker) isMember(v int) bool {
 	for _, f := range c.env.Facts {
 		for _, m := range f {
+			c.mt.Tick()
 			if m == v {
 				return true
 			}
@@ -70,6 +71,7 @@ func (c *checker) someNotNull(v int, fs facts) bool {
 		for i, f := range c.env.Facts {
 			seen := map[int]bool{}
 			for _, m := range f {
+				c.mt.Tick()
 				seen[m] = true
 			}
 			c.factSizes[i] = len(seen)
@@ -77,12 +79,14 @@ func (c *checker) someNotNull(v int, fs facts) bool {
 	}
 	nulls := fs.nullCount()
 	for i, f := range c.env.Facts {
+		c.mt.Tick() // before the filter, which may skip every fact
 		// The other members are the distinct members less v, when v is one.
 		if nulls < c.factSizes[i]-1 {
 			continue
 		}
 		has, all := false, true
 		for _, m := range f {
+			c.mt.Tick()
 			if m == v {
 				has = true
 				continue

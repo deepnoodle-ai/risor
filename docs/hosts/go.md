@@ -453,12 +453,67 @@ Limits are declared on the environment and enforced deterministically for every 
 | `Steps` | `1_000_000` | `risor.NoLimit` (off), `risor.ZeroLimit` (`0`) | `steps-exceeded` |
 | `Allocation` | `1_000_000` | `risor.NoLimit` (off), `risor.ZeroLimit` (`0`) | `allocation-exceeded` |
 | `Deadline` | `0` (off) | `time.Duration` measured from run start | `deadline-exceeded` |
+| `CheckDeadline` | off | `time.Duration` measured from the start of each check; `risor.NoLimit` (off), `risor.ZeroLimit` (`0`) | `check-limit`, phase `check` |
 | `Depth` | `200` | `1` to `400` (cannot be disabled) | `depth-exceeded` |
 | `SourceLimit` | `risor.MaxSource` (1,048,576 code points) | Option on `Parse`, `ParseTemplate`, `Format`, `Load`, `Complete`, `Hover` | `source-too-large` |
 
 All five runtime limit codes (`steps-exceeded`, `allocation-exceeded`, `deadline-exceeded`, `depth-exceeded`, `cancelled`) have class `limit` and **cannot be caught** by `try { ... } catch`.
 
 Use `prog.Measure(ctx, vars)` to inspect `risor.Usage{Steps, Allocated}` whether the run succeeds or fails.
+
+### The check deadline
+
+The run limits do not bound the check. A source inside every limit of the checker can still take seconds to check, so the check has a deadline of its own: `Limits.CheckDeadline`, measured from the start of each check made by `Check`, `Compile`, `Load`, `LoadValue`, `Complete` and `Hover` ([`spec/core/05-types.md`](../../spec/core/05-types.md) 20.8). It is off by default, and a run does not read it. `env.CheckContext(ctx, expr, opts...)` and `env.CompileContext(ctx, expr, opts...)` also take a cancellation signal; `Load` and `LoadValue` take theirs from their context. Past the deadline, or cancelled, the check fails with one diagnostic: `check-limit`, phase `check`, no span, and the message "the check passed its deadline" or "the host cancelled the check". `Complete` and `Hover` give their empty result. A host that checks text it did not write sets a check deadline.
+
+<!-- risor-verify: {"mode": "go", "expectStdout": "type=int\ndeadline=check-limit: the check passed its deadline\ncancelled=check-limit: the host cancelled the check\n"} -->
+```go
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"time"
+
+	risor "github.com/deepnoodle-ai/risor/go/v3"
+)
+
+func diag(err error) string {
+	var re *risor.Error
+	if errors.As(err, &re) && len(re.Diagnostics) == 1 && re.Diagnostics[0].Span == nil {
+		return re.Diagnostics[0].Code + ": " + re.Diagnostics[0].Message
+	}
+	return fmt.Sprint(err)
+}
+
+func main() {
+	env, err := risor.NewEnv(risor.Var("x", "int"), risor.Limits{CheckDeadline: 100 * time.Millisecond})
+	if err != nil {
+		log.Fatal(err)
+	}
+	expr, err := risor.Parse("x + 1")
+	if err != nil {
+		log.Fatal(err)
+	}
+	res, err := env.Check(expr)
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Printf("type=%s\n", res.Type)
+
+	// A deadline of zero fails every check.
+	zero, _ := env.With(risor.Limits{CheckDeadline: risor.ZeroLimit})
+	_, err = zero.Compile(expr)
+	fmt.Printf("deadline=%s\n", diag(err))
+
+	// A request whose client went away cancels its compile.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err = env.CompileContext(ctx, expr)
+	fmt.Printf("cancelled=%s\n", diag(err))
+}
+```
 
 ### Values that leave a run
 

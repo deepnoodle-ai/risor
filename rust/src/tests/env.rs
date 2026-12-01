@@ -340,3 +340,38 @@ fn what_a_child_inherits_keeps_the_parents_named_types() {
         assert!(text.contains(want), "{want} in {text}");
     }
 }
+
+/// `05-types.md` 20.7 with R422: an opaque type's name adds its size as a
+/// string, its weight divided by 64. `R15`, fifteen doublings of a record
+/// over the name, has size 4 · 2^15 - 1 = 131,071 when the name weighs 128
+/// and 98,303 when it weighs 127: `bad-type` in the environment and
+/// `check-limit` in a program for the first alone.
+#[test]
+fn an_opaque_name_counts_its_text_in_the_size_of_a_type() {
+    use crate::check::ty::Ty;
+    let name = |w: usize| format!("O{}", "p".repeat(w - 1));
+    assert_eq!(Ty::opaque(&name(63)).size(), 1);
+    assert_eq!(Ty::opaque(&name(64)).size(), 2);
+    assert_eq!(Ty::opaque(&name(128)).size(), 3);
+    for (w, over) in [(127, false), (128, true)] {
+        let n = name(w);
+        let mut b = Env::builder().opaque(&n).named_type("R0", &n);
+        let mut src = format!("type P0 = {n};\n");
+        for i in 1..=15 {
+            let t = format!("{{a: R{0}, b: R{0}}}", i - 1);
+            b = b.named_type(&format!("R{i}"), &t);
+            src.push_str(&format!("type P{i} = {{a: P{0}, b: P{0}}};\n", i - 1));
+        }
+        match b.build() {
+            Ok(_) => assert!(!over, "weight {w}: the environment builds"),
+            Err(e) => {
+                assert!(over, "weight {w}: {:?}", e.diagnostics);
+                assert!(e.diagnostics.iter().all(|d| d.code == "bad-type"));
+            }
+        }
+        let env = Env::builder().opaque(&n).build().unwrap();
+        let codes = check_codes(&env, &(src + "1"));
+        assert_eq!(codes.is_empty(), !over, "weight {w}: {codes:?}");
+        assert!(codes.iter().all(|c| *c == "check-limit"), "{codes:?}");
+    }
+}

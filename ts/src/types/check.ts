@@ -19,12 +19,14 @@ import { higherOrder, typedLambda } from "../eval/static.ts";
 import type { SigNode, TypeNode } from "./typetext.ts";
 import {
   ANY, BOOL, FLOAT, INT, NEVER, NULL, STRING, alternatives, depth, falsyPart, finiteValues, fits, fromNode, hasNull,
-  hasOpaque, isAny, isNever, join, joinAll, kindCount, lit, listOf, merge, mergeInto, nonnull, overlap, record, recordValues,
+  hasOpaque, isAny, isNever, join, joinAll, kindCount, lit, listOf, merge, mergeInto, nonnull, overlap, record, recordValues, recordValuesWithin,
   truthyPart, withNull, mapOf, opaque, hasAny, typeSize, SIZE_LIMIT, TypeAcc, surelyFits, disjoint, without, printType, unite, hitVariants, allVariants, variantsType, tagSetOf,
   unfold, PairLimit, refType, pastBound, printCut, PrintKeys,
 } from "./type.ts";
 import type { Alts, Field, Fit, Rec, Type, Union } from "./type.ts";
 import { CATALOG } from "../generated/messages.ts";
+import { CheckStop, tick, tickNode, ticks } from "./budget.ts";
+import type { StopTemplate } from "./budget.ts";
 
 /** A signature the checker calls (13.1). */
 export interface CheckSig {
@@ -73,21 +75,24 @@ export interface CheckResult {
   sites: Site[];
   diagnostics: Diagnostic[];
   /** Spans of nodes at a `dynamic` site, for the class of a run failure (18.3). */
-  dynamicSpans: Set<string>;
+  dynamicSpans: Set<SpanKey>;
   /** Spans of the nodes that hold a `host` site (18.3, 18.5: `function-error`). */
-  hostSpans: Set<string>;
+  hostSpans: Set<SpanKey>;
   /** Spans of the nodes that hold a `value` site (f04 6.6: a failed `as`). */
-  valueSpans: Set<string>;
+  valueSpans: Set<SpanKey>;
   /** Package F12: the type of each node checked, and of each slot, for assist (f12 3). */
   types: ReadonlyMap<object, Type>;
   slotTypes: readonly (Type | undefined)[];
   /** Package F16 slice D2: the checked result type of each entry point, by name (f16 12.6). */
   entryTypes: ReadonlyMap<string, Type>;
+  /** 05 20.8: the check passed its deadline or was cancelled; its one diagnostic says which. */
+  stopped?: StopTemplate;
 }
 
 export type Expected = { kind: "none" } | { kind: "type"; type: Type } | { kind: "condition" };
 
-const SEP = "\u0000";
+/** The key of a member path of one step or more starts with PATH_ID (Checker.childPath). */
+const PATH_ID = "\u0004";
 /**
  * Facts are keys: a path (the presence fact {p}) or, with package F4, a fact
  * of `is` (f04 6.4): TYPE_FACT, `=` or `!`, the path, TYPE_SEP, and the type's
@@ -158,6 +163,7 @@ class KeySet implements Iterable<string> {
     let fresh: string[] | null = null;
     let set: Set<string> | null = null;
     for (const k of list) {
+      tick();
       if ((set !== null ? set.has(k) : fresh !== null && fresh.includes(k)) || this.has(k)) continue;
       if (fresh === null) fresh = [];
       fresh.push(k);
@@ -173,6 +179,7 @@ class KeySet implements Iterable<string> {
       const b = layers.pop()!;
       const a = layers.pop()!;
       const ks = [...a.keys, ...b.keys];
+      ticks(ks.length);
       layers.push({ keys: ks, set: ks.length < SMALL ? null : new Set(ks) });
     }
     return new KeySet(layers, this.size + fresh.length, this, fresh);
@@ -182,7 +189,10 @@ class KeySet implements Iterable<string> {
   intersect(b: KeySet): KeySet {
     if (this.size === 0 || b.size === 0) return KeySet.EMPTY;
     const kept: string[] = [];
-    for (const k of this) if (b.has(k)) kept.push(k);
+    for (const k of this) {
+      tick();
+      if (b.has(k)) kept.push(k);
+    }
     return kept.length === this.size ? this : KeySet.of(kept);
   }
 }
@@ -196,8 +206,61 @@ const NO_FACTS: Facts = KeySet.EMPTY;
 type TF = { t: KeySet; f: KeySet };
 const NO_TF: TF = { t: KeySet.EMPTY, f: KeySet.EMPTY };
 
-export function spanKey(s: Span): string {
-  return `${s.start}:${s.end}`;
+/**
+ * The type of each node at its first check: the type the node has last, or
+ * the first of another when it was checked again (f12 3.12). Its order is the
+ * order of the first checks, as `types` keeps a key where it was first set.
+ */
+class FirstTypes implements ReadonlyMap<object, Type> {
+  private readonly last: ReadonlyMap<object, Type>;
+  private readonly first: ReadonlyMap<object, Type>;
+  constructor(last: ReadonlyMap<object, Type>, first: ReadonlyMap<object, Type>) {
+    this.last = last;
+    this.first = first;
+  }
+  get size(): number {
+    return this.last.size;
+  }
+  get(e: object): Type | undefined {
+    return this.first.get(e) ?? this.last.get(e);
+  }
+  has(e: object): boolean {
+    return this.last.has(e);
+  }
+  *entries(): MapIterator<[object, Type]> {
+    for (const [e, t] of this.last) yield [e, this.first.get(e) ?? t];
+  }
+  keys(): MapIterator<object> {
+    return this.last.keys();
+  }
+  *values(): MapIterator<Type> {
+    for (const [, t] of this.entries()) yield t;
+  }
+  [Symbol.iterator](): MapIterator<[object, Type]> {
+    return this.entries();
+  }
+  forEach(f: (t: Type, e: object, m: ReadonlyMap<object, Type>) => void, self?: unknown): void {
+    for (const [e, t] of this.entries()) f.call(self, t, e, this);
+  }
+}
+
+/** A span as one value, equal for equal spans (spanKey). */
+export type SpanKey = number | string;
+
+const SPAN_PACK = 67_108_864;
+
+/**
+ * A span as one value: two spans have one key when their starts and ends are
+ * equal. Offsets of a parsed source are at most 1,048,576 (01 2.1 item 4; the
+ * source limit cannot be raised, 03 3.6.1), but a host may compile a tree it
+ * built, with any offsets. Offsets from 0 to 2^26 - 1 are packed into one
+ * number, exactly, since 2^52 is below 2^53; any other span has a text key.
+ */
+export function spanKey(s: Span): SpanKey {
+  const { start, end } = s;
+  return start >= 0 && start < SPAN_PACK && end >= 0 && end < SPAN_PACK && Number.isInteger(start) && Number.isInteger(end)
+    ? start * SPAN_PACK + end
+    : `${start}:${end}`;
 }
 
 /** The type of the error value (14.2). */
@@ -241,6 +304,9 @@ interface SiteRec {
   owners: Span[];
 }
 
+/** The owners of a site record once they are in the spans of the check's result. */
+const NO_OWNERS: Span[] = [];
+
 interface Mark {
   d: number;
   s: number;
@@ -267,8 +333,18 @@ export function check(program: A.Program, res: Resolution, env: CheckEnv, expect
   const c = new Checker(res, env, sourceLength ?? source?.length ?? Infinity);
   let t: Type;
   try {
+    // 05 20.8 item 5: the first test is made before any node, so a deadline of zero fails every check.
+    tick();
     t = c.program(program, expected, entryExpected);
+    // The result is made inside the stop's bounds, each loop tested, and the last test is made after it: a
+    // stop that comes while it is made still fails the check (05 20.8 item 4).
+    return finish(c, t, staticDiags, source);
   } catch (e) {
+    if (e instanceof CheckStop) {
+      // 05 20.8 item 4: the check ends; its diagnostics are this one alone, with no span.
+      const d: Diagnostic = { phase: "check", code: "check-limit", message: catalogMessage("check-limit", e.template, {}) };
+      return { type: NEVER, sites: [], diagnostics: [d], dynamicSpans: new Set(), hostSpans: new Set(), valueSpans: new Set(), types: c.typesOf(), slotTypes: c.slotTypesOf(), entryTypes: c.entryTypesOf(), stopped: e.template };
+    }
     let span: Span;
     let template: string;
     if (e instanceof PairLimit) {
@@ -284,9 +360,15 @@ export function check(program: A.Program, res: Resolution, env: CheckEnv, expect
     diags.sort((a, b) => a.span!.start - b.span!.start || a.span!.end - b.span!.end || cmp(a.code, b.code));
     return { type: NEVER, sites: [], diagnostics: diags, dynamicSpans: new Set(), hostSpans: new Set(), valueSpans: new Set(), types: c.typesOf(), slotTypes: c.slotTypesOf(), entryTypes: c.entryTypesOf() };
   }
+}
+
+/** The result of a check that ended: its diagnostics and sites, each listed once, in order. */
+function finish(c: Checker, t: Type, staticDiags: Diagnostic[], source: Source | undefined): CheckResult {
   const diags: Diagnostic[] = [...staticDiags];
+  ticks(staticDiags.length);
   const seen = new Set(staticDiags.map((d) => `${d.code}:${d.span!.start}:${d.span!.end}`));
   for (const d of c.diags) {
+    tick();
     const k = `${d.code}:${d.span.start}:${d.span.end}`;
     if (seen.has(k)) continue;
     seen.add(k);
@@ -294,29 +376,41 @@ export function check(program: A.Program, res: Resolution, env: CheckEnv, expect
     if (d.class !== undefined) out.class = d.class;
     diags.push(out);
   }
+  ticks(diags.length);
   diags.sort((a, b) => a.span!.start - b.span!.start || a.span!.end - b.span!.end || cmp(a.code, b.code));
-  const siteSeen = new Set<string>();
+  // The sites seen, by class: a site of a class at a span is listed once.
+  const siteSeen = new Map<string, Set<SpanKey>>();
   const sites: Site[] = [];
-  const dynamicSpans = new Set<string>();
-  const hostSpans = new Set<string>();
-  const valueSpans = new Set<string>();
+  const dynamicSpans = new Set<SpanKey>();
+  const hostSpans = new Set<SpanKey>();
+  const valueSpans = new Set<SpanKey>();
   for (const s of c.sites) {
+    tick();
+    const k = spanKey(s.span);
     if (s.class === "dynamic") {
-      dynamicSpans.add(spanKey(s.span));
+      dynamicSpans.add(k);
       for (const o of s.owners) dynamicSpans.add(spanKey(o));
     }
-    if (s.class === "host") hostSpans.add(spanKey(s.span));
-    if (s.class === "value") valueSpans.add(spanKey(s.span));
-    const k = `${s.class}:${s.span.start}:${s.span.end}`;
-    if (siteSeen.has(k)) continue;
-    siteSeen.add(k);
-    sites.push({ class: s.class, span: s.span });
+    if (s.class === "host") hostSpans.add(k);
+    if (s.class === "value") valueSpans.add(k);
+    let seen = siteSeen.get(s.class);
+    if (seen === undefined) siteSeen.set(s.class, (seen = new Set()));
+    if (seen.has(k)) continue;
+    seen.add(k);
+    // The checker's own record, which no one else holds, is the site: a long chain has a site at each step.
+    s.owners = NO_OWNERS;
+    sites.push(s);
   }
+  ticks(sites.length);
   sites.sort((a, b) => a.span.start - b.span.start || a.span.end - b.span.end || cmp(a.class, b.class));
   // A callback's result is at a `dynamic` site on the lambda's body (18.3).
-  const extra: string[] = [];
-  for (const { body, call } of c.callbacks) if (dynamicSpans.has(spanKey(body))) extra.push(spanKey(call));
+  const extra: SpanKey[] = [];
+  for (const { body, call } of c.callbacks) {
+    tick();
+    if (dynamicSpans.has(spanKey(body))) extra.push(spanKey(call));
+  }
   for (const k of extra) dynamicSpans.add(k);
+  tickNode();
   return { type: t, sites, diagnostics: diags, dynamicSpans, hostSpans, valueSpans, types: c.typesOf(), slotTypes: c.slotTypesOf(), entryTypes: c.entryTypesOf() };
 }
 
@@ -396,17 +490,21 @@ class Checker {
   private readonly res: Resolution;
   private readonly env: CheckEnv;
   private readonly slotTypes: Type[] = [];
+  /** The type of a string literal, by its string. */
+  private readonly litTypes = new Map<string, Type>();
 
   /** Package F12: the type of each node at the first check that reached it (f12 3.12, 3.13). */
   typesOf(): ReadonlyMap<object, Type> {
-    return this.firstTypes;
+    return new FirstTypes(this.types, this.firstTypes);
   }
 
+  /** The type a node had at its first check, for a node checked again to another type; else `types` has it. */
   private readonly firstTypes = new Map<object, Type>();
 
   private setType(e: object, t: Type): void {
+    const was = this.types.get(e);
+    if (was !== undefined && was !== t && !this.firstTypes.has(e)) this.firstTypes.set(e, was);
     this.types.set(e, t);
-    if (!this.firstTypes.has(e)) this.firstTypes.set(e, t);
   }
 
   /** Package F12: the type each slot got at the first check that bound it (f12 3.12). */
@@ -510,7 +608,8 @@ class Checker {
       this.diag("may-fail", span, cls, template, { name: this.siteName ?? "" });
       return false;
     }
-    this.sites.push({ class: cls, span: sp(span), owners: owners.map(sp) });
+    // The spans are the nodes' own, which nothing changes; `owners` is this call's own array.
+    this.sites.push({ class: cls, span, owners });
     return false;
   }
 
@@ -535,6 +634,59 @@ class Checker {
 
   // ---- paths and facts (10.3 to 10.5) ---------------------------------------
 
+  /**
+   * The key of a member path of at least one step: PATH_ID and a number, one
+   * for each path, made by the path it extends and its last key. A key that
+   * held the whole path would make each step of a chain of n steps read and
+   * hash a key of length n, n² in all.
+   */
+  private childPath(parent: string, key: string): string {
+    const k = parent + PATH_ID + key;
+    let c = this.pathKids.get(k);
+    if (c === undefined) {
+      c = PATH_ID + (this.pathUp.size + 1).toString(36);
+      this.pathKids.set(k, c);
+      this.pathUp.set(c, parent);
+      this.pathRoot.set(c, this.pathRoot.get(parent) ?? parent);
+    }
+    return c;
+  }
+
+  /**
+   * The key of a path made already, or null. A fact names only paths made
+   * before it, so a path not made yet has no fact, and no path it starts has.
+   */
+  private madePath(parent: string, key: string): string | null {
+    return this.pathKids.get(parent + PATH_ID + key) ?? null;
+  }
+
+  /** Each path of a step, by the key of the path it extends, PATH_ID and its last key. */
+  private readonly pathKids = new Map<string, string>();
+  /** The path that a path of a step extends. */
+  private readonly pathUp = new Map<string, string>();
+  /** The variable or slot a path of a step starts from: its key. */
+  private readonly pathRoot = new Map<string, string>();
+
+  /** Each key with the prefixes of the paths among them (10.3): a fact about a path is a fact about each path it extends. */
+  private expandFacts(keys: Iterable<string>): string[] {
+    const out: string[] = [];
+    for (const k of keys) {
+      tick();
+      if (!k.startsWith(PATH_ID)) {
+        out.push(k);
+        continue;
+      }
+      const up: string[] = [];
+      for (let p: string | undefined = this.pathUp.get(k); p !== undefined; p = this.pathUp.get(p)) {
+        tick();
+        up.push(p);
+      }
+      for (let i = up.length - 1; i >= 0; i--) out.push(up[i]);
+      out.push(k);
+    }
+    return out;
+  }
+
   private pathOf(e: A.Expr): string | null {
     let steps: string[] = [];
     let x: A.Expr = e;
@@ -553,7 +705,12 @@ class Checker {
     if (r === undefined || r.k === "lambda" || r.k === "fn") return null;
     const root = r.k === "slot" ? `s${r.slot}` : `v${r.name}`;
     steps = steps.reverse();
-    return [root, ...steps].join(SEP);
+    let p = root;
+    for (const s of steps) {
+      tick();
+      p = this.childPath(p, s);
+    }
+    return p;
   }
 
   /**
@@ -564,13 +721,14 @@ class Checker {
    * are added one operand at a time, not again at each operand.
    */
   private withFacts(f: Facts, keys: KeySet | readonly string[]): Facts {
-    if (Array.isArray(keys)) return keys.length === 0 ? f : f.add(expandFacts(keys));
+    if (Array.isArray(keys)) return keys.length === 0 ? f : f.add(this.expandFacts(keys));
     const ks = keys as KeySet;
     if (ks.size === 0) return f;
     const chain: KeySet[] = [];
     let l: KeySet | null = ks;
     let out: Facts | undefined;
     while (l !== null && l.size > 0) {
+      tick();
       if (l.withOf === f) {
         out = l.withOut;
         break;
@@ -580,8 +738,9 @@ class Checker {
     }
     let cur = out ?? f;
     for (let i = chain.length - 1; i >= 0; i--) {
+      tick();
       const c = chain[i];
-      cur = cur.add(expandFacts(c.base === null ? [...c] : c.delta));
+      cur = cur.add(this.expandFacts(c.base === null ? [...c] : c.delta));
       c.withOf = f;
       c.withOut = cur;
     }
@@ -590,6 +749,7 @@ class Checker {
 
   /** T(c) and F(c) (10.5), as path keys. */
   private facts(e: A.Expr): TF {
+    tick();
     const memo = this.factsMemo.get(e);
     if (memo !== undefined) return memo;
     const vol = this.volatile;
@@ -633,6 +793,7 @@ class Checker {
         const spine: A.Binary[] = [];
         let x: A.Expr = e;
         while (x.kind === "Binary" && (x.op === "&&" || x.op === "||") && !this.factsMemo.has(x)) {
+          tick();
           spine.push(x);
           x = x.x;
         }
@@ -728,6 +889,7 @@ class Checker {
     const conforms = (xs: KeySet) => {
       const by = new Map<string, string[]>();
       for (const x of xs) {
+        tick();
         const tf = this.factTypes.get(x);
         if (tf === undefined || tf.kind !== "=") continue;
         if (!by.has(tf.path)) by.set(tf.path, []);
@@ -739,6 +901,7 @@ class Checker {
     const cb = conforms(b);
     const out: string[] = [];
     for (const x of a) {
+      tick();
       const tf = this.factTypes.get(x);
       if (tf !== undefined && tf.kind === "=") {
         const as = ca.get(tf.path)!;
@@ -766,6 +929,7 @@ class Checker {
   private applyTypeFacts(t: Type, path: string, f: Facts): Type {
     if (this.factTypes.size === 0) return t;
     for (const layer of f.layers) {
+      tick();
       const ks = this.layerFacts(layer).get(path);
       if (ks === undefined) continue;
       if (layer.memoEpoch !== this.factEpoch) {
@@ -779,7 +943,10 @@ class Checker {
         continue;
       }
       const t0 = t;
-      for (const k of ks) t = this.applyFact(t, k);
+      for (const k of ks) {
+        tick();
+        t = this.applyFact(t, k);
+      }
       if (layer.memo === undefined) layer.memo = new Map();
       if (m === undefined) layer.memo.set(path, (m = new WeakMap()));
       m.set(t0, t);
@@ -793,6 +960,7 @@ class Checker {
     if (by === undefined) {
       by = new Map();
       for (const k of layer.keys) {
+        tick();
         if (!k.startsWith(TYPE_FACT)) continue;
         const tf = this.factTypes.get(k);
         if (tf === undefined) continue;
@@ -869,6 +1037,7 @@ class Checker {
 
   /** A const line; a computation past the bound in what it does after its value is checked is on the value (f17 12.5 item 7). */
   private constLine(c: A.Const, f: Facts): Facts {
+    tick();
     return at(c.value.span, () => this.constLine0(c, f));
   }
 
@@ -1043,6 +1212,8 @@ class Checker {
   // ---- expressions ------------------------------------------------------------
 
   synth(e: A.Expr, f: Facts): Type {
+    // 05 20.8 item 3: the deadline and the signal are tested at each node.
+    tickNode();
     // f17 12.5 item 7: a computation past the bound is on the innermost node whose check is in progress.
     const t = at(e.span, () => this.synth0(e, f));
     this.setType(e, t);
@@ -1053,8 +1224,12 @@ class Checker {
     switch (e.kind) {
       case "Number":
         return Number.isSafeInteger(e.value) ? INT : FLOAT;
-      case "String":
-        return lit(e.value);
+      case "String": {
+        // Types are values, so the literals of one string share one type.
+        let t = this.litTypes.get(e.value);
+        if (t === undefined) this.litTypes.set(e.value, (t = lit(e.value)));
+        return t;
+      }
       case "Bool":
         return BOOL;
       case "Null":
@@ -1068,6 +1243,7 @@ class Checker {
         return this.ident(e, f);
       case "Template":
         for (const part of e.parts) {
+          tick();
           if (typeof part === "string") continue;
           this.rendered(part, this.synth(part, f), [e.span]);
         }
@@ -1199,7 +1375,11 @@ class Checker {
     // it. Without this each entry copies the fields before it, and the work is the square of the count.
     // Merge gives a map of its own, which takes the place of `own`.
     let own: Map<string, Field> = r.fields as Map<string, Field>;
+    // The keys of `own` set since the last Merge with `any` (null: every key). Each other field is what that
+    // Merge made, `any` with its mark kept, and a Merge with `any` again leaves it as it is.
+    let fresh: string[] | null = [];
     for (const en of e.entries) {
+      tick();
       if (en.kind === "Spread") {
         let t = this.synth(en.value, f);
         if (hasNull(t)) {
@@ -1209,16 +1389,23 @@ class Checker {
         const u = unfold(t);
         if (isAny(u)) {
           if (!this.site("dynamic", en.value.span, en.span)) {
-            r = merge(r, ANY);
-            own = r.fields as Map<string, Field>;
+            // merge(r, any) (4.3), written into `own`: each field any, its mark kept, in its place; the rest any.
+            const ks = fresh ?? [...own.keys()];
+            ticks(ks.length);
+            for (const k of ks) own.set(k, { type: ANY, optional: own.get(k)!.optional });
+            fresh = [];
+            r = { fields: own, rest: ANY };
           }
         } else if (isNever(u)) {
           // nothing
         } else if (kindCount(u) === 1 && u.map) {
-          if (isNever(u.map.rest)) r = { fields: own, rest: mergeInto(own, r.rest, u.map) };
-          else {
+          if (isNever(u.map.rest)) {
+            r = { fields: own, rest: mergeInto(own, r.rest, u.map) };
+            if (fresh !== null) for (const k of u.map.fields.keys()) fresh.push(k);
+          } else {
             r = merge(r, u.map);
             own = r.fields as Map<string, Field>;
+            fresh = null;
           }
         } else this.kind(en.value.span, "spread-map", { type: t });
         continue;
@@ -1235,11 +1422,13 @@ class Checker {
         else if (fit === 2) this.site("dynamic", en.key.expr.span, en.span);
         r = merge(r, { fields: new Map(), rest: v });
         own = r.fields as Map<string, Field>;
+        fresh = null;
         continue;
       }
       const key = en.key.kind === "word" ? en.key.text : en.key.value;
       const v = this.synth(en.value, f);
       own.set(key, { type: v, optional: false });
+      fresh?.push(key);
     }
     return this.sizeLimit(this.depthLimit({ map: r }, e.span), e.span);
   }
@@ -1273,11 +1462,13 @@ class Checker {
     const spine: (A.Binary | A.As)[] = [];
     let x: A.Expr = e;
     while (x.kind === "Binary" || x.kind === "As") {
+      tick();
       spine.push(x);
       x = x.x;
     }
     let t = this.synth(x, f);
     for (let i = spine.length - 1; i >= 0; i--) {
+      tickNode();
       const n = spine[i];
       const a = t;
       t = at(n.span, () => (n.kind === "As" ? this.asOp(n, a) : this.binaryOp(n, a, f)));
@@ -1450,6 +1641,7 @@ class Checker {
     let acc = new TypeAcc();
     acc.add(this.synth(c, facts));
     for (let k = conds.length - 1; k >= 0; k--) {
+      tickNode();
       // `c ? a : b` is Join(A, B) (11.1): the branch is the left operand.
       // A computation past the bound is on the innermost Cond whose Join it is (f17 12.5 item 7).
       at(conds[k].span, () => acc.add(thens[k], true));
@@ -1486,6 +1678,7 @@ class Checker {
     let pt: Type | undefined = fp === null ? undefined : this.types.get(fp.pNode);
     if (fp === null || pt === undefined || !this.fieldFactsHold(pt, fp.p)) pt = undefined;
     for (const arm of e.arms) {
+      tick();
       // Package F17 (f17 4.2, 4.3): a guarded arm covers nothing and gives later arms nothing.
       const plain = arm.guard === null;
       let listsNull = false;
@@ -1595,6 +1788,7 @@ class Checker {
         const steps: A.Expr[] = [];
         let x: A.Expr = node.kind === "OptChain" ? node.x : node;
         for (;;) {
+          tick();
           if (x.kind === "Member" && this.res.constants.has(x)) break; // the read of a constant (f06 10 item 2)
           if (x.kind === "Member" || x.kind === "Index") {
             steps.push(x);
@@ -1640,6 +1834,7 @@ class Checker {
       let path: string | null = x.kind === "Ident" ? this.pathOf(x) : null;
       let recvSpan: Span = x.span;
       for (const s of fr.steps) {
+        tickNode();
         const optional = (s as A.Member | A.Index | A.MethodCall).optional;
         if (hasNull(cur)) {
           if (optional) skipped = true;
@@ -1652,11 +1847,15 @@ class Checker {
         }
         // The field this step reads, when the step is a field read.
         const key = s.kind === "Member" ? s.name : s.kind === "Index" && s.index.kind === "String" ? s.index.value : null;
-        const nextPath = path !== null && key !== null ? path + SEP + key : null;
+        const nextPath = path !== null && key !== null ? this.madePath(path, key) : null;
         const present = nextPath !== null && f.has(nextPath);
-        const c0 = cur;
-        const rs = recvSpan;
-        cur = at(s.span, () => this.step(s, c0, rs, f, present));
+        // As `at` does, with no closure made at each step of a long chain.
+        try {
+          cur = this.step(s, cur, recvSpan, f, present);
+        } catch (e) {
+          if (e instanceof PairLimit && e.span === undefined) e.span = { start: s.span.start, end: s.span.end };
+          throw e;
+        }
         if (nextPath !== null && f.has(nextPath)) cur = nonnull(cur);
         if (nextPath !== null) cur = this.applyTypeFacts(cur, nextPath, f);
         path = nextPath;
@@ -1721,6 +1920,7 @@ class Checker {
       cur = elem;
       let recvSpan = p.starSpan;
       for (const s of p.reads) {
+        tickNode();
         if (s.kind === "Each") {
           if (isNever(cur) && !failed) {
             // A later star on never: its elements are never, nothing is reported.
@@ -1803,8 +2003,10 @@ class Checker {
         const r = cur.map;
         // 9.2: a key that is not a string is `kind` on the index only.
         if (fits(k, STRING) === 0 && !isNever(k)) return NEVER;
-        const v = recordValues(r);
-        if (optional) return withNull(v);
+        // 05 20.7: V is tested at the Index; over the limit the read is `never`, and its other diagnostics stand.
+        const within = recordValuesWithin(r);
+        const v = within ?? this.sizeFail(s.span);
+        if (optional) return within === null ? NEVER : withNull(v);
         // As for a field read, a rest that is a reference to `any` is `any` (f17 12.5).
         if (isAny(unfold(r.rest))) this.site("dynamic", recvSpan, s.span);
         else this.say("maybe-absent", s.index.span, "index", { type: printCut(whole) });
@@ -2147,7 +2349,7 @@ class Checker {
     const root = `s${slot}`;
     const t = this.facts(la.lambda.body).t;
     let has = false;
-    for (const k of t) if (k === root || k.startsWith(root + SEP)) {
+    for (const k of t) if (k === root || this.pathRoot.get(k) === root) {
       has = true;
       break;
     }
@@ -2209,6 +2411,8 @@ class Checker {
 
   /** e must fit T through its form (15.1). */
   private fitForm(e: A.Expr, want: Type, code: (place: Type, want: Type) => string, span?: Span, owners: Span[] = [], given?: Type): void {
+    // 05 20.8 item 3: a node fitted to what is wanted is a node checked.
+    tickNode();
     const place = span ?? e.span;
     const t = given ?? this.types.get(e) ?? NEVER;
     const fit = fits(t, want);
@@ -2264,6 +2468,7 @@ class Checker {
     type Contributor = { span: Span; type: Type; sure: boolean };
     const cs: Contributor[] = [];
     for (const en of e.entries) {
+      tick();
       if (en.kind === "Entry") {
         const key = en.key.kind === "word" ? en.key.text : (en.key as { value: string }).value;
         if (key !== tag) continue;
@@ -2280,6 +2485,7 @@ class Checker {
     }
     let first = -1;
     for (let i = cs.length - 1; i >= 0; i--) {
+      tick();
       if (cs[i].sure) {
         first = i;
         break;
@@ -2292,10 +2498,20 @@ class Checker {
     const contributors = cs.slice(first);
     const j = joinAll(contributors.map((c) => c.type));
     const v = !isAny(j) && j.str !== undefined && j.str !== "string" && kindCount(j) === 1
-      ? u.variants.find((x) => [...(j.str as ReadonlySet<string>)].every((y) => tagSetOf(x, tag).has(y)))
+      ? u.variants.find((x) => {
+        const set = tagSetOf(x, tag);
+        ticks(1 + (j.str as ReadonlySet<string>).size);
+        return [...(j.str as ReadonlySet<string>)].every((y) => set.has(y));
+      })
       : undefined;
     if (v === undefined) {
-      const tagType: Alts = { str: new Set(u.variants.flatMap((x) => [...tagSetOf(x, tag)])) };
+      const tagType: Alts = {
+        str: new Set(u.variants.flatMap((x) => {
+          const set = tagSetOf(x, tag);
+          ticks(1 + set.size);
+          return [...set];
+        })),
+      };
       for (const c of contributors) this.fitFail(code(c.type, tagType), c.span, c.type, tagType);
       return;
     }
@@ -2306,6 +2522,7 @@ class Checker {
   private fitMap(e: A.MapLit, t: Type, want: Type, r: Rec, code: (place: Type, want: Type) => string, place: Span, owners: Span[]): void {
     type Item = { written: A.Entry; key: string } | { spread: A.Spread; m: Rec | "any" | null };
     const items: Item[] = e.entries.map((en): Item => {
+      tick();
       if (en.kind === "Entry") return { written: en, key: en.key.kind === "word" ? en.key.text : (en.key as { value: string }).value };
       const m = unfold(nonnull(this.types.get(en.value) ?? NEVER));
       if (isAny(m)) return { spread: en, m: "any" };
@@ -2321,23 +2538,94 @@ class Checker {
       if (fl !== undefined) return { sure: !fl.optional, type: fl.type };
       return isNever(it.m.rest) ? null : { sure: false, type: it.m.rest };
     };
-    const keys = new Set<string>(r.fields.keys());
-    for (const it of items) {
-      if ("written" in it) keys.add(it.key);
-      else if (it.m !== null && it.m !== "any") for (const k of it.m.fields.keys()) keys.add(k);
+    // The entries that can give a key, in order. An entry written with another key gives nothing for it, nor
+    // does a spread of an exact record without the key, so each key is found without a scan of all: the
+    // written entries of the key, the spreads of exact records with a field of the key, and the spreads of
+    // open records. A spread of `any` gives `any` for every key and is never sure; it is tested apart.
+    const writtenAt = new Map<string, number[]>();
+    const fieldAt = new Map<string, number[]>();
+    const openAt: number[] = [];
+    const anyAt: number[] = [];
+    const keys = new Set<string>();
+    for (const k of r.fields.keys()) {
+      tick();
+      keys.add(k);
     }
+    for (let i = 0; i < items.length; i++) {
+      tick();
+      const it = items[i];
+      if ("written" in it) {
+        keys.add(it.key);
+        const at = writtenAt.get(it.key);
+        if (at === undefined) writtenAt.set(it.key, [i]);
+        else at.push(i);
+        continue;
+      }
+      if (it.m === "any") anyAt.push(i);
+      else if (it.m !== null) {
+        const open = !isNever(it.m.rest);
+        if (open) openAt.push(i);
+        for (const k of it.m.fields.keys()) {
+          tick();
+          keys.add(k);
+          if (open) continue;
+          const at = fieldAt.get(k);
+          if (at === undefined) fieldAt.set(k, [i]);
+          else at.push(i);
+        }
+      }
+    }
+    const merge = (x: number[], y: number[]): number[] => {
+      if (x.length === 0) return y;
+      if (y.length === 0) return x;
+      const out: number[] = [];
+      let a = 0;
+      let b = 0;
+      while (a < x.length || b < y.length) {
+        tick();
+        if (b >= y.length || (a < x.length && x[a] < y[b])) out.push(x[a++]);
+        else out.push(y[b++]);
+      }
+      return out;
+    };
+    const none: number[] = [];
+    const givers = (k: string | null): number[] =>
+      k === null ? openAt : merge(merge(writtenAt.get(k) ?? none, fieldAt.get(k) ?? none), openAt);
+    // The spreads of `any` not yet reported are the first `anyLeft` of anyAt: a key reports every one after
+    // its last sure entry, so those left are always the earliest.
+    let anyLeft = anyAt.length;
     // Each required field of R is surely given by some entry: else the whole of e, once.
     // f08 3.5 item 2: the least key by code point of the required fields with no entry.
-    const missing = [...r.fields].filter(([k, fl]) => !fl.optional && !items.some((it) => gives(it, k)?.sure === true)).map(([k]) => k).sort(compareText);
+    const missing: string[] = [];
+    for (const [k, fl] of r.fields) {
+      tick();
+      if (fl.optional) continue;
+      if (!givers(k).some((i) => {
+        tick();
+        return gives(items[i], k)?.sure === true;
+      })) missing.push(k);
+    }
+    ticks(missing.length);
+    missing.sort(compareText);
     if (missing.length > 0) this.say(code(t, want) === "maybe-null" ? "arg-mismatch" : code(t, want), place, "missing", { key: missing[0] });
     const reported = new Set<A.Spread>();
     const dynSpreads = new Set<A.Spread>();
+    ticks(keys.size);
     for (const k of [...[...keys].sort(compareText), null]) {
-      const gs = items.map((it) => gives(it, k));
+      tick();
+      const at = givers(k);
+      const gs = at.map((i) => {
+        tick();
+        return gives(items[i], k);
+      });
+      // The last entry that surely gives the key, as a position in `at`; the entries from it on are tested.
       let first = 0;
-      for (let i = gs.length - 1; i >= 0; i--) {
-        if (gs[i]?.sure === true) {
-          first = i;
+      let sure = false;
+      for (let j = gs.length - 1; j >= 0; j--) {
+        tick();
+        if (gs[j]?.sure === true) {
+          first = j;
+          sure = true;
           break;
         }
       }
@@ -2349,10 +2637,11 @@ class Checker {
         const owner = isAny(want) ? undefined : want.refs?.find((x) => x.def !== undefined && !isAny(x.def) && x.def.map === r);
         return owner !== undefined ? refType(owner) : { map: r };
       };
-      for (let i = first; i < items.length; i++) {
-        const g = gs[i];
+      for (let j = first; j < at.length; j++) {
+        tick();
+        const g = gs[j];
         if (g === null) continue;
-        const it = items[i];
+        const it = items[at[j]];
         if ("written" in it) {
           const en = it.written;
           if (fl === undefined && isNever(r.rest)) {
@@ -2372,6 +2661,31 @@ class Checker {
             this.fitFail(code(g.type, rt), it.spread.value.span, g.type, rt);
           }
         } else if (fit === 2 && it.m !== "any") dynSpreads.add(it.spread);
+      }
+      // A spread of `any` after the last sure entry: Fits(any, T) is 1 for T any and 2 otherwise, so it
+      // fails only where the fit is strict, and then for every key it is tested for; it is reported at the
+      // first, here, in key order.
+      if (anyLeft > 0 && this.strict && !isAny(rt)) {
+        const after = sure ? at[first] : -1;
+        let lo = 0;
+        let hi = anyLeft;
+        while (lo < hi) {
+          tick();
+          const mid = (lo + hi) >>> 1;
+          if (anyAt[mid] > after) hi = mid;
+          else lo = mid + 1;
+        }
+        for (let j = lo; j < anyLeft; j++) {
+          tick();
+          const it = items[anyAt[j]] as { spread: A.Spread };
+          reported.add(it.spread);
+          if (k !== null && fl === undefined && isNever(r.rest)) {
+            this.say(code(NEVER, NEVER) === "result-mismatch" ? "result-mismatch" : "arg-mismatch", it.spread.value.span, "extra", { expected: printCut(extraShown()), key: k });
+          } else {
+            this.fitFail(code(ANY, rt), it.spread.value.span, ANY, rt);
+          }
+        }
+        anyLeft = lo;
       }
     }
     for (const sp of dynSpreads) {
@@ -2645,19 +2959,6 @@ function isExactlyNull(t: Type): boolean {
 }
 
 /** Fact keys made ready for a set of facts: a path with each of its prefixes, in order; any other key as it is. */
-function expandFacts(keys: Iterable<string>): string[] {
-  const out: string[] = [];
-  for (const k of keys) {
-    if (k.startsWith(TYPE_FACT) || k.startsWith(NULL_FACT)) {
-      out.push(k);
-      continue;
-    }
-    for (let i = k.indexOf(SEP); i >= 0; i = k.indexOf(SEP, i + 1)) out.push(k.slice(0, i));
-    out.push(k);
-  }
-  return out;
-}
-
 /** The type variables of type text. */
 export function varsOf(n: TypeNode): string[] {
   switch (n.t) {

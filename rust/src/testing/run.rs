@@ -1485,7 +1485,7 @@ fn run_case_with(case: &Case, checked: bool, all_class: bool, ctx: Ctx<'_>) -> V
     let mut found_ty: Option<String> = None;
     let mut checked_entries = None;
     if checked {
-        let r = crate::check::check_with_entries(&env, &parsed, &exp, &entry_wants);
+        let r = crate::check::check_with_entries(&env, &parsed, &exp, &entry_wants, None);
         if !r.diagnostics.is_empty() {
             return judge_failure(
                 case,
@@ -2770,7 +2770,8 @@ fn outcome_core(case: &Case) -> String {
             // `suite/README.md` item 3: a case with `"check": false` is compiled without.
             Ok(_) if !case.check => compile(&env, p).map_err(|e| (e.phase, e.diagnostics)),
             Ok((exp, entry_wants)) => {
-                match crate::check::compile_checked_with_entries(&env, p, &exp, &entry_wants) {
+                match crate::check::compile_checked_with_entries(&env, p, &exp, &entry_wants, None)
+                {
                     Err(e) => Err((e.phase, e.diagnostics)),
                     Ok((prog, r)) => {
                         let ty =
@@ -3187,7 +3188,7 @@ pub(super) fn capture(case: &Case, force_run: bool) -> Captured {
         (None, None, None, None, None);
     let mut schema_lawless = false;
     if case.check {
-        let r = crate::check::check_with_entries(&env, &parsed, &exp, &entry_wants);
+        let r = crate::check::check_with_entries(&env, &parsed, &exp, &entry_wants, None);
         if !r.diagnostics.is_empty() {
             return fail(Phase::Check, r.diagnostics);
         }
@@ -3344,9 +3345,7 @@ fn atoms(t: &crate::check::ty::Ty) -> crate::check::ty::Ty {
     use std::sync::Arc;
     fn rec(r: &Rec) -> Rec {
         let mut o = r.clone();
-        for f in o.fields.values_mut() {
-            f.ty = atoms(&f.ty);
-        }
+        o.fields = r.fields.map_types(atoms);
         o.rest = atoms(&r.rest);
         for (b, f) in o.fills.values_mut() {
             *b = atoms(b);

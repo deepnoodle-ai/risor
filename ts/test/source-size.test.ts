@@ -157,3 +157,24 @@ describe("a lower source limit, an option of each call (03 3.6.1 item 5)", () =>
     }
   });
 });
+
+describe("the key of a span (Mobius review of #766, Q1)", () => {
+  test("two spans have one key only when their starts and ends are equal, at any offset", async () => {
+    const { spanKey } = await import("../src/types/check.ts");
+    // A parsed source has offsets up to the limit; a host may compile a tree it built, with any offsets.
+    const spans = [
+      { start: 0, end: 4_194_304 }, { start: 1, end: 0 }, // one key each when packed by 2^22
+      { start: 0, end: 67_108_864 }, { start: 1, end: 0 + 0 }, { start: 67_108_863, end: 67_108_863 },
+      { start: 67_108_864, end: 1 }, { start: 2 ** 40, end: 2 ** 40 + 1 }, { start: LIMIT, end: LIMIT },
+    ];
+    const keys = new Map<number | string, string>();
+    for (const s of spans) {
+      const k = spanKey(s);
+      const was = keys.get(k);
+      if (was !== undefined) assert.equal(was, `${s.start}:${s.end}`, `the key of ${s.start}:${s.end}`);
+      keys.set(k, `${s.start}:${s.end}`);
+    }
+    assert.equal(keys.size, 7);
+    assert.equal(spanKey({ start: 3, end: 9 }), spanKey({ start: 3, end: 9 }));
+  });
+});

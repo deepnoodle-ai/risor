@@ -248,39 +248,58 @@ fn a_config_file_loads() {
     );
 }
 
+/// A load's signal is the signal of its check and of its run (`f10-config.md`
+/// 5.1, 5.2): set before the load, it stops the check at step 2 with
+/// `check-limit` alone; set during the run, by a host function, it stops the
+/// run at step 3 with `cancelled`.
 #[test]
 fn load_honors_cancellation() {
-    let cancel = Arc::new(AtomicBool::new(true));
-    let opts = LoadOptions {
+    let src = "len(range(5000).map(x => x + 1))";
+    let opts = |cancel: &Arc<AtomicBool>| LoadOptions {
         expected: Expected::text("int"),
         run: RunOptions {
-            cancel: Some(Arc::clone(&cancel)),
+            cancel: Some(Arc::clone(cancel)),
         },
         ..LoadOptions::default()
     };
-    let e = load_value(
-        &Env::default(),
-        "len(range(5000).map(x => x + 1))",
-        &NoVars,
-        opts.clone(),
-    )
-    .unwrap_err();
-    assert_eq!(e.step, STEP_RUN);
-    assert_eq!(e.diagnostics[0].code, "cancelled");
-    assert!(e.usage.is_some());
+    let before = |e: &risor::LoadError| {
+        assert_eq!(e.step, STEP_CHECK);
+        assert_eq!(e.diagnostics.len(), 1);
+        let d = &e.diagnostics[0];
+        assert_eq!((d.code, d.phase), ("check-limit", Phase::Check));
+        assert_eq!(d.message, "the host cancelled the check");
+        assert!(d.span.is_none());
+    };
+    let set = Arc::new(AtomicBool::new(true));
+    before(&load_value(&Env::default(), src, &NoVars, opts(&set)).unwrap_err());
+    // So through `load_with` into a host type.
+    before(&load_with::<i64>(&Env::default(), src, &NoVars, opts(&set)).unwrap_err());
 
-    // Cancellation also works through `load_with` into a host type.
-    cancel.store(true, Ordering::Relaxed);
-    let e = load_with::<i64>(
-        &Env::default(),
-        "len(range(5000).map(x => x + 1))",
-        &NoVars,
-        opts,
-    )
-    .unwrap_err();
-    assert_eq!(e.step, STEP_RUN);
-    assert_eq!(e.diagnostics[0].code, "cancelled");
-    assert!(e.usage.is_some());
+    // During the run: the host function `stop` sets the signal, and the run
+    // tests it in the map that follows.
+    let during = |e: &risor::LoadError| {
+        assert_eq!(e.step, STEP_RUN);
+        assert_eq!(e.diagnostics[0].code, "cancelled");
+        assert!(e.usage.is_some());
+    };
+    let src = format!("stop() + {src}");
+    for typed in [false, true] {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&cancel);
+        let env = Env::builder()
+            .function("stop", "() => int", move |_, _| {
+                flag.store(true, Ordering::Relaxed);
+                Ok(Data::Int(0))
+            })
+            .build()
+            .unwrap();
+        let e = if typed {
+            load_with::<i64>(&env, &src, &NoVars, opts(&cancel)).unwrap_err()
+        } else {
+            load_value(&env, &src, &NoVars, opts(&cancel)).unwrap_err()
+        };
+        during(&e);
+    }
 }
 
 #[test]

@@ -1,7 +1,7 @@
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { createEnv } from "@deepnoodle/risor";
-import { describeSample, localService, parseJsonTree, prettyJSON, TextIndex, typeOfJSON, workerService } from "../src/index.ts";
+import { DEFAULT_CHECK_TIMEOUT_MS, describeSample, localService, parseJsonTree, prettyJSON, TextIndex, typeOfJSON, workerService } from "../src/index.ts";
 import type { WorkerLike } from "../src/index.ts";
 import { answer } from "../src/worker.ts";
 import type { Request, Response } from "../src/protocol.ts";
@@ -300,7 +300,8 @@ describe("workerService", () => {
     FakeWorker.hang = true;
     const s = workerService({ worker: () => new FakeWorker(), graceMs: 10 });
     const env = s.environment(describeSample({ a: 1 }));
-    const r = await env.run("a", { a: 1 }, { timeoutMs: 10 });
+    // Unchecked, so the timer is the run's deadline and the grace, with no check deadline.
+    const r = await env.run("a", { a: 1 }, { timeoutMs: 10, check: false });
     assert.equal(!r.ok && r.stage, "stopped");
     FakeWorker.hang = false;
     assert.deepEqual(await env.check("a + 1"), []);
@@ -321,7 +322,7 @@ describe("workerService", () => {
     }
     const s = workerService({ worker: () => new Slow(), graceMs: 10 });
     const env = s.environment(describeSample({ a: 1 }));
-    const r = await env.run("a", { a: 1 }, { timeoutMs: 10 });
+    const r = await env.run("a", { a: 1 }, { timeoutMs: 10, check: false });
     assert.ok(r.ok);
     s.dispose();
   });
@@ -331,7 +332,7 @@ describe("workerService", () => {
     let current: FakeWorker | null = null;
     const s = workerService({ worker: () => (current = new FakeWorker()), graceMs: 10 });
     const env = s.environment(describeSample({ a: 1 }));
-    const run = env.run("a", { a: 1 }, { timeoutMs: 10 });
+    const run = env.run("a", { a: 1 }, { timeoutMs: 10, check: false });
     const first = current!;
     // Hold the check's answer in the first worker, so it is still in flight when the run times out.
     first.postMessage = (m: Request) => {
@@ -389,6 +390,80 @@ describe("workerService", () => {
     s.dispose();
     assert.equal((await r).ok, false);
     FakeWorker.hang = false;
+  });
+});
+
+describe("the check deadline (05-types 20.8)", () => {
+  const passed = { phase: "check", code: "check-limit", message: "the check passed its deadline" };
+
+  test("by default each check has a deadline of 2 seconds, and a check within it is not changed", async () => {
+    assert.equal(DEFAULT_CHECK_TIMEOUT_MS, 2_000);
+    const env = localService().environment(describeSample({ a: 1 }));
+    assert.deepEqual(await env.check("a + 1"), []);
+    const r = await env.run("a + 1", { a: 2 });
+    assert.ok(r.ok && r.json === "3");
+  });
+
+  test("a check past it is a failed check with one problem, with no place; completion and hover give nothing", async () => {
+    const env = localService({ checkTimeoutMs: 0 }).environment(describeSample({ a: 1 }));
+    assert.deepEqual(await env.check("a + 1"), [passed]);
+    assert.deepEqual(await env.validate("a +"), [{ phase: "parse", code: "unexpected-token", message: "unexpected end of input", from: 3, to: 3, line: 1, column: 4 }]);
+    assert.deepEqual(await env.complete("a + ", 4), { from: 4, to: 4, items: [] });
+    assert.equal(await env.hover("a + 1", 0), null);
+    // A run is checked first, with the same deadline; unchecked, it runs.
+    assert.deepEqual(await env.run("a + 1", { a: 2 }), { ok: false, stage: "compile", problems: [passed] });
+    const r = await env.run("a + 1", { a: 2 }, { check: false });
+    assert.ok(r.ok && r.json === "3");
+  });
+
+  test("the worker gets the deadline with each environment it opens", async () => {
+    let worker: FakeWorker | null = null;
+    const s = workerService({ worker: () => (worker = new FakeWorker()), checkTimeoutMs: 0 });
+    const env = s.environment(describeSample({ a: 1 }));
+    assert.deepEqual(await env.check("a + 1"), [passed]);
+    const open = worker!.received.find((m) => m.op === "open");
+    assert.equal(open && open.op === "open" && open.checkTimeoutMs, 0);
+    s.dispose();
+    // null: no deadline.
+    const off = workerService({ worker: () => new FakeWorker(), checkTimeoutMs: null });
+    assert.deepEqual(await off.environment(describeSample({ a: 1 })).check("a + 1"), []);
+    off.dispose();
+  });
+
+  test("a checked run's timer adds the check deadline; an unchecked run's does not", async () => {
+    // The delays the client gives setTimeout, not the time that passed: a slow machine changes the one only.
+    const real = globalThis.setTimeout;
+    const delays: number[] = [];
+    globalThis.setTimeout = ((fn: () => void, ms?: number) => {
+      delays.push(ms ?? 0);
+      return real(fn, ms);
+    }) as typeof setTimeout;
+    FakeWorker.hang = true;
+    const s = workerService({ worker: () => new FakeWorker(), graceMs: 10, checkTimeoutMs: 100 });
+    const env = s.environment(describeSample({ a: 1 }));
+    const delaysOf = async (check: boolean) => {
+      delays.length = 0;
+      const r = await env.run("a", { a: 1 }, { timeoutMs: 10, check });
+      assert.equal(!r.ok && r.stage, "stopped");
+      return [...delays];
+    };
+    try {
+      // The run's timer: the check deadline, the run's deadline and the grace; the others are the worker's.
+      assert.ok((await delaysOf(true)).includes(120));
+      const unchecked = await delaysOf(false);
+      assert.ok(unchecked.includes(20) && !unchecked.includes(120), String(unchecked));
+    } finally {
+      globalThis.setTimeout = real;
+      FakeWorker.hang = false;
+      s.dispose();
+    }
+  });
+
+  test("a bad deadline is refused when the service is made", () => {
+    for (const ms of [-1, Number.NaN, Infinity, "5" as unknown as number]) {
+      assert.throws(() => localService({ checkTimeoutMs: ms }), RangeError);
+      assert.throws(() => workerService({ worker: () => new FakeWorker(), checkTimeoutMs: ms }), RangeError);
+    }
   });
 });
 

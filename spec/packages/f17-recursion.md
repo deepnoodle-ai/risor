@@ -1369,7 +1369,8 @@ rules below.
    an environment's named type, a schema and `TypeOf` by `bad-type`. So
    `type Tree = {kids: Tree[]}` has depth 2, and `Tree[]` written 63 times
    deep in an annotation has depth 63.
-2. **Size.** A reference has size 1 (`05-types.md` 20.7).
+2. **Size.** A reference has size 1, plus the size of its name as a string
+   (`05-types.md` 20.7).
 3. **Printing.** A reference prints by its name (`05-types.md` 3.9). Among a
    type's alternatives the references come after the opaque names, in code
    point order of their names, and before `null`: `Tree | null`, `(int |

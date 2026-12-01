@@ -63,6 +63,26 @@ type Binder = (r: Run, v: unknown) => void;
 /** A step of a spine (Compiler.spine): applied to the value so far. */
 type Step = (r: Run, v: unknown) => unknown;
 
+/** A field step on a value quickMap does not class. */
+function memberSlowStep(name: string, optional: boolean, span: Span, absentNull: boolean): Step {
+  const nameSize = size(name);
+  return (r, v) => {
+    const k = r.kind(v);
+    if (k === "null") {
+      if (optional) return SHORT;
+      throw new RunFailure("null-operand", span, "field", { name });
+    }
+    if (k !== "map") throw new RunFailure("wrong-kind", span, "field", { name, kind: k });
+    r.charge(1 + nameSize);
+    const g = mapGet(v as object, name);
+    if (g === ABSENT) {
+      if (absentNull) return null;
+      throw new RunFailure("missing-field", span, "field", { name });
+    }
+    return r.readAt(v as object, name, g, span);
+  };
+}
+
 /**
  * A step of a spine: `f`, or the method call `m`, which the spine runs in
  * place. `end`: the index after the last step of the step's chain, where a
@@ -1605,24 +1625,7 @@ class Compiler {
 
   /** A field step on a value quickMap does not class. */
   private memberSlow(s: A.Member): (r: Run, v: unknown) => unknown {
-    const { name, optional, span } = s;
-    const nameSize = size(name);
-    const absentNull = optional || this.res.coalesced.has(s);
-    return (r, v) => {
-      const k = r.kind(v);
-      if (k === "null") {
-        if (optional) return SHORT;
-        throw new RunFailure("null-operand", span, "field", { name });
-      }
-      if (k !== "map") throw new RunFailure("wrong-kind", span, "field", { name, kind: k });
-      r.charge(1 + nameSize);
-      const g = mapGet(v as object, name);
-      if (g === ABSENT) {
-        if (absentNull) return null;
-        throw new RunFailure("missing-field", span, "field", { name });
-      }
-      return r.readAt(v as object, name, g, span);
-    };
+    return memberSlowStep(s.name, s.optional, s.span, s.optional || this.res.coalesced.has(s));
   }
 
   /** A field step `.name` after an operand that never gives SHORT, with the fast path for a map. */
@@ -1665,14 +1668,15 @@ class Compiler {
   /** A read: a field step or an index step, applied to the value before it. */
   private step(s: A.Expr): Step {
     if (s.kind === "Member") {
-      const { name, span } = s;
+      const { name, span, optional } = s;
       const cost = 1 + size(name);
-      const slow = this.memberSlow(s);
       // 01 6.6: the last step of a coalesced read gives null for an absent key, as `?.` does.
-      const absentNull = s.optional || this.res.coalesced.has(s);
+      const absentNull = optional || this.res.coalesced.has(s);
+      // The step for a value quickMap does not class, made at its first use: a long chain is a step for each read.
+      let slow: Step | null = null;
       return (r, v) => {
         const q = quickMap(r, v);
-        if (q === 0) return slow(r, v);
+        if (q === 0) return (slow ??= memberSlowStep(name, optional, span, absentNull))(r, v);
         r.charge(cost);
         const g = quickGet(v as object, q, name);
         if (g === ABSENT) {
@@ -1684,7 +1688,9 @@ class Compiler {
     }
     if (s.kind === "Index") {
       const { optional, span } = s;
-      const index = this.expr(s.index);
+      // A string literal index is its value, which charges nothing: no closure for it, as a long chain has one at each step.
+      const key = s.index.kind === "String" ? s.index.value : null;
+      const index = key === null ? this.expr(s.index) : null;
       const absentNull = optional || this.res.coalesced.has(s);
       return (r, v) => {
         const k = r.kind(v);
@@ -1693,7 +1699,7 @@ class Compiler {
           throw new RunFailure("null-operand", span, "index");
         }
         if (k !== "list" && k !== "string" && k !== "map") throw new RunFailure("wrong-kind", span, "index", { kind: k });
-        const i = index(r);
+        const i = index === null ? key : index(r);
         const ki = r.kind(i);
         if (ki === "null") throw new RunFailure("null-operand", span, "key");
         if (k === "map") {

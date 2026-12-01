@@ -16,6 +16,8 @@ use crate::syntax::{Expr, ParseOptions};
 use crate::typ::Type;
 use crate::value::Value;
 use std::collections::BTreeMap;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 
 /// What the host expects of a program's result (`03-host.md` 3.2.3): a
 /// type, a condition, or nothing.
@@ -181,8 +183,8 @@ pub struct CheckResult {
     pub entries: Vec<Entry>,
 }
 
-/// The options of a compile.
-#[derive(Clone, Debug, PartialEq)]
+/// The options of a check or a compile.
+#[derive(Clone, Debug)]
 pub struct CompileOptions {
     /// Compile with the check (`03-host.md` 3.2.1 item 3), the default.
     /// Without it, only the static rules apply and a run reports classes by
@@ -193,6 +195,11 @@ pub struct CompileOptions {
     pub expected: Expected,
     /// Per-entry expected result types (`f16-entry-points.md` 12.3 item 5).
     pub entry_expected: BTreeMap<String, Expected>,
+    /// Set by the host to cancel the check (`05-types.md` 20.8), as
+    /// [`RunOptions::cancel`] cancels a run. A cancelled check or compile
+    /// fails with the one diagnostic `check-limit`, phase `check`, message
+    /// `the host cancelled the check`, and no span.
+    pub cancel: Option<Arc<AtomicBool>>,
 }
 
 impl Default for CompileOptions {
@@ -201,7 +208,23 @@ impl Default for CompileOptions {
             check: true,
             expected: Expected::None,
             entry_expected: BTreeMap::new(),
+            cancel: None,
         }
+    }
+}
+
+/// Two options are equal when they set the same fields and share one
+/// cancellation signal, or have none.
+impl PartialEq for CompileOptions {
+    fn eq(&self, o: &CompileOptions) -> bool {
+        self.check == o.check
+            && self.expected == o.expected
+            && self.entry_expected == o.entry_expected
+            && match (&self.cancel, &o.cancel) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            }
     }
 }
 
@@ -283,11 +306,24 @@ impl Env {
     }
 
     /// Check a program with options, including per-entry expected results
-    /// (`f16-entry-points.md` 12.3 item 5).
+    /// (`f16-entry-points.md` 12.3 item 5) and a signal that cancels the
+    /// check ([`CompileOptions::cancel`]).
+    ///
+    /// ```
+    /// use risor::{parse, CompileOptions, Env};
+    /// use std::sync::atomic::AtomicBool;
+    /// use std::sync::Arc;
+    /// let cancel = Arc::new(AtomicBool::new(true));
+    /// let opts = CompileOptions { cancel: Some(cancel), ..CompileOptions::default() };
+    /// let e = Env::default().check_with(&parse("1 + 1").unwrap(), &opts).unwrap_err();
+    /// assert_eq!(e.first().code, "check-limit");
+    /// assert_eq!(e.first().message, "the host cancelled the check");
+    /// assert!(e.first().span.is_none());
+    /// ```
     pub fn check_with(&self, x: &Expr, options: &CompileOptions) -> Result<CheckResult, Error> {
         let (want, entry_wants) =
             validate_expected(self, x, &options.expected, &options.entry_expected)?;
-        let r = check::check_with_entries(self, x, &want, &entry_wants);
+        let r = check::check_with_entries(self, x, &want, &entry_wants, options.cancel.as_ref());
         if !r.diagnostics.is_empty() {
             return Err(Error {
                 phase: Phase::Check,
@@ -306,14 +342,22 @@ impl Env {
     }
 
     /// Compile a program. With the check (the default) it fails exactly
-    /// when [`Env::check_with`] does.
+    /// when [`Env::check_with`] does, the check deadline and the signal
+    /// included.
     pub fn compile(&self, x: &Expr, options: CompileOptions) -> Result<Program, Error> {
         let (want, entry_wants) =
             validate_expected(self, x, &options.expected, &options.entry_expected)?;
         if !options.check {
             return crate::compile::compile_unchecked(self, x.clone());
         }
-        check::compile_checked_with_entries(self, x.clone(), &want, &entry_wants).map(|(p, _)| p)
+        check::compile_checked_with_entries(
+            self,
+            x.clone(),
+            &want,
+            &entry_wants,
+            options.cancel.as_ref(),
+        )
+        .map(|(p, _)| p)
     }
 
     /// Completion at a position of a program's text, which need not parse

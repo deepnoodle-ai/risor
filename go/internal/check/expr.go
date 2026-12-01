@@ -10,6 +10,7 @@ import (
 // synth checks a node and gives its type (1.1).
 func (c *checker) synth(n syntax.Node, fs facts) *types.Type {
 	defer c.catchPairs(n)
+	c.mt.Tick() // the test of the check deadline at each node (20.8)
 	t := c.synth0(n, fs)
 	c.setTy(n, t)
 	return t
@@ -55,7 +56,17 @@ func (c *checker) synth0(n syntax.Node, fs facts) *types.Type {
 		}
 		return types.Float
 	case *syntax.String:
-		return types.Lit(n.Value)
+		// One type for each literal text: a type is never changed, and a
+		// chain of a million ["x"] then holds one type, not a million.
+		if t, ok := c.litTypes[n.Value]; ok {
+			return t
+		}
+		t := types.Lit(n.Value)
+		if c.litTypes == nil {
+			c.litTypes = map[string]*types.Type{}
+		}
+		c.litTypes[n.Value] = t
+		return t
 	case *syntax.Bool:
 		return types.Bool
 	case *syntax.Null:
@@ -106,6 +117,7 @@ func (c *checker) synth0(n syntax.Node, fs facts) *types.Type {
 func (c *checker) pathOf(n syntax.Node) (path, bool) {
 	var keys []string
 	for {
+		c.mt.Tick()
 		switch t := n.(type) {
 		case *syntax.OptChain:
 			n = t.X
@@ -157,11 +169,11 @@ func (c *checker) factsOf(n syntax.Node) (t, f facts) {
 		case "&&":
 			td, fd := c.factsOf(n.X)
 			te, fe := c.factsOf(n.Y)
-			return union(td, te), intersect(fd, fe)
+			return union(td, te), intersect(c.mt, fd, fe)
 		case "||":
 			td, fd := c.factsOf(n.X)
 			te, fe := c.factsOf(n.Y)
-			return orFacts(td, te), union(fd, fe)
+			return orFacts(c.mt, td, te), union(fd, fe)
 		case "in", "not-in":
 			// F5 5.2: q in [L1, ..., Ln] gives the facts of q == L1 || ...
 			l, ok := n.Y.(*syntax.List)
@@ -264,12 +276,12 @@ func (c *checker) ident(n *syntax.Ident, fs facts) *types.Type {
 	}
 	if fs != nil {
 		if p, ok := c.pathOf(n); ok {
-			t = fs.apply(t, fs.covers(p), p)
+			t = fs.apply(c.mt, &c.memos, t, fs.covers(p), p)
 		}
 	}
 	// F14 5.1: the effect, applied last.
 	if b.Kind == static.EnvVar && len(c.env.Facts) > 0 && c.someNotNull(b.Var, fs) {
-		t = types.Nonnull(t)
+		t = c.mt.Nonnull(t)
 	}
 	return t
 }
@@ -283,7 +295,7 @@ func (c *checker) depthLimit(n syntax.Node, t *types.Type) *types.Type {
 }
 
 func (c *checker) limitAt(sp syntax.Span, t *types.Type) *types.Type {
-	if types.Size(t) > types.MaxSize || types.Depth(t) > types.MaxDepth {
+	if c.mt.Size(t) > types.MaxSize || c.mt.Depth(t) > types.MaxDepth {
 		c.m(limitTmpl(t)).diag("check-limit", sp)
 		return types.Never
 	}
@@ -292,7 +304,7 @@ func (c *checker) limitAt(sp syntax.Span, t *types.Type) *types.Type {
 
 // over reports whether a type is past the size limit. A Join that would
 // go on from such a type stops, and the test of its node reports it.
-func over(t *types.Type) bool { return types.Size(t) > types.MaxSize }
+func (c *checker) over(t *types.Type) bool { return c.mt.Size(t) > types.MaxSize }
 
 func (c *checker) list(n *syntax.List, fs facts) *types.Type {
 	// The item types are joined once, at the end, so the work is not quadratic.
@@ -318,21 +330,97 @@ func (c *checker) list(n *syntax.List, fs facts) *types.Type {
 		}
 		elems = append(elems, c.synth(it, fs))
 	}
-	return c.depthLimit(n, types.List(types.JoinAll(elems)))
+	return c.depthLimit(n, types.List(c.mt.JoinAll(elems)))
+}
+
+// PlainMapLit turns the merges with any of mapBuild off, for the test that
+// compares them with the plain rule.
+var PlainMapLit bool
+
+// mapBuild builds the record type of a map literal (7.5): Merge for each
+// spread and computed key, SetField for each entry with a literal key. The
+// fields of a run of entries are set at once, before the next merge and at
+// the end, so the record is not copied for each field. A merge with any
+// (4.3) makes each field so far any, optional or not as it was, with no
+// description, and the rest any: it is noted, not made, so a literal that
+// spreads any between its entries is not copied for each spread. gen
+// counts the merges with any since base; a field set records the count
+// when it was set, and is any at the end when a merge came after it.
+type mapBuild struct {
+	c     *checker
+	base  *types.Record
+	gen   int
+	set   map[string]setField
+	order []types.Field // PlainMapLit: the fields set since base, in order
+}
+
+type setField struct {
+	f   types.Field
+	gen int
+}
+
+func (b *mapBuild) setFields(fs ...types.Field) {
+	if PlainMapLit {
+		b.order = append(b.order, fs...)
+		return
+	}
+	for _, f := range fs {
+		b.c.mt.Tick()
+		b.set[f.Key] = setField{types.Field{Key: f.Key, Type: f.Type, Doc: f.Doc}, b.gen}
+	}
+}
+
+// record is the record built so far.
+func (b *mapBuild) record() *types.Record {
+	m := b.c.mt
+	if PlainMapLit {
+		if len(b.order) > 0 {
+			b.base = m.SetFields(b.base, b.order)
+			b.order = b.order[:0]
+		}
+		return b.base
+	}
+	if b.gen == 0 && len(b.set) == 0 {
+		return b.base
+	}
+	fs := make([]types.Field, 0, len(b.base.Fields)+len(b.set))
+	for _, f := range b.base.Fields {
+		m.Tick()
+		if _, ok := b.set[f.Key]; ok {
+			continue
+		}
+		if b.gen > 0 {
+			f = types.Field{Key: f.Key, Type: types.Any, Optional: f.Optional}
+		}
+		fs = append(fs, f)
+	}
+	for _, sf := range b.set {
+		m.Tick()
+		f := sf.f
+		if sf.gen < b.gen {
+			f = types.Field{Key: f.Key, Type: types.Any}
+		}
+		fs = append(fs, f)
+	}
+	m.SortFields(fs)
+	rest := b.base.Rest
+	if b.gen > 0 {
+		rest = types.Any
+	}
+	b.base, b.gen, b.set = &types.Record{Fields: fs, Rest: rest}, 0, map[string]setField{}
+	return b.base
+}
+
+func (b *mapBuild) merge(t *types.Type) {
+	if t.IsAny() && !PlainMapLit {
+		b.gen++
+		return
+	}
+	b.base = b.c.mt.Merge(b.record(), t)
 }
 
 func (c *checker) mapLit(n *syntax.Map, fs facts) *types.Type {
-	rec := &types.Record{Rest: types.Never}
-	// The fields of a run of entries with literal keys are set at once,
-	// before the next merge and at the end, so the record is not copied
-	// for each field.
-	var set []types.Field
-	flush := func() {
-		if len(set) > 0 {
-			rec = types.SetFields(rec, set)
-			set = set[:0]
-		}
-	}
+	b := &mapBuild{c: c, base: &types.Record{Rest: types.Never}, set: map[string]setField{}}
 	for _, e := range n.Entries {
 		switch e := e.(type) {
 		case *syntax.Entry:
@@ -343,13 +431,12 @@ func (c *checker) mapLit(n *syntax.Map, fs facts) *types.Type {
 				c.mustFitM(ksp, kt, types.String, "kind", "key", "")
 				v := c.synth(e.Value, fs)
 				c.setTy(e, v)
-				flush()
-				rec = types.Merge(rec, types.MapOf(v))
+				b.merge(types.MapOf(v))
 				continue
 			}
 			v := c.synth(e.Value, fs)
 			c.setTy(e, v)
-			set = append(set, types.Field{Key: e.Key, Type: v})
+			b.setFields(types.Field{Key: e.Key, Type: v})
 		case *syntax.Spread:
 			t := c.synth(e.Value, fs)
 			c.setTy(e, t)
@@ -358,24 +445,21 @@ func (c *checker) mapLit(n *syntax.Map, fs facts) *types.Type {
 			switch {
 			case t.IsAny():
 				if !c.dyn(sp) {
-					flush()
-					rec = types.Merge(rec, types.Any)
+					b.merge(types.Any)
 				}
 			case t.IsNever():
 			case t.Kinds() == 1 && t.Record() != nil:
-				if types.SetsFields(t) {
-					set = append(set, t.Record().Fields...)
+				if c.mt.SetsFields(t) {
+					b.setFields(t.Record().Fields...)
 					break
 				}
-				flush()
-				rec = types.Merge(rec, t)
+				b.merge(t)
 			default:
 				c.m("spread-map", ty("type", t)).diag("kind", sp)
 			}
 		}
 	}
-	flush()
-	return c.depthLimit(n, types.RecType(rec))
+	return c.depthLimit(n, types.RecType(b.record()))
 }
 
 func (c *checker) unary(n *syntax.Unary, fs facts) *types.Type {
@@ -392,14 +476,14 @@ func (c *checker) unary(n *syntax.Unary, fs facts) *types.Type {
 		}
 		return types.Any
 	}
-	if ok, _ := types.Fits(t, types.Float); !ok {
+	if ok, _ := c.mt.Fits(t, types.Float); !ok {
 		c.m("operand", word("op", n.Op), ty("type", t)).diag("kind", sp)
 		return types.Never
 	}
 	return t
 }
 
-func fits(t, want *types.Type) bool { ok, _ := types.Fits(t, want); return ok }
+func (c *checker) fits(t, want *types.Type) bool { ok, _ := c.mt.Fits(t, want); return ok }
 
 func isNonZeroNumber(n syntax.Node) bool {
 	num, ok := n.(*syntax.Number)
@@ -415,6 +499,7 @@ func (c *checker) binary(n *syntax.Binary, fs facts) *types.Type {
 	var spine []*syntax.Binary
 	var x syntax.Node = n
 	for {
+		c.mt.Tick() // the nodes of the spine; each is tested again as it is checked
 		b, ok := x.(*syntax.Binary)
 		if !ok || b.Op == "**" {
 			break
@@ -425,16 +510,100 @@ func (c *checker) binary(n *syntax.Binary, fs facts) *types.Type {
 	t := c.synth(x, fs)
 	sp := spineFacts{c: c, fs: fs}
 	var left syntax.Node = x
+	// A run of two or more || (or ??) in a row is joined at once, as a
+	// list's items are (canRun, runPart). Each node of the run has the type
+	// Join(Truthy(a), b) or Join(Nonnull(a), b), which is then the Join of
+	// the operands so far, within the limit while their sizes add up to at
+	// most it, so no node of the run needs the size test. That is a
+	// property of the operands, not of the Join of the whole run. No rule
+	// reads the type of a node inside the run (setInner). An operand that
+	// cannot join the run ends it, and its node is joined and tested alone.
+	var run []*types.Type
+	sum := 0
 	for i := len(spine) - 1; i >= 0; i-- {
 		b := spine[i]
-		t = c.binop(b, t, sp.right(b, left))
+		c.mt.Tick()
+		rf := sp.right(b, left)
+		switch {
+		case run != nil:
+			y := c.synth(b.Y, rf)
+			if c.runPart(y, b.Op) && sum+c.mt.Size(y) <= types.MaxSize {
+				run, sum = append(run, y), sum+c.mt.Size(y)
+				break
+			}
+			t, run = c.mt.JoinAll(run), nil // the type of the node before
+			t = c.orJoin(b, t, y)
+		case i > 0 && spine[i-1].Op == b.Op && c.canRun(b.Op, t):
+			y := c.synth(b.Y, rf)
+			if c.runPart(y, b.Op) && c.mt.Size(t)+c.mt.Size(y) <= types.MaxSize {
+				run, sum = []*types.Type{t, y}, c.mt.Size(t)+c.mt.Size(y)
+				break
+			}
+			t = c.orJoin(b, t, y)
+		default:
+			t = c.binop(b, t, rf)
+		}
 		if i > 0 {
+			if run != nil && spine[i-1].Op != b.Op {
+				t, run = c.mt.JoinAll(run), nil
+			}
 			c.setInner(b, t, spine[i-1].Op)
 			sp.step(b, spine[i-1].Op)
 		}
 		left = b
 	}
+	if run != nil {
+		t = c.mt.JoinAll(run)
+	}
 	return t // synth records the type of n
+}
+
+// PlainRuns turns the runs of binary off, for the test that compares them
+// with the plain rule.
+var PlainRuns bool
+
+// canRun reports whether a run of op can start at a node whose left operand
+// has type t. op is || or ??, and t is a runPart. For ||, with
+// constant-condition rejected, each node's left operand is tested (4.4):
+// the run starts only where that test reports nothing for t, as Falsy(t)
+// is not never (nor then t, nor Truthy(t), which is t), or t is any. Then
+// it reports nothing for any node of the run: the left operand of each is
+// a Join that holds t, and a Join keeps every kind of its parts, and has a
+// required field only where both parts do, so its Falsy is not never
+// either, and its Truthy is itself.
+func (c *checker) canRun(op string, t *types.Type) bool {
+	if PlainRuns || (op != "||" && op != "??") || !c.runPart(t, op) {
+		return false
+	}
+	if op == "||" && c.env.Reject["constant-condition"] && !t.IsAny() {
+		return !c.mt.Falsy(t).IsNever()
+	}
+	return true
+}
+
+// runPart reports whether t can be an operand of a run of op, || or ??,
+// joined at once: a Join with it is no larger than its parts together
+// (plainJoin); Truthy, for ||, or Nonnull, for ??, keeps all of it, so
+// that the type of a node of the run is the Join of the operands; and it
+// has no mark of a narrowing, which Truthy drops.
+func (c *checker) runPart(t *types.Type, op string) bool {
+	if !c.plainJoin(t) || t.Tested() {
+		return false
+	}
+	if op == "||" {
+		return types.TruthyKeeps(t)
+	}
+	return !t.HasNull()
+}
+
+// orJoin is binop for || and ?? where the test of the left operand reports
+// nothing (canRun): the type of a || b or a ?? b, b of type y and a of
+// type a, tested at n.
+func (c *checker) orJoin(n *syntax.Binary, a, y *types.Type) *types.Type {
+	if n.Op == "||" {
+		return c.depthLimit(n, c.mt.Join(c.mt.Truthy(a), y))
+	}
+	return c.depthLimit(n, c.mt.Join(c.mt.Nonnull(a), y))
 }
 
 // spineFacts carries up a left spine the facts of the left operand of each
@@ -495,25 +664,39 @@ func (s *spineFacts) right(b *syntax.Binary, left syntax.Node) facts {
 	return s.fs
 }
 
+// PlainSpineFacts turns the sharing of step off, for the test that
+// compares it with the plain rule: inT and tf, or inF and ff, each extended.
+var PlainSpineFacts bool
+
 // step makes b, whose check is done, the left operand of the next operator
 // up the spine, of operator next: its facts are made from its left
 // operand's when next needs them.
 func (s *spineFacts) step(b *syntax.Binary, next string) {
 	if (next == "&&" || next == "||") && s.tfOf == b.X {
 		switch b.Op {
+		// With no facts in force before the spine, inT is tf and inF is
+		// ff, one list: it is extended once, not twice.
 		case "&&":
 			te, fe := s.c.factsOf(b.Y)
-			if s.hasInT {
+			shared := s.hasInT && s.inT == s.tf && !PlainSpineFacts
+			if s.hasInT && !shared {
 				s.inT = s.inT.with(te)
 			}
-			s.tf, s.ff, s.hasInF = union(s.tf, te), intersect(s.ff, fe), false
+			s.tf, s.ff, s.hasInF = union(s.tf, te), intersect(s.c.mt, s.ff, fe), false
+			if shared {
+				s.inT = s.tf
+			}
 			s.tfOf = b
 		case "||":
 			te, fe := s.c.factsOf(b.Y)
-			if s.hasInF {
+			shared := s.hasInF && s.inF == s.ff && !PlainSpineFacts
+			if s.hasInF && !shared {
 				s.inF = s.inF.with(fe)
 			}
-			s.tf, s.ff, s.hasInT = orFacts(s.tf, te), union(s.ff, fe), false
+			s.tf, s.ff, s.hasInT = orFacts(s.c.mt, s.tf, te), union(s.ff, fe), false
+			if shared {
+				s.inF = s.ff
+			}
 			s.tfOf = b
 		}
 	}
@@ -547,17 +730,17 @@ func (c *checker) binop(n *syntax.Binary, a *types.Type, fs facts) *types.Type {
 	case "&&":
 		c.tested(n.X, a)
 		b := c.synth(n.Y, fs)
-		return c.depthLimit(n, types.Join(types.Falsy(a), b))
+		return c.depthLimit(n, c.mt.Join(c.mt.Falsy(a), b))
 	case "||":
 		c.tested(n.X, a)
 		b := c.synth(n.Y, fs)
-		return c.depthLimit(n, types.Join(types.Truthy(a), b))
+		return c.depthLimit(n, c.mt.Join(c.mt.Truthy(a), b))
 	case "??":
 		b := c.synth(n.Y, fs) // F14 4.4: b under N(a)
-		return c.depthLimit(n, types.Join(types.Nonnull(a), b))
+		return c.depthLimit(n, c.mt.Join(c.mt.Nonnull(a), b))
 	case "==", "!=":
 		b := c.synth(n.Y, fs)
-		if neverEqual(a, b) {
+		if c.neverEqual(a, b) {
 			c.m("equality", ty("left", a), ty("right", b)).diag("never-equal", n.Span())
 		}
 		return types.Bool
@@ -582,8 +765,8 @@ func (c *checker) binop(n *syntax.Binary, a *types.Type, fs facts) *types.Type {
 	bad := false
 	switch n.Op {
 	case "+", "<", "<=", ">", ">=":
-		fa, sa := fits(a, types.Float), fits(a, types.String)
-		fb, sb := fits(b, types.Float), fits(b, types.String)
+		fa, sa := c.fits(a, types.Float), c.fits(a, types.String)
+		fb, sb := c.fits(b, types.Float), c.fits(b, types.String)
 		if !a.IsAny() && !fa && !sa {
 			c.m("operand", word("op", n.Op), ty("type", a)).diag("kind", xs)
 			bad = true
@@ -597,20 +780,20 @@ func (c *checker) binop(n *syntax.Binary, a *types.Type, fs facts) *types.Type {
 			bad = true
 		}
 	case "**":
-		if !a.IsAny() && !fits(a, types.Float) {
+		if !a.IsAny() && !c.fits(a, types.Float) {
 			c.m("operand", word("op", n.Op), ty("type", a)).diag("kind", xs)
 			bad = true
 		}
-		if !b.IsAny() && !fits(b, types.Int) {
+		if !b.IsAny() && !c.fits(b, types.Int) {
 			c.m("exponent", ty("type", b)).diag("kind", ys)
 			bad = true
 		}
 	default: // - * / %
-		if !a.IsAny() && !fits(a, types.Float) {
+		if !a.IsAny() && !c.fits(a, types.Float) {
 			c.m("operand", word("op", n.Op), ty("type", a)).diag("kind", xs)
 			bad = true
 		}
-		if !b.IsAny() && !fits(b, types.Float) {
+		if !b.IsAny() && !c.fits(b, types.Float) {
 			c.m("operand", word("op", n.Op), ty("type", b)).diag("kind", ys)
 			bad = true
 		}
@@ -645,9 +828,9 @@ func (c *checker) binop(n *syntax.Binary, a *types.Type, fs facts) *types.Type {
 	switch n.Op {
 	case "+":
 		switch {
-		case fits(a, types.Int) && fits(b, types.Int):
+		case c.fits(a, types.Int) && c.fits(b, types.Int):
 			return types.Int
-		case fits(a, types.Float) && fits(b, types.Float):
+		case c.fits(a, types.Float) && c.fits(b, types.Float):
 			return types.Float
 		}
 		return types.String
@@ -655,12 +838,12 @@ func (c *checker) binop(n *syntax.Binary, a *types.Type, fs facts) *types.Type {
 		return types.Float
 	case "**":
 		_, bNum := n.Y.(*syntax.Number)
-		if fits(a, types.Int) && bNum {
+		if c.fits(a, types.Int) && bNum {
 			return types.Int
 		}
 		return types.Float
 	}
-	if fits(a, types.Int) && fits(b, types.Int) {
+	if c.fits(a, types.Int) && c.fits(b, types.Int) {
 		return types.Int
 	}
 	return types.Float
@@ -676,7 +859,7 @@ func (c *checker) in(n *syntax.Binary, a, b *types.Type) *types.Type {
 	case b.IsNever():
 	case b.Kinds() == 1 && b.Elem() != nil:
 		e := b.Elem()
-		if neverEqual(a, e) {
+		if c.neverEqual(a, e) {
 			c.m("in", ty("left", a), ty("right", b)).diag("never-equal", n.Span())
 		}
 	case b.Kinds() == 1 && (b.HasString() || b.Record() != nil):
@@ -697,6 +880,7 @@ func (c *checker) cond(n *syntax.Cond, fs facts) *types.Type {
 	acc := fs
 	var last *types.Type
 	for {
+		c.mt.Tick()
 		tt := c.synth(n.Test, acc)
 		c.tested(n.Test, tt)
 		tf, ff := c.factsOf(n.Test)
@@ -710,39 +894,71 @@ func (c *checker) cond(n *syntax.Cond, fs facts) *types.Type {
 		}
 		n = next
 	}
-	// When the Join of every branch is within the limits, so is the Join
-	// of the branches from any Cond on: one Join serves the chain. With a
-	// reference the order of the Joins counts (F17 12.5 item 4): each Cond
-	// joins its then with the Join of the branches after it, from the
-	// innermost out, and a computation past the pair bound is on that Cond.
-	refs := types.HasDeepRefs(last)
-	for _, th := range thens {
-		refs = refs || types.HasDeepRefs(th)
-	}
-	if !refs {
-		all := types.JoinAll(append(thens, last))
-		if types.Size(all) <= types.MaxSize && types.Depth(all) <= types.MaxDepth {
-			for _, cn := range chain {
-				c.setTy(cn, all)
-			}
-			return all
-		}
-	}
+	// Each Cond is an expression of its own: its type is the Join of its
+	// then with the type of the Cond after it, tested at it (20.7), from
+	// the innermost out. With a reference the order of the Joins counts
+	// (F17 12.5 item 4), and a computation past the pair bound is on the
+	// Cond whose Join it is.
+	//
+	// A Join of types with no rest and no reference at any depth is no
+	// larger than its parts together (types.HasDeepRest). So with t the
+	// type of a Cond, when the sizes of t and of the thens of the Conds
+	// before it add up to at most the limit, the type of each of those
+	// Conds is within it and needs no test, and they are joined at once,
+	// as a list's items are. That is a property of the parts, not of the
+	// Join of the whole chain, which can be small when an inner Cond is not
+	// (any absorbs the rest). Otherwise the next Cond out is joined and
+	// tested alone.
+	//
+	// The type of a Cond inside the chain is not recorded. No rule reads
+	// it back, and the assist stage reads the type of a receiver, a callee,
+	// a match subject and an operand of == and !=, which an else never is
+	// (setInner keeps a spine's the same way). So a chain of n branches
+	// whose types grow, as records with distinct keys do, keeps one type,
+	// not n.
 	t := last
-	for i := len(chain) - 1; i >= 0; i-- {
+	for i := len(chain) - 1; i >= 0; {
+		c.mt.Tick()
+		j := i + 1
+		if c.plainJoin(t) {
+			sum := c.mt.Size(t)
+			for j > 0 && c.plainJoin(thens[j-1]) {
+				c.mt.Tick()
+				if sum += c.mt.Size(thens[j-1]); sum > types.MaxSize {
+					break
+				}
+				j--
+			}
+		}
+		if j <= i {
+			// chain[j] to chain[i] are within the limit; the type of
+			// chain[j] is the Join of their thens and t.
+			parts := make([]*types.Type, 0, i-j+2)
+			parts = append(append(parts, thens[j:i+1]...), t)
+			t = c.depthLimit(chain[j], c.mt.JoinAll(parts))
+			i = j - 1
+			continue
+		}
 		// Both parts were tested where they became types, so this Join
 		// works on types within the limit.
 		t = c.depthLimit(chain[i], c.joinAt(chain[i], thens[i], t))
-		c.setTy(chain[i], t)
+		i--
 	}
-	return t
+	return t // synth records the type of chain[0]
+}
+
+// plainJoin reports whether a Join with t is no larger than its parts
+// together (types.HasDeepRest) and no deeper than the deeper part, with t
+// within the depth limit.
+func (c *checker) plainJoin(t *types.Type) bool {
+	return !c.mt.HasDeepRefs(t) && !c.mt.HasDeepRest(t) && c.mt.Depth(t) <= types.MaxDepth
 }
 
 // joinAt is the Join of a and b made by the check of node n: past the pair
 // bound the check ends on n (F17 12.5 item 7).
 func (c *checker) joinAt(n syntax.Node, a, b *types.Type) *types.Type {
 	defer c.catchPairs(n)
-	return types.Join(a, b)
+	return c.mt.Join(a, b)
 }
 
 func litType(n syntax.Node) *types.Type {
@@ -799,7 +1015,7 @@ func (c *checker) match(n *syntax.Match, fs facts) *types.Type {
 			if _, isStr := l.(*syntax.String); !isStr {
 				allStrings = false
 			}
-			if !isNull && neverEqual(litType(l), s) {
+			if !isNull && c.neverEqual(litType(l), s) {
 				c.m("match", ty("type", s)).diag("never-equal", l.Span())
 				continue
 			}
@@ -832,7 +1048,7 @@ func (c *checker) match(n *syntax.Match, fs facts) *types.Type {
 		}
 		hitT, allT := types.Never, types.Never
 		if fok && len(strs) > 0 {
-			hitT, allT = types.HitAll(mi, fkey, strs)
+			hitT, allT = c.mt.HitAll(mi, fkey, strs)
 		}
 		if allStrings && !hitT.IsNever() {
 			armFs = af.with(mkFacts(fact{p: fp, kind: factConforms, t: hitT, field: true}, nn(fp)))
@@ -857,19 +1073,19 @@ func (c *checker) match(n *syntax.Match, fs facts) *types.Type {
 		arms = append(arms, c.synth(a.Result, armFs))
 		if !allT.IsNever() {
 			af = af.with(mkFacts(fact{p: fp, kind: factNotConforms, t: allT, field: true}))
-			mi = types.MarkTested(types.WithoutType(mi, allT))
+			mi = types.MarkTested(c.mt.WithoutType(mi, allT))
 		}
 		if listsNull && isPath {
 			af = af.with(mkFacts(nn(p)))
 		}
 	}
-	if !hasDefault && !exhaustive(s, covered) {
+	if !hasDefault && !c.exhaustive(s, covered) {
 		c.m("", ty("type", s)).diag("non-exhaustive", n.Span())
 	}
-	return c.depthLimit(n, types.JoinAll(arms))
+	return c.depthLimit(n, c.mt.JoinAll(arms))
 }
 
-func exhaustive(s *types.Type, covered map[string]bool) bool {
+func (c *checker) exhaustive(s *types.Type, covered map[string]bool) bool {
 	if !types.Finite(s) {
 		return false
 	}
@@ -880,6 +1096,7 @@ func exhaustive(s *types.Type, covered map[string]bool) bool {
 		return false
 	}
 	for _, l := range s.Lits() {
+		c.mt.Tick()
 		if !covered["s:"+l] {
 			return false
 		}
@@ -896,7 +1113,7 @@ func (c *checker) try(n *syntax.Try, fs facts) *types.Type {
 		c.setSlot(n, errorType)
 	}
 	h := c.synth(n.Handler, fs)
-	return c.depthLimit(n, types.Join(b, h))
+	return c.depthLimit(n, c.mt.Join(b, h))
 }
 
 // constLine checks a const line (12.1).
@@ -942,7 +1159,7 @@ func (c *checker) constLine(k *syntax.Const, fs facts) {
 							if lam.Result == nil {
 								c.fitForm(lam.Body, info.result, want, formResult)
 							} else {
-								ok, used := types.Fits(info.result, want)
+								ok, used := c.mt.Fits(info.result, want)
 								if !ok {
 									c.m("result", ty("expected", want), ty("found", info.result)).diag("result-mismatch", lam.Body.Span())
 								} else if used {
@@ -1036,7 +1253,7 @@ func (c *checker) bindParam(p *syntax.Param, a *types.Type, given bool, fs facts
 	if p.Default != nil {
 		d := c.synth(p.Default, fs)
 		if given {
-			t = c.limitAt(p.Pattern.Span(), types.Join(types.Nonnull(a), d))
+			t = c.limitAt(p.Pattern.Span(), c.mt.Join(c.mt.Nonnull(a), d))
 		} else {
 			t = d
 		}
@@ -1147,7 +1364,7 @@ func (c *checker) mapPat(p *syntax.MapPat, v *types.Type, bound syntax.Span, fs 
 		if f.Default != nil {
 			rt := c.readField(r, types.Shown(v), f.Key, f.KeySpan, f.KeySpan, true, false)
 			d := c.synth(f.Default, fs)
-			t = c.limitAt(bound, types.Join(types.Nonnull(rt), d))
+			t = c.limitAt(bound, c.mt.Join(c.mt.Nonnull(rt), d))
 		} else {
 			c.inPattern = true
 			t = c.readField(r, types.Shown(v), f.Key, f.KeySpan, f.KeySpan, false, false)
@@ -1156,7 +1373,7 @@ func (c *checker) mapPat(p *syntax.MapPat, v *types.Type, bound syntax.Span, fs 
 		c.setSlot(f, t)
 	}
 	if p.Rest != nil {
-		c.setSlot(p.Rest, types.RecType(types.Without(r, named)))
+		c.setSlot(p.Rest, types.RecType(c.mt.Without(r, named)))
 	}
 }
 
@@ -1200,7 +1417,7 @@ func (c *checker) listPat(p *syntax.ListPat, v *types.Type, bound syntax.Span, f
 	for _, e := range p.Elems {
 		if e.Default != nil {
 			d := c.synth(e.Default, fs)
-			c.setSlot(e.Name, c.limitAt(bound, types.Join(types.Nonnull(elem), d)))
+			c.setSlot(e.Name, c.limitAt(bound, c.mt.Join(c.mt.Nonnull(elem), d)))
 			continue
 		}
 		c.site("index", e.Name.Span())
@@ -1212,16 +1429,16 @@ func (c *checker) listPat(p *syntax.ListPat, v *types.Type, bound syntax.Span, f
 }
 
 // neverEqual is the condition of never-equal (8.2, 8.4, 8.5, 11.2).
-func neverEqual(a, b *types.Type) bool {
-	return !a.IsNever() && !b.IsNever() && !types.Overlap(a, b) && !a.IsExactlyNull() && !b.IsExactlyNull()
+func (c *checker) neverEqual(a, b *types.Type) bool {
+	return !a.IsNever() && !b.IsNever() && !c.mt.Overlap(a, b) && !a.IsExactlyNull() && !b.IsExactlyNull()
 }
 
 // rendered checks a rendered expression (7.3).
 func (c *checker) rendered(n syntax.Node, t *types.Type) {
 	switch {
-	case types.HasOpaque(t):
+	case c.mt.HasOpaque(t):
 		c.m("rendered", ty("type", t)).diag("kind", n.Span())
-	case types.HasAny(t):
+	case c.mt.HasAny(t):
 		c.dyn(n.Span())
 	}
 }
@@ -1248,11 +1465,11 @@ func (c *checker) as(n *syntax.As, fs facts) *types.Type {
 	}
 	switch {
 	case s.IsNever():
-	case types.SurelyFits(s, t):
+	case c.mt.SurelyFits(s, t):
 		if is {
 			constant("always-truthy")
 		}
-	case types.Disjoint(s, t):
+	case c.mt.Disjoint(s, t):
 		if is {
 			constant("always-falsy")
 		} else {
@@ -1306,7 +1523,7 @@ func (c *checker) fieldFactsOk(q syntax.Node, ss []string) (t, f facts, ok bool)
 	if !ok {
 		return nil, nil, false
 	}
-	h, a := types.HitAll(m, key, ss)
+	h, a := c.mt.HitAll(m, key, ss)
 	if !h.IsNever() { // item 6: no fact with no variant
 		t = mkFacts(fact{p: p, kind: factConforms, t: h, field: true}, nn(p))
 	}

@@ -493,7 +493,8 @@ class Lexer {
     const cps = this.cps;
     const start = this.pos;
     const quote = cps[start];
-    const out: number[] = [];
+    // The code points of the value, made at the first escape: a string with none is a range of the text.
+    let out: number[] | null = null;
     let i = start + 1;
     for (;;) {
       if (i >= cps.length) {
@@ -513,15 +514,19 @@ class Lexer {
         if (n === LF || n === CR) {
           this.fail("unterminated-string", start, i + 1, "string");
         }
+        if (out === null) {
+          out = [];
+          for (let k = start + 1; k < i; k++) out.push(cps[k]);
+        }
         i = this.escape(i, false, out);
         continue;
       }
-      out.push(c);
+      if (out !== null) out.push(c);
       i++;
     }
     this.pos = i;
     const t = this.tok("string", start, i, quote === DQ ? '"' : "'");
-    t.str = fromCodePoints(out);
+    t.str = out === null ? fromCodePoints(cps, start + 1, i - 1) : fromCodePoints(out);
     t.quote = quote === DQ ? '"' : "'";
     return t;
   }

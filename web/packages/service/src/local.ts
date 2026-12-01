@@ -3,10 +3,21 @@
 // pages whose programs are small. A browser page should use workerService.
 
 import type { Description } from "@deepnoodle/risor";
+import { checkTimeoutOf } from "./defaults.ts";
 import { Engine } from "./engine.ts";
 import type { CheckOptions, RisorEnvironment, RisorService, RunOptions } from "./types.ts";
 
-export function localService(): RisorService {
+export interface LocalServiceOptions {
+  /**
+   * The deadline of each check, in milliseconds, or null for none. Default
+   * 2,000. A check past it gives the problem `check-limit`; completion and
+   * hover give nothing.
+   */
+  checkTimeoutMs?: number | null;
+}
+
+export function localService(options: LocalServiceOptions = {}): RisorService {
+  const checkTimeoutMs = checkTimeoutOf(options.checkTimeoutMs);
   const engine = new Engine();
   let next = 1;
   return {
@@ -16,7 +27,7 @@ export function localService(): RisorService {
       // Open again after a release: React's StrictMode releases in an
       // effect's cleanup and then uses the same object.
       const ready = () => {
-        if (!open) engine.open(id, description);
+        if (!open) engine.open(id, description, checkTimeoutMs);
         open = true;
         return id;
       };

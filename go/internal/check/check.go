@@ -89,7 +89,7 @@ func (c *checker) named(n syntax.Node) *checker {
 // fails: the template names the parameters, w is the operator of in-left
 // or the call of body.
 func (c *checker) mustFitM(sp syntax.Span, t, want *types.Type, code, tmpl, w string) bool {
-	ok, used := types.Fits(t, want)
+	ok, used := c.mt.Fits(t, want)
 	if !ok {
 		switch tmpl {
 		case "in-left":
@@ -188,6 +188,10 @@ type Result struct {
 	// EntryTypes holds the checked result type of each valid exported entry
 	// point, by name (package F16 slice D2, 12.6).
 	EntryTypes map[string]*types.Type
+	// Stopped is the template of check-limit, deadline or cancelled, when
+	// the check passed its deadline or was cancelled (20.8); else "". Diags
+	// is then that diagnostic alone, and the types are those found so far.
+	Stopped string
 }
 
 // MaxUses is the most lambda body checks of 20.3; MaxText is the most code
@@ -260,11 +264,12 @@ func (f fact) typ() *types.Type {
 type lazyUnite struct {
 	a, b fact
 	t    *types.Type
+	m    *types.Meter // the meter of the check that made it
 }
 
 func (u *lazyUnite) force() *types.Type {
 	if u.t == nil {
-		u.t = types.Unite(u.a.typ(), u.b.typ())
+		u.t = u.m.Unite(u.a.typ(), u.b.typ())
 		u.a, u.b = fact{}, fact{}
 	}
 	return u.t
@@ -280,8 +285,8 @@ func nn(p path) fact { return fact{p: p} }
 
 // same reports whether two facts are one fact, for the ∩ of 10.5: about one
 // type by F17 12.5 item 10, which makes no computation of pairs.
-func (a fact) same(b fact) bool {
-	return a.kind == b.kind && a.p.equal(b.p) && (a.kind == factNonnull || a.kind == factNull || types.OneFactType(a.typ(), b.typ()))
+func (a fact) same(m *types.Meter, b fact) bool {
+	return a.kind == b.kind && a.p.equal(b.p) && (a.kind == factNonnull || a.kind == factNull || m.OneFactType(a.typ(), b.typ()))
 }
 
 // lamInfo is where a const-bound lambda was written. once marks a lambda
@@ -297,6 +302,16 @@ type lamInfo struct {
 }
 
 type checker struct {
+	// mt tests the check deadline and the cancellation signal (20.8): at
+	// each node, and in each operation on types. Nil when the check has
+	// neither.
+	mt *types.Meter
+	// stopped is the template of check-limit when mt ended the check.
+	stopped string
+	// memos bounds the memos of apply the check keeps.
+	memos memoRing
+	// litTypes is the type of each string literal text met, made once.
+	litTypes map[string]*types.Type
 	// factSizes are the numbers of distinct members of the host facts, for
 	// someNotNull; made when first read.
 	factSizes []int
@@ -345,12 +360,21 @@ func (c *checker) setTy(n syntax.Node, t *types.Type) {
 	}
 }
 
-// Check runs the type rules on a program whose names res resolved.
-func Check(prog *syntax.Program, res *static.Result, env *Env, exp Expect) *Result {
+// Check runs the type rules on a program whose names res resolved. m tests
+// the check deadline and the cancellation signal (20.8); it may be nil.
+func Check(prog *syntax.Program, res *static.Result, env *Env, exp Expect, m *types.Meter) *Result {
 	var c checker
-	t := c.run(prog, res, env, exp, false)
+	t := c.run(prog, res, env, exp, false, m)
+	if AfterRun != nil {
+		AfterRun(m)
+	}
 	return c.result(prog, t)
 }
+
+// AfterRun, when set, is called when the rules of a check have been
+// applied and before its result is assembled, with the check's meter: a
+// test stops the check there.
+var AfterRun func(*types.Meter)
 
 // run is the one path of a check, for Check and CheckTypes: it applies
 // the rules, leaves what it recorded in c, and gives the program's type.
@@ -358,8 +382,9 @@ func Check(prog *syntax.Program, res *static.Result, env *Env, exp Expect) *Resu
 //
 // With first, it also records the types of the first check of each node
 // and slot (firstTy, firstSlots).
-func (c *checker) run(prog *syntax.Program, res *static.Result, env *Env, exp Expect, first bool) (out *types.Type) {
+func (c *checker) run(prog *syntax.Program, res *static.Result, env *Env, exp Expect, first bool, m *types.Meter) (out *types.Type) {
 	*c = checker{
+		mt:  m,
 		env: env, res: res,
 		slots:      make([]*types.Type, res.NSlots),
 		ty:         map[syntax.Node]*types.Type{},
@@ -378,22 +403,31 @@ func (c *checker) run(prog *syntax.Program, res *static.Result, env *Env, exp Ex
 		c.firstTy = map[syntax.Node]*types.Type{}
 		c.firstSlots = make([]*types.Type, res.NSlots)
 	}
-	c.findUses(prog)
 	// F17 12.5: a computation past the pair bound ends the check. Its one
 	// diagnostic is check-limit, on the innermost node in progress. The
 	// lambda text of 20.3 ends it the same way, on the use or the lambda
-	// argument whose check passed the limit.
+	// argument whose check passed the limit. A check past its deadline, or
+	// cancelled, ends with check-limit and no span (20.8).
 	defer func() {
 		if r := recover(); r != nil {
-			ps, ok := r.(stopCheck)
-			if !ok {
+			c.diags = nil
+			switch ps := r.(type) {
+			case stopCheck:
+				c.m(ps.tmpl).diag("check-limit", ps.sp)
+			case *types.Stopped:
+				c.stopped = ps.Tmpl
+				// No span: Result.Stopped marks it (20.8 item 4).
+				c.diags = []Diag{{Code: "check-limit", Tmpl: ps.Tmpl}}
+			default:
 				panic(r)
 			}
-			c.diags = nil
-			c.m(ps.tmpl).diag("check-limit", ps.sp)
 			out = types.Never
 		}
 	}()
+	// The first test is before any work: a deadline of zero, or a signal
+	// cancelled before the check, ends it here (20.8 item 5).
+	c.mt.Tick()
+	c.findUses(prog)
 	var fs facts
 	for _, k := range prog.Consts {
 		c.constLine(k, fs)
@@ -414,20 +448,55 @@ func (c *checker) run(prog *syntax.Program, res *static.Result, env *Env, exp Ex
 	return t
 }
 
+// result assembles the result of the check. A stop while it is assembled
+// ends the check as a stop before does (20.8 item 4): the loops over the
+// diagnostics, the sites and the nodes test the meter, and so does the end,
+// so a result is given only when no stop came before it was whole.
 func (c *checker) result(prog *syntax.Program, t *types.Type) *Result {
+	if c.stopped == "" {
+		var r *Result
+		func() {
+			defer func() {
+				if x := recover(); x != nil {
+					ps, ok := x.(*types.Stopped)
+					if !ok {
+						panic(x)
+					}
+					c.stopped = ps.Tmpl
+					c.diags = []Diag{{Code: "check-limit", Tmpl: ps.Tmpl}}
+					t = types.Never
+				}
+			}()
+			r = c.assemble(prog, t)
+			c.mt.Tick()
+		}()
+		if c.stopped == "" {
+			return r
+		}
+	}
+	// The check ended: its one diagnostic is check-limit (20.8 item 4).
+	return &Result{Type: t, Diags: c.diags, Stopped: c.stopped, Dynamic: map[syntax.Span]bool{},
+		Host: c.hostSites, Value: c.valueSites, EntryTypes: c.entryTypes}
+}
+
+func (c *checker) assemble(prog *syntax.Program, t *types.Type) *Result {
 	r := &Result{Type: t, Dynamic: c.covered(prog), Host: c.hostSites, Value: c.valueSites, EntryTypes: c.entryTypes}
 	type dk struct {
 		code, class string
 		sp          syntax.Span
 	}
 	seen := map[dk]bool{}
-	for _, d := range c.diags {
+	for i, d := range c.diags {
+		if i&1023 == 0 {
+			c.mt.Tick()
+		}
 		if k := (dk{d.Code, d.Class, d.Span}); !seen[k] {
 			seen[k] = true
 			r.Diags = append(r.Diags, d)
 		}
 	}
 	sort.Slice(r.Diags, func(i, j int) bool {
+		c.mt.Tick()
 		a, b := r.Diags[i], r.Diags[j]
 		if a.Span != b.Span {
 			if a.Span.Start != b.Span.Start {
@@ -437,23 +506,33 @@ func (c *checker) result(prog *syntax.Program, t *types.Type) *Result {
 		}
 		return a.Code < b.Code
 	})
-	sseen := map[Site]bool{}
-	for _, s := range c.sites {
-		if !sseen[s] {
-			sseen[s] = true
-			r.Sites = append(r.Sites, s)
-		}
-	}
-	sort.Slice(r.Sites, func(i, j int) bool {
-		a, b := r.Sites[i], r.Sites[j]
-		if a.Span != b.Span {
-			if a.Span.Start != b.Span.Start {
-				return a.Span.Start < b.Span.Start
+	// The sites in order, each once: two equal sites are adjacent once
+	// sorted, so no set of them is kept.
+	if len(c.sites) > 0 {
+		r.Sites = append(make([]Site, 0, len(c.sites)), c.sites...)
+		sort.Slice(r.Sites, func(i, j int) bool {
+			c.mt.Tick()
+			a, b := r.Sites[i], r.Sites[j]
+			if a.Span != b.Span {
+				if a.Span.Start != b.Span.Start {
+					return a.Span.Start < b.Span.Start
+				}
+				return a.Span.End < b.Span.End
 			}
-			return a.Span.End < b.Span.End
+			return a.Class < b.Class
+		})
+		n := 1
+		for i, s := range r.Sites[1:] {
+			if i&1023 == 0 {
+				c.mt.Tick()
+			}
+			if s != r.Sites[n-1] {
+				r.Sites[n] = s
+				n++
+			}
 		}
-		return a.Class < b.Class
-	})
+		r.Sites = r.Sites[:n]
+	}
 	return r
 }
 
@@ -508,9 +587,9 @@ func (c *checker) tested(n syntax.Node, t *types.Type) {
 		return
 	}
 	switch {
-	case types.Falsy(t).IsNever():
+	case c.mt.Falsy(t).IsNever():
 		c.diags = append(c.diags, Diag{Code: "always-truthy", Span: n.Span(), Class: "constant-condition", Params: []messages.Param{ty("type", t)}})
-	case types.Truthy(t).IsNever():
+	case c.mt.Truthy(t).IsNever():
 		c.diags = append(c.diags, Diag{Code: "always-falsy", Span: n.Span(), Class: "constant-condition", Params: []messages.Param{ty("type", t)}})
 	}
 }
@@ -519,7 +598,7 @@ func (c *checker) tested(n syntax.Node, t *types.Type) {
 func (c *checker) mustFit(sp syntax.Span, t, want *types.Type, code string) bool {
 	pend := c.pend
 	c.pend = pending{}
-	ok, used := types.Fits(t, want)
+	ok, used := c.mt.Fits(t, want)
 	if !ok {
 		c.pend = pend
 		c.diag(code, sp)
@@ -535,7 +614,7 @@ func (c *checker) mustFit(sp syntax.Span, t, want *types.Type, code string) bool
 func (c *checker) nullable(sp syntax.Span, t *types.Type) *types.Type {
 	if t.HasNull() && !t.IsAny() {
 		c.m("", ty("type", t)).diag("maybe-null", sp)
-		return types.Nonnull(t)
+		return c.mt.Nonnull(t)
 	}
 	return t
 }
@@ -554,7 +633,11 @@ func (c *checker) setSlot(key any, t *types.Type) {
 // (13.9).
 func (c *checker) findUses(prog *syntax.Program) {
 	// A reference of a lambda to its own name is no use (13.9).
+	i := 0
 	for n, callee := range c.res.Calls {
+		if i++; i&1023 == 0 {
+			c.mt.Tick()
+		}
 		if callee.Kind == static.Lambda && !c.res.SelfRefs[n] {
 			c.used[callee.Lambda] = true
 		}
@@ -571,6 +654,7 @@ func (c *checker) findUses(prog *syntax.Program) {
 		}
 	}
 	syntax.Walk(prog, func(n syntax.Node) bool {
+		c.mt.Tick()
 		switch n := n.(type) {
 		case *syntax.Call:
 			mark(n.Args)
@@ -631,10 +715,15 @@ func init() {
 // const line, the site on its value covers its pattern.
 func (c *checker) covered(prog *syntax.Program) map[syntax.Span]bool {
 	out := map[syntax.Span]bool{}
+	i := 0
 	for sp := range c.dynSites {
+		if i++; i&1023 == 0 {
+			c.mt.Tick()
+		}
 		out[sp] = true
 	}
 	syntax.Walk(prog, func(n syntax.Node) bool {
+		c.mt.Tick()
 		var kids []syntax.Node
 		switch n := n.(type) {
 		case *syntax.Const:

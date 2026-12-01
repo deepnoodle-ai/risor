@@ -5,21 +5,30 @@ package types
 
 // SurelyFits reports whether every value of S conforms to T: Fits(S, T)
 // holds and did not use any. any surely fits only any.
-func SurelyFits(s, t *Type) bool {
+func SurelyFits(s, t *Type) bool { return (*Meter)(nil).SurelyFits(s, t) }
+
+// SurelyFits is SurelyFits, metered.
+func (m *Meter) SurelyFits(s, t *Type) bool {
 	if t.any {
 		return true
 	}
 	if s.any {
 		return false
 	}
-	ok, used := Fits(s, t)
+	ok, used := m.Fits(s, t)
 	return ok && !used
 }
 
 // alts gives the alternatives of a type, each as a type of one
 // alternative. A literal set is one alternative.
-func alts(t *Type) []*Type {
-	var out []*Type
+//
+// Without withVariants, the variants of the map alternative are left out.
+func alts(m *Meter, t *Type, withVariants bool) []*Type {
+	vs := variants(t)
+	if !withVariants {
+		vs = nil
+	}
+	out := make([]*Type, 0, 6+len(vs)+len(t.opaque)+len(t.vars))
 	if t.null {
 		out = append(out, Null)
 	}
@@ -41,10 +50,12 @@ func alts(t *Type) []*Type {
 	if t.list != nil {
 		out = append(out, &Type{list: t.list})
 	}
-	for _, v := range variants(t) { // F5: each variant is an alternative
-		out = append(out, &Type{rec: v})
+	for _, v := range vs { // F5: each variant is an alternative
+		m.Tick()
+		out = append(out, v.altType())
 	}
 	for _, o := range t.opaque {
+		m.Tick()
 		out = append(out, Opaque(o))
 	}
 	for _, v := range t.vars {
@@ -55,8 +66,11 @@ func alts(t *Type) []*Type {
 
 // SurelyFitsFact is SurelyFits for a rule of facts (F17 12.5 item 10): a
 // test that passes the bound of pairs does not hold, and ends nothing.
-func SurelyFitsFact(s, t *Type) (ok bool) {
-	if Guard(func() { ok = SurelyFits(s, t) }) {
+func SurelyFitsFact(s, t *Type) (ok bool) { return (*Meter)(nil).SurelyFitsFact(s, t) }
+
+// SurelyFitsFact is SurelyFitsFact, metered.
+func (m *Meter) SurelyFitsFact(s, t *Type) (ok bool) {
+	if Guard(func() { ok = m.SurelyFits(s, t) }) {
 		return false
 	}
 	return ok
@@ -66,21 +80,27 @@ func SurelyFitsFact(s, t *Type) (ok bool) {
 // type (F17 12.5 item 10, R418): the two are identical as written, or the
 // same by structure with no reference at any depth of either. It enters no
 // pair.
-func OneFactType(a, b *Type) bool {
-	if identical(a, b) {
+func OneFactType(a, b *Type) bool { return (*Meter)(nil).OneFactType(a, b) }
+
+// OneFactType is OneFactType, metered.
+func (m *Meter) OneFactType(a, b *Type) bool {
+	if identical(m, a, b) {
 		return true
 	}
-	if hasDeepRefs(a) || hasDeepRefs(b) {
+	if hasDeepRefs(m, a) || hasDeepRefs(m, b) {
 		return false
 	}
-	return Equal(a, b)
+	return m.Equal(a, b)
 }
 
 // WithoutType is without(X, T): the type left of X when a value of type X
 // is known not to conform to T. It applies a does-not-conform fact, so a
 // test in it that passes the bound of pairs does not hold, and the
 // alternative or the variant stays (F17 12.5 item 10).
-func WithoutType(x, t *Type) *Type {
+func WithoutType(x, t *Type) *Type { return (*Meter)(nil).WithoutType(x, t) }
+
+// WithoutType is WithoutType, metered.
+func (m *Meter) WithoutType(x, t *Type) *Type {
 	if x.IsAny() {
 		return Any
 	}
@@ -90,9 +110,10 @@ func WithoutType(x, t *Type) *Type {
 	if len(x.refs) > 0 {
 		p := x.plain()
 		for _, n := range x.refs {
+			m.Tick()
 			r := Ref(n)
 			if SharesKind(r, t) || (n.def.null && t.HasNull()) {
-				p = mergeKinds(p, n.def)
+				p = mergeKinds(m, p, n.def)
 			} else {
 				kept = append(kept, n)
 			}
@@ -100,10 +121,33 @@ func WithoutType(x, t *Type) *Type {
 		x = p
 	}
 	out := Never
+	// With x's map alternative an ordered union, and T's map alternative
+	// records that each require its tag with a set of strings, a variant
+	// can surely fit T only when its tag set holds one of those strings:
+	// another fails the fit at the tag. So only the variants of those
+	// strings are tested, and the variants left are picked from the union
+	// (pick). TestWithoutTypeByTag compares it with the test of each.
+	var drop []int
+	byTag := false
+	if u := x.uni; u != nil && u.ordered && !plainOnly {
+		if ls, ok := tagLits(t, u.Tag); ok {
+			byTag = true
+			for _, i := range variantsOf(m, u, ls) {
+				if m.SurelyFitsFact(u.Variants[i].altType(), t) {
+					drop = append(drop, i)
+				}
+			}
+		}
+	}
+	as := alts(m, x, !byTag)
 	var left []*Record // the variants left, which may form a smaller union
-	tu := t.u()        // the strings T takes through a reference count too
-	for _, a := range alts(x) {
-		if SurelyFitsFact(a, t) {
+	if n := len(variants(x)); n > 0 && !byTag {
+		left = make([]*Record, 0, n)
+	}
+	tu := t.u() // the strings T takes through a reference count too
+	for _, a := range as {
+		m.Tick()
+		if m.SurelyFitsFact(a, t) {
 			continue
 		}
 		if a.rec != nil {
@@ -112,28 +156,100 @@ func WithoutType(x, t *Type) *Type {
 		}
 		if a.str == strLits && tu.str == strLits {
 			var left []string
+			kept := 0 // the text of the strings kept, saturated
 			for _, l := range a.lits {
-				if !hasString(tu.lits, l) {
+				m.Tick()
+				if !contains(tu.lits, l) {
 					left = append(left, l)
+					kept = sat(kept + StrSize(l))
 				}
 			}
 			if len(left) == 0 {
 				continue
 			}
-			a = &Type{str: strLits, lits: left}
+			a = &Type{str: strLits, lits: left, litx: int32(kept) + 1}
 		}
-		out = Join(out, a)
+		out = m.Join(out, a)
 	}
-	if len(left) > 0 {
-		var m *Type
-		if Guard(func() { m = MapOfVariants(left) }) {
+	if byTag {
+		keep := make([]int, 0, len(x.uni.Variants)-len(drop))
+		for i, j := 0, 0; i < len(x.uni.Variants); i++ {
+			if j < len(drop) && drop[j] == i {
+				j++
+				continue
+			}
+			keep = append(keep, i)
+		}
+		if len(keep) > 0 {
+			var mv *Type
+			if Guard(func() { mv = m.pick(x, keep) }) {
+				mv = x // as below
+			}
+			out = WithMap(out, mv)
+		}
+	} else if len(left) > 0 {
+		var mv *Type
+		if Guard(func() { mv = m.MapOfVariants(left) }) {
 			// The flat of the variants left passes the bound: no variant
 			// is dropped, which narrows less (12.5 item 10).
-			m = x
+			mv = x
 		}
-		out = WithMap(out, m)
+		out = WithMap(out, mv)
 	}
 	return withRefs(out, kept)
+}
+
+// tagLits gives the strings of key tag that a record of t can have, when
+// t is not any, has no reference at the top, and each record of its map
+// alternative requires tag with a literal set: the strings of those sets,
+// sorted, or none when t has no map alternative. Otherwise false.
+func tagLits(t *Type, tag string) ([]string, bool) {
+	if t.any || len(t.refs) > 0 {
+		return nil, false
+	}
+	if t.rec == nil {
+		return nil, true
+	}
+	if t.uni != nil && t.uni.Tag == tag {
+		return t.uni.tagType.lits, true
+	}
+	var ls []string
+	for _, r := range ownVariants(t) {
+		f, ok := r.field(tag)
+		if !ok || f.Optional || !litOnly(f.Type) {
+			return nil, false
+		}
+		ls = append(ls, f.Type.lits...)
+	}
+	if len(ownVariants(t)) > 1 {
+		ls = Lit(ls...).lits
+	}
+	return ls, true
+}
+
+// variantsOf gives the indices, increasing, of the variants of the
+// ordered union u whose tag sets hold a string of the sorted ls.
+func variantsOf(m *Meter, u *Union, ls []string) []int {
+	var out []int
+	if len(ls) <= len(u.Variants) {
+		for _, s := range ls {
+			m.Tick()
+			if i := findVariant(u, s); i >= 0 && (len(out) == 0 || out[len(out)-1] != i) {
+				out = append(out, i)
+			}
+		}
+		return out
+	}
+	for i, v := range u.Variants {
+		for _, s := range tagSet(v, u.Tag) {
+			m.Tick()
+			if contains(ls, s) {
+				out = append(out, i)
+				break
+			}
+		}
+	}
+	return out
 }
 
 func hasString(xs []string, s string) bool {
@@ -150,31 +266,43 @@ func hasString(xs []string, s string) bool {
 // references it is one computation of F17 12.5: a pair met again while in
 // progress is not shown disjoint, and a pair shown disjoint is disjoint at
 // once when met again.
-func Disjoint(a, b *Type) bool { return (&rctx{}).disjoint(a, b) }
+func Disjoint(a, b *Type) bool { return (*Meter)(nil).Disjoint(a, b) }
+
+// Disjoint is Disjoint, metered.
+func (m *Meter) Disjoint(a, b *Type) bool {
+	c := newRctx(m)
+	r := c.disjoint(a, b)
+	c.done()
+	return r
+}
 
 func (c *rctx) disjoint(a, b *Type) bool {
+	c.m.Tick()
 	if a.IsNever() || b.IsNever() {
 		return true
 	}
 	if len(a.refs) == 0 && len(b.refs) == 0 {
-		if !memoOK(a, b) {
+		if !memoOK(c.m, a, b) {
 			return c.disjointPlain(a, b)
 		}
-		k := pairT{a, b}
-		if r, ok := c.disjMemo[k]; ok {
+		if c.memoFirst() {
+			return c.disjointPlain(a, b)
+		}
+		k := boolKey{pairT{a, b}, true}
+		if r, ok := c.boolMemo[k]; ok {
 			return r
 		}
 		r := c.disjointPlain(a, b)
-		if c.disjMemo == nil {
-			c.disjMemo = map[pairT]bool{}
+		if c.boolMemo == nil {
+			c.boolMemo = map[boolKey]bool{}
 		}
-		c.disjMemo[k] = r
+		c.boolMemo[k] = r
 		return r
 	}
 	// F17 12.5 item 5: the same reference on both sides, or two types
 	// identical as written, are equal at once, so not disjoint, and no
 	// pair is entered.
-	if a == b || identical(a, b) {
+	if a == b || identical(c.m, a, b) {
 		return false
 	}
 	if c.find(c.disjt, a, b) {
@@ -215,7 +343,8 @@ func (c *rctx) disjointPlain(a, b *Type) bool {
 			return false
 		}
 		for _, l := range a.lits {
-			if hasString(b.lits, l) {
+			c.m.Tick()
+			if contains(b.lits, l) {
 				return false
 			}
 		}
@@ -227,6 +356,7 @@ func (c *rctx) disjointPlain(a, b *Type) bool {
 		// F5 4.5: unless every variant of a is disjoint from every one of b.
 		for _, va := range variants(a) {
 			for _, vb := range variants(b) {
+				c.m.Tick()
 				if !c.disjointRec(va, vb) {
 					return false
 				}
@@ -234,7 +364,8 @@ func (c *rctx) disjointPlain(a, b *Type) bool {
 		}
 	}
 	for _, o := range a.opaque {
-		if hasString(b.opaque, o) {
+		c.m.Tick()
+		if contains(b.opaque, o) {
 			return false
 		}
 	}
@@ -254,6 +385,7 @@ func (c *rctx) disjointRec(a, b *Record) bool {
 	}
 	i, j := 0, 0
 	for i < len(a.Fields) || j < len(b.Fields) {
+		c.m.Tick()
 		var k string
 		switch {
 		case j >= len(b.Fields) || (i < len(a.Fields) && a.Fields[i].Key < b.Fields[j].Key):

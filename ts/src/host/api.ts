@@ -14,7 +14,7 @@
 import type { Diagnostic as InnerDiagnostic } from "../syntax/diagnostic.ts";
 import { parse as parseSource } from "../syntax/parser.ts";
 import { Source, SOURCE_LIMIT, validSourceLimit } from "../syntax/source.ts";
-import type { Position } from "../syntax/source.ts";
+import type { LineSpan, Position } from "../syntax/source.ts";
 import { arity, parseSignature } from "../types/typetext.ts";
 import { compileProgram, HostError } from "../eval/compile.ts";
 import type { CallHandle, CompiledEntry, CompileEnv, HostImpl, Remaining } from "../eval/compile.ts";
@@ -31,6 +31,8 @@ import { ABSENT, Classifier, DEFAULT_CLASSIFIER, div64, jsonString, mapGet, mapK
 import { boundedJson, DEFAULT_SIZE_LIMIT, maxWeight } from "../value/bounded.ts";
 import { declare, DEFAULT_LIMITS } from "./env.ts";
 import { check, spanKey } from "../types/check.ts";
+import type { SpanKey } from "../types/check.ts";
+import { withCheckBudget } from "../types/budget.ts";
 import type { CheckEnv, CheckSig, Expected as CheckExpected, Site as InnerSite } from "../types/check.ts";
 import { depth, fromNode, isAny, kindCount, NEVER, printType, printUnfolded, opaque as opaqueType, record as recordInner, SIZE_LIMIT, soleRef, typeSize, unfold, withNull } from "../types/type.ts";
 import type { Field as InnerField, Ref as InnerRef, Type as InnerType } from "../types/type.ts";
@@ -158,6 +160,16 @@ export interface Limits {
   allocation?: number | null;
   /** The deadline of one run, in milliseconds, or `null` for none (default). */
   deadlineMs?: number | null;
+  /**
+   * The deadline of one check, in milliseconds from its start, or `null` for
+   * none (default). It bounds every check of the environment: `check`,
+   * `compile`, a load, a template's program, a case of the test runner.
+   * Past it a check fails with one diagnostic, `check-limit`, of phase
+   * `check`, with no span; completion and hover give their empty result. It
+   * is not the run's deadline, and it is not described. A host that checks
+   * text it did not write sets it (05-types.md 20.8).
+   */
+  checkDeadlineMs?: number | null;
   /** Maximum call and value-walk depth, from 1 to 400 (default 200). */
   depth?: number;
 }
@@ -364,6 +376,11 @@ export function buildEnv(options: InternalEnvOptions = {}): Env {
   if (t !== undefined && t !== null && (typeof t !== "number" || !Number.isFinite(t) || t < 0)) {
     throw declareError("bad-limit", "the deadline must be a number of milliseconds of 0 or more, or off");
   }
+  // 03 3.3.4, 05 20.8 item 1: a negative check deadline is bad-limit, as a negative deadline is.
+  const ct = limits.checkDeadlineMs;
+  if (ct !== undefined && ct !== null && (typeof ct !== "number" || !Number.isFinite(ct) || ct < 0)) {
+    throw declareError("bad-limit", "the check deadline must be a number of milliseconds of 0 or more, or off");
+  }
   const varTypes = options.varTypes === undefined ? undefined : Object.fromEntries(Object.entries(options.varTypes).map(([k, v]) => [k, innerType(v)]));
   const decls: Declarations = {
     version: options.version,
@@ -393,7 +410,7 @@ export function buildEnv(options: InternalEnvOptions = {}): Env {
   const removed = new Set(options.without ?? []);
   const d = declare(decls, new Set([...FUNCTIONS.keys()].filter((k) => !removed.has(k))));
   if (!d.ok) throw new RisorError(d.diagnostics.map((x) => publicDiagnostic(x, null)));
-  return newEnv(d.env, options, limits.deadlineMs ?? null);
+  return newEnv(d.env, options, limits.deadlineMs ?? null, limits.checkDeadlineMs ?? null);
 }
 
 /** The internal type of a JSON Schema with options. Throws RisorError `bad-type`. */
@@ -621,6 +638,19 @@ export interface CompileOptions {
   expected?: Expected;
   /** Package F16 slice D2: expected result type for each named entry point (f16 12.3 item 5). */
   entryExpected?: Record<string, EntryExpected>;
+  /**
+   * Cancels the check (05-types.md 20.8): a check that sees it aborted fails
+   * with `check-limit`, of phase `check`, with no span. A check is
+   * synchronous, so the signal is seen only if it is aborted before the call,
+   * or by code the check itself runs (a getter of a signal-like object).
+   */
+  signal?: AbortSignal;
+}
+
+/** Options for `env.check` (03 3.2.1). */
+export interface CheckOptions {
+  /** Cancels the check, as `CompileOptions.signal` does (05-types.md 20.8). */
+  signal?: AbortSignal;
 }
 
 /** What a load takes besides the environment and the text (package F10, f10 5.1). */
@@ -629,7 +659,7 @@ export interface LoadOptions extends SourceOptions {
   expected: string | { schema: unknown } | { type: Type };
   /** The variables of the run (03 3.4.1). */
   vars?: Vars;
-  /** Optional cancellation signal for step 3 (run). */
+  /** Optional cancellation signal for step 2 (check, 05-types.md 20.8) and step 3 (run). */
   signal?: AbortSignal;
   /** The most failures step 4 reports (f10 5.2 item 1). Default 1; below 1 is read as 1. */
   max?: number;
@@ -791,6 +821,39 @@ function sitesOf(sites: InnerSite[], source: Source): Site[] {
   return sites.map((x) => ({ class: x.class, span: spanOf(source, x.span) }));
 }
 
+/**
+ * The checker's sites of a check result whose `sites` are not yet made: a
+ * long chain has a site at each step, and the outcome command writes each as
+ * its four numbers (03 3.7.7 item 5), with no Span made.
+ */
+const unmadeSites = new WeakMap<CheckResult, { sites: InnerSite[]; source: Source }>();
+
+/** A check result whose `sites` are made when first read. */
+function lazyCheckResult(type: Type, inner: InnerSite[], source: Source, entries: readonly Entry[]): CheckResult {
+  const r = { type } as CheckResult;
+  const made = (sites: Site[]): Site[] => {
+    unmadeSites.delete(r);
+    Object.defineProperty(r, "sites", { value: sites, writable: true, enumerable: true, configurable: true });
+    return sites;
+  };
+  Object.defineProperty(r, "sites", {
+    enumerable: true,
+    configurable: true,
+    get: () => made(sitesOf(inner, source)),
+    set: made,
+  });
+  r.entries = entries;
+  unmadeSites.set(r, { sites: inner, source });
+  return r;
+}
+
+/** Internal: the sites of a check result, each as its class and four numbers (03 3.7.7 item 5). */
+export function lineSitesOf(r: CheckResult): { class: string; span: LineSpan }[] {
+  const u = unmadeSites.get(r);
+  if (u === undefined) return r.sites.map((x) => ({ class: x.class, span: lineSpanOf(x.span) }));
+  return u.sites.map((x) => ({ class: x.class, span: u.source.lineSpan(x.span) }));
+}
+
 /** The names of an environment's library (05 E.2 item 8). */
 export interface LibraryNames {
   /** The functions called by name, as `len`. */
@@ -803,10 +866,11 @@ export interface LibraryNames {
   methods: { string: string[]; list: string[]; map: string[] };
 }
 
-let newEnv: (environment: Environment, options: InternalEnvOptions, deadlineMs: number | null) => Env;
+let newEnv: (environment: Environment, options: InternalEnvOptions, deadlineMs: number | null, checkDeadlineMs: number | null) => Env;
 let envOfFn: (env: Env) => Environment;
 let envClassifierFn: (env: Env) => Classifier;
 let envDeadlineMs: (env: Env) => number | null;
+let envCheckDeadlineMsFn: (env: Env) => number | null;
 let envDeclared: (env: Env) => InternalEnvOptions;
 let envNoImpl: (env: Env) => boolean;
 let setEnvNoImpl: (env: Env, v: boolean) => void;
@@ -830,14 +894,18 @@ export class Env<V = any, N = any> {
   readonly #checkEnv: CheckEnv;
   readonly #classifier: Classifier;
   readonly #deadlineMs: number | null;
+  /** 05 20.8: the deadline of each check, in milliseconds; null for none. */
+  readonly #checkDeadlineMs: number | null;
   readonly #options: InternalEnvOptions;
   readonly #docs = new Map<string, string>();
   #noImplementation = false;
 
-  private constructor(environment: Environment, options: InternalEnvOptions, deadlineMs: number | null) {
+  private constructor(environment: Environment, options: InternalEnvOptions, deadlineMs: number | null, checkDeadlineMs: number | null) {
     this.#environment = environment;
-    this.#options = options;
+    // The limits as they were given: a child inherits these (03 3.3.2), not a caller's later change to its object.
+    this.#options = options.limits === undefined ? options : { ...options, limits: { ...options.limits } };
     this.#deadlineMs = deadlineMs;
+    this.#checkDeadlineMs = checkDeadlineMs;
     const fns = new Map<string, HostImpl>();
     for (const [k, f] of Object.entries(options.functions ?? {})) fns.set(k, hostImpl(f));
     const methods = new Map<string, Map<string, HostImpl>>();
@@ -900,10 +968,11 @@ export class Env<V = any, N = any> {
   }
 
   static {
-    newEnv = (environment, options, deadlineMs) => new Env(environment, options, deadlineMs);
+    newEnv = (environment, options, deadlineMs, checkDeadlineMs) => new Env(environment, options, deadlineMs, checkDeadlineMs);
     envOfFn = (env) => env.#environment;
     envClassifierFn = (env) => env.#classifier;
     envDeadlineMs = (env) => env.#deadlineMs;
+    envCheckDeadlineMsFn = (env) => env.#checkDeadlineMs;
     envDeclared = (env) => env.#options;
     envNoImpl = (env) => env.#noImplementation;
     setEnvNoImpl = (env, v) => {
@@ -1026,11 +1095,16 @@ export class Env<V = any, N = any> {
     }
     const t = parseTypeText(text);
     if (!t.ok) fail(t.message);
+    let x: InnerType;
     try {
-      return { kind: "type", type: fromNode((t as { node: TypeNode }).node, { opaque: this.#environment.opaque, named: this.#environment.named }) };
+      x = fromNode((t as { node: TypeNode }).node, { opaque: this.#environment.opaque, named: this.#environment.named });
     } catch (e) {
       return fail((e as Error).message);
     }
+    // 05 20.7, 19.5: a declared type over the limits is bad-type, whatever form it is given in.
+    if (depth(x, 70) > 64) fail("a type deeper than 64");
+    if (typeSize(x) > SIZE_LIMIT) fail("a type larger than 100,000");
+    return { kind: "type", type: x };
   }
 
   #expectedType(e: Expected): InnerType {
@@ -1135,8 +1209,10 @@ export class Env<V = any, N = any> {
   /**
    * Check a program (03 3.2.1): the static rules and the type rules. Throws
    * RisorError of phase `declare` (a bad expected result, `no-result`, or `bad-name`) or `check`.
+   * Past the environment's check deadline, or cancelled by `options.signal`,
+   * the check fails with one diagnostic, `check-limit`, with no span (05 20.8).
    */
-  check(x: Expr, expected?: Expected, entryExpected?: Record<string, EntryExpected>): CheckResult {
+  check(x: Expr, expected?: Expected, entryExpected?: Record<string, EntryExpected>, options: CheckOptions = {}): CheckResult {
     const exp = this.#expected(expected);
     const entryExp = this.#resolveEntryExpected(entryExpected);
     const prog = exprProgram(x);
@@ -1151,7 +1227,7 @@ export class Env<V = any, N = any> {
       }
     }
     const s = staticRules(prog, this.#staticEnv, src);
-    const c = check(prog, s.resolution, this.#checkEnv, exp, s.diagnostics, src, entryExp.size > 0 ? entryExp : undefined);
+    const c = withCheckBudget(this.#checkDeadlineMs, options.signal, () => check(prog, s.resolution, this.#checkEnv, exp, s.diagnostics, src, entryExp.size > 0 ? entryExp : undefined));
     if (c.diagnostics.length > 0) throw failure(c.diagnostics, src);
     const entries = buildEntries(prog, s.resolution, this.#classifier, c.entryTypes).map((m) => m.entry);
     return { type: typeOf(c.type, this.#classifier), sites: sitesOf(c.sites, src), entries };
@@ -1228,6 +1304,7 @@ export {
   envTypeOfTextFn as envTypeOfText,
   envDeclaredTypeFn as envDeclaredType,
   envAssistCheckFn as envAssistCheck,
+  envCheckDeadlineMsFn as envCheckDeadlineMs,
 };
 
 /** The keys of `o` whose value is not undefined. */
@@ -1320,7 +1397,7 @@ export function childEnv(parent: Env, options: InternalWithOptions = {}): Env {
 }
 
 /** Internal: parse when given text, then apply the static rules and compile. Problems are data. */
-export function tryCompile(env: Env, input: string | Expr, options: CompileOptions = {}, sourceLimit: number = SOURCE_LIMIT): CompileResult {
+export function tryCompile(env: Env, input: string | Expr, options: CompileOptions = {}, sourceLimit: number = SOURCE_LIMIT, lazySites = false): CompileResult {
   const pe = envOfFn(env);
   if (envNoImpl(env) && (pe.functions.size > 0 || pe.methods.size > 0)) {
     throw declareError("no-implementation", "the environment declares a function with no implementation");
@@ -1351,20 +1428,22 @@ export function tryCompile(env: Env, input: string | Expr, options: CompileOptio
   const internals = envCompileParts(env);
   const cls = envClassifierFn(env);
   const s = staticRules(xProg, internals.staticEnv, xSrc);
-  let dynamicSpans: Set<string> | null = null;
-  let hostSpans: Set<string> | null = null;
-  let valueSpans: Set<string> | null = null;
+  let dynamicSpans: Set<SpanKey> | null = null;
+  let hostSpans: Set<SpanKey> | null = null;
+  let valueSpans: Set<SpanKey> | null = null;
   let result: CheckResult | null = null;
   let entryResultTypes: ReadonlyMap<string, InnerType> | null = null;
   if (checked) {
-    const c = check(xProg, s.resolution, internals.checkEnv, exp, s.diagnostics, xSrc, entryExp.size > 0 ? entryExp : undefined);
+    // 05 20.8: the check has the environment's check deadline and the caller's signal.
+    const c = withCheckBudget(envCheckDeadlineMsFn(env), options.signal, () => check(xProg, s.resolution, internals.checkEnv, exp, s.diagnostics, xSrc, entryExp.size > 0 ? entryExp : undefined));
     if (c.diagnostics.length > 0) return { ok: false, diagnostics: c.diagnostics, source: xSrc };
     dynamicSpans = c.dynamicSpans;
     hostSpans = c.hostSpans;
     valueSpans = c.valueSpans;
     entryResultTypes = c.entryTypes;
     const entries = buildEntries(xProg, s.resolution, cls, c.entryTypes).map((m) => m.entry);
-    result = { type: typeOf(c.type, cls), sites: sitesOf(c.sites, xSrc), entries };
+    const type = typeOf(c.type, cls);
+    result = lazySites ? lazyCheckResult(type, c.sites, xSrc, entries) : { type, sites: sitesOf(c.sites, xSrc), entries };
   } else if (s.diagnostics.length > 0) return { ok: false, diagnostics: s.diagnostics, source: xSrc };
   const entryMetas = buildEntries(xProg, s.resolution, cls, entryResultTypes);
   const c = compileProgram(xProg, s.resolution, internals.compileEnv);
@@ -1380,9 +1459,9 @@ let newProgram: (
   missing: Set<string>,
   checkResult: CheckResult | null,
   whole: InnerSpan,
-  dynamicSpans: Set<string> | null,
-  hostSpans: Set<string> | null,
-  valueSpans: Set<string> | null,
+  dynamicSpans: Set<SpanKey> | null,
+  hostSpans: Set<SpanKey> | null,
+  valueSpans: Set<SpanKey> | null,
   varCount: number,
   entryMetas: EntryMeta[],
   compiledEntries: Map<string, CompiledEntry>,
@@ -1404,9 +1483,9 @@ export class Program<V = any> {
   readonly #slotCount: number;
   readonly #missing: ReadonlySet<string>;
   readonly #whole: InnerSpan;
-  readonly #dynamicSpans: Set<string> | null;
-  readonly #hostSpans: Set<string> | null;
-  readonly #valueSpans: Set<string> | null;
+  readonly #dynamicSpans: Set<SpanKey> | null;
+  readonly #hostSpans: Set<SpanKey> | null;
+  readonly #valueSpans: Set<SpanKey> | null;
   readonly #varCount: number;
   readonly #entryList: readonly Entry[];
   readonly #entryMeta: Map<string, EntryMeta>;
@@ -1433,9 +1512,9 @@ export class Program<V = any> {
     missing: Set<string>,
     checkResult: CheckResult | null,
     whole: InnerSpan,
-    dynamicSpans: Set<string> | null = null,
-    hostSpans: Set<string> | null = null,
-    valueSpans: Set<string> | null = null,
+    dynamicSpans: Set<SpanKey> | null = null,
+    hostSpans: Set<SpanKey> | null = null,
+    valueSpans: Set<SpanKey> | null = null,
     varCount = 0,
     entryMetas: EntryMeta[] = [],
     compiledEntries: Map<string, CompiledEntry> = new Map(),
@@ -1791,7 +1870,7 @@ export function tryLoad<T = unknown>(env: Env, text: string, options: LoadOption
   // Steps 1 and 2: parse, then check and compile. A load never compiles without the check.
   let compiled: CompileResult;
   try {
-    compiled = tryCompile(env, text, { expected: exp }, sourceLimit);
+    compiled = tryCompile(env, text, { expected: exp, signal: options.signal }, sourceLimit);
   } catch (e) {
     if (e instanceof RisorError) return { ok: false, step: STEP_DECLARE, diagnostics: e.diagnostics.map((d) => ({ phase: d.phase, code: d.code, message: d.message })) };
     throw e;

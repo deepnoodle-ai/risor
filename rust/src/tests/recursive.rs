@@ -632,3 +632,39 @@ fn a_recursive_line_whose_type_is_any_is_circular() {
         }
     }
 }
+
+/// `05-types.md` 20.7 with R422 and F17 12.6 item 2: a reference has size
+/// 1 plus its name's size as a string. `R15` holds the reference at 2^15
+/// places: 3 · 2^15 - 1 = 98,303 with a name of weight 127, and 131,071,
+/// over the limit, with one of weight 128.
+#[test]
+fn a_reference_counts_its_name_in_the_size_of_a_type() {
+    for (w, over) in [(64, false), (127, false), (128, true)] {
+        let n = format!("T{}", "t".repeat(w - 1));
+        let mut src = format!("type {n} = {{next: {n} | null}};\ntype R1 = {{a: {n}, b: {n}}};\n");
+        for i in 2..=15 {
+            src.push_str(&format!("type R{i} = {{a: R{0}, b: R{0}}};\n", i - 1));
+        }
+        src.push('1');
+        let r = Env::default().check(&parse(&src).unwrap(), &Expected::None);
+        match r {
+            Ok(_) => assert!(!over, "weight {w}: the lines check"),
+            Err(e) => {
+                assert!(over, "weight {w}: {:?}", e.diagnostics);
+                assert_eq!(e.diagnostics.len(), 1);
+                assert_eq!(e.diagnostics[0].code, "check-limit");
+                assert_eq!(
+                    e.diagnostics[0].message,
+                    crate::messages::build("check-limit", "size", &[])
+                );
+            }
+        }
+        let host = Env::builder()
+            .named_type(&n, &format!("{{next: {n} | null}}"))
+            .build()
+            .unwrap();
+        let t = host.parse_type(&n).unwrap();
+        let size = crate::check::ty::Ty::list(t.ty().unwrap().clone()).size();
+        assert_eq!(size, 2 + crate::value::size(&n), "weight {w}");
+    }
+}

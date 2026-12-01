@@ -107,6 +107,7 @@ fn limits_that_are_off_are_null() {
             allocation: None,
             depth: 7,
             deadline: Some(std::time::Duration::from_secs(1)),
+            check_deadline: Some(std::time::Duration::from_secs(1)),
         })
         .build()
         .unwrap();
@@ -118,8 +119,9 @@ fn limits_that_are_off_are_null() {
     let e2 = Env::from_description(&env.description_text()).unwrap();
     assert_eq!(e2.data().limits.steps, None);
     assert_eq!(e2.data().limits.depth, 7);
-    // The deadline is not described.
+    // Neither deadline is described.
     assert_eq!(e2.data().limits.deadline, None);
+    assert_eq!(e2.data().limits.check_deadline, None);
 }
 
 #[test]

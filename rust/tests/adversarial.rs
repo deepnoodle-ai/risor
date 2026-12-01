@@ -2,8 +2,9 @@
 //! `remaining()`, host data conformance, and editor tools (issue #704).
 
 use risor::{
-    conform, conform_all, format, json_text, list_type, parse, parse_template, CompileOptions,
-    Data, Env, Error, Expected, HostList, HostMap, Limits, Pos, RunOptions, Type, View,
+    conform, conform_all, format, json_text, list_type, load_value, parse, parse_template,
+    CompileOptions, Data, Env, Error, Expected, HostList, HostMap, Limits, LoadOptions, NoVars,
+    Phase, Pos, RunOptions, TemplateMode, Type, View, STEP_CHECK,
 };
 use std::collections::BTreeMap;
 use std::sync::{
@@ -809,20 +810,27 @@ fn check_cost_list_of_a_shared_type() {
 }
 
 /// A diagnostic prints a type only as far as its cut at 64 code points.
-/// Before: 2 GB for a type of 64 KB that is shared 4,096 times.
+/// Before: 2 GB for a type of 64 KB that is shared 4,096 times. The text of
+/// a literal now counts in the size of a type (`05-types.md` 20.7): the
+/// type of 64 KB shared 64 times has a size of 65,791, and shared 128 times
+/// it passes the limit of 100,000.
 #[test]
 fn check_cost_a_diagnostic_prints_only_what_it_keeps() {
-    let mut s = format!("const a0 = {{l: \"{}\", r: 1}}; ", "x".repeat(65_536));
-    for k in 1..=12 {
-        s.push_str(&format!("const a{k} = {{l: a{p}, r: a{p}}}; ", p = k - 1));
-    }
-    for (name, e, code) in [
-        ("kind", "a12 + 1", "kind"),
-        ("list", "[a12] + 1", "kind"),
-        ("no_field", "a12.zz", "no-field"),
-        ("maybe_null", "(c ? a12 : null).l", "maybe-null"),
+    let levels = |n: usize| {
+        let mut s = format!("const a0 = {{l: \"{}\", r: 1}}; ", "x".repeat(65_536));
+        for k in 1..=n {
+            s.push_str(&format!("const a{k} = {{l: a{p}, r: a{p}}}; ", p = k - 1));
+        }
+        s
+    };
+    for (name, n, e, code) in [
+        ("kind", 6, "a6 + 1", "kind"),
+        ("list", 6, "[a6] + 1", "kind"),
+        ("no_field", 6, "a6.zz", "no-field"),
+        ("maybe_null", 6, "(c ? a6 : null).l", "maybe-null"),
+        ("size", 12, "a12 + 1", "check-limit"),
     ] {
-        let src = format!("{s}{e}");
+        let src = format!("{}{e}", levels(n));
         assert_check_fast(name, &[("c", "bool")], &src, Some(code));
     }
 }
@@ -852,8 +860,7 @@ fn check_cost_literal_sets() {
 /// the nearest type it kept, and a narrowed union shares the variants it
 /// keeps. Before: 17 s for `match u.k` over 200 variants, 5 s for `||` over
 /// 150, 6 s for `?:` over 150, and 5 s for `is` joined by `||` on 1,000
-/// terms. The last still unites the variants at each step (F17 12.5 item
-/// 9), so its bound is wider.
+/// terms.
 #[test]
 fn check_cost_narrowed_tagged_unions() {
     let un = tagged_union(200);
@@ -870,7 +877,113 @@ fn check_cost_narrowed_tagged_unions() {
     assert_check_fast("ternary_tag", &[("x", "any")], &src, None);
     let tests = joined(1000, " || ", |i| format!("v is {{tag: \"t{i}\"}}"));
     let src = format!("if ({tests}) {{ 1 }} else {{ 2 }}");
-    assert_check_within("or_is", &[("v", "any")], &src, None, 15);
+    assert_check_fast("or_is", &[("v", "any")], &src, None);
+}
+
+/// A chain over records, each of which adds a few keys, shares the fields
+/// it keeps from step to step: a Join or a Merge with a record of few keys
+/// puts them in the larger record's fields, which share the rest. Before:
+/// 2.5 GB for `??`, `||` or `?:` over 4,000 records of distinct keys, 3 s
+/// for a list of 4,000 of them, and 24 s for a literal of 16,000 spreads.
+#[test]
+fn check_cost_chains_of_records() {
+    let x = [("x", "{q: int} | null")];
+    let src = format!("x ?? {}", joined(4000, " ?? ", |i| format!("{{a{i}: 1}}")));
+    assert_check_fast("coalesce_recs", &x, &src, None);
+    let src = format!("x || {}", joined(4000, " || ", |i| format!("{{a{i}: 1}}")));
+    assert_check_fast("or_recs", &x, &src, None);
+    let src = format!(
+        "{}{{z: 1}}",
+        joined(4000, "", |i| format!("c ? {{a{i}: 1}} : "))
+    );
+    assert_check_fast("ternary_recs", &[("c", "bool")], &src, None);
+    let src = format!("[{}]", joined(16_000, ", ", |i| format!("{{a{i}: 1}}")));
+    assert_check_fast("list_recs", &[], &src, None);
+    let src = format!("{{{}}}", joined(16_000, ", ", |i| format!("...m, a{i}: 1")));
+    assert_check_fast("spread_keys", &[("m", "{q: int}")], &src, None);
+}
+
+/// A read of a long path walks the facts by path one key at a time; a read
+/// under facts that changed only at their end finds the facts it shares by
+/// their place, not by comparing them; a fact already held is found by its
+/// hash; whether a fact of a test of a field is in force is a look at the
+/// first such fact about the path, not a scan of every fact about it; and
+/// `||` keeps a literal set with no empty string as it is. Before: over 30
+/// s for a read of 50,000 steps under a fact about it, 1 s for 16,000
+/// branches of `else if (x is ...)`, 7 s for `is` joined by `||` on 4,000
+/// terms, and 1 s for `||` over 16,000 strings. The scan for a fact of a
+/// field made each read of `x` in the branches cost the branches before it:
+/// 6.8 s on CI, in a build without optimization, for the 16,000 branches,
+/// and 12 s here for 24,000 that read `x` in their bodies (review of #766).
+#[test]
+fn check_cost_facts_by_path() {
+    let path = ".x".repeat(50_000);
+    let src = format!("b{path} != null ? b{path} : null");
+    assert_check_fast("member_same_fact", &[("b", "any")], &src, None);
+    let src = format!(
+        "if (x is \"a0\") {{ 0 }}{} else {{ -1 }}",
+        joined(16_000, "", |i| format!(
+            " else if (x is \"a{}\") {{ {} }}",
+            i + 1,
+            i + 1
+        ))
+    );
+    assert_check_fast("elseif_islit", &[("x", "any")], &src, None);
+    let src = format!(
+        "if (x is \"a0\") {{ x }}{} else {{ x }}",
+        joined(24_000, "", |i| format!(
+            " else if (x is \"a{}\") {{ [x, x, x] }}",
+            i + 1
+        ))
+    );
+    assert_check_fast("elseif_islit_reads", &[("x", "any")], &src, None);
+    let tests = joined(4000, " || ", |i| format!("v is {{tag: \"t{i}\"}}"));
+    let src = format!("if ({tests}) {{ v.tag }} else {{ null }}");
+    assert_check_fast("or_is_read", &[("v", "any")], &src, None);
+    let src = format!("x || {}", joined(16_000, " || ", |i| format!("\"a{i}\"")));
+    assert_check_fast(
+        "or_lits",
+        &[("x", "\"q\" | null")],
+        &src,
+        Some("always-truthy"),
+    );
+}
+
+/// A union narrowed one variant at a time takes the flat of the variants it
+/// keeps at once, its tag's literal set made by removing strings from the
+/// union's, and finds which variants a test of the tag holds by their
+/// literal sets. Before: 2 s each for `match`, `else if`, `&&` and `||` over
+/// 2,000 variants, and 30 s for `match` over 1,000 variants of distinct
+/// fields. Each is still n squared work, with a small factor: 500 variants
+/// keep the test well inside its bound in a build without optimization,
+/// and each passed 30 s on the code before (review of #766).
+#[test]
+fn check_cost_tagged_unions_narrowed_one_at_a_time() {
+    let x = [("x", "any")];
+    let n = 500;
+    let un = tagged_union(n);
+    let arms = joined(n, ", ", |i| format!("\"a{i}\" => u.v"));
+    assert_check_fast("match_tag", &x, &format!("{un}match u.k {{{arms}}}"), None);
+    let src = format!(
+        "{un}if (u.k == \"a0\") {{ u.v }}{} else {{ u.v }}",
+        joined(n - 2, "", |i| format!(
+            " else if (u.k == \"a{}\") {{ u.v }}",
+            i + 1
+        ))
+    );
+    assert_check_fast("elseif_tag", &x, &src, None);
+    let src = format!(
+        "{un}{} && u.v == 1",
+        joined(n - 1, " && ", |i| format!("u.k != \"a{i}\""))
+    );
+    assert_check_fast("neq_tag_and", &x, &src, None);
+    let tests = joined(n - 1, " || ", |i| format!("u.k == \"a{i}\""));
+    let src = format!("{un}if ({tests}) {{ u.v }} else {{ u.v }}");
+    assert_check_fast("or_tag", &x, &src, None);
+    let vs = joined(n, " | ", |i| format!("{{k: \"a{i}\", v{i}: int}}"));
+    let arms = joined(n, ", ", |i| format!("\"a{i}\" => u.v{i}"));
+    let src = format!("type Un = {vs}; const u = x as Un; match u.k {{{arms}}}");
+    assert_check_fast("match_tag_fields", &x, &src, None);
 }
 
 /// The facts of a spine of `&&`, `||` or `??` are carried from step to step,
@@ -892,4 +1005,356 @@ fn check_cost_facts_on_a_spine() {
     assert_check_fast("if_and", &m, &src, None);
     let src = joined(8000, "&&", |i| format!("m.a{i}!=null&&m.a{i}.b"));
     assert_check_fast("notnull_read", &m, &src, None);
+}
+
+/// Shapes the review of #766 found to be quadratic or worse, each now near
+/// linear. Before, in a release build: a map literal of 16,000 keys fitted
+/// to `map<int>` or to a record type, 1.3 s, and with a spread before each
+/// key, 7.4 s; 4,000 spreads of `any` with keys fitted to `map<int>`, 1.2
+/// s, and 8,000 with no expected type, 2.7 s; 32,000 rejected `index` sites,
+/// 3.7 s; 2,000 tests `a is T` of a record of 20,000 fields whose first key
+/// T rules out, 0.6 s; `||` of two sides of 12,000 conforms facts each,
+/// 1.7 s; and reads under two histories of facts in alternation, 240 and 240
+/// long, 1.1 s. A debug build, which the tests use, is ten times slower or
+/// more: each passed 5 s there.
+#[test]
+fn check_cost_found_in_the_review_of_766() {
+    let check = |name: &str, env: Env, src: &str, expected: &str, want: Option<&str>| {
+        let ast = parse(src).unwrap();
+        let expected = if expected.is_empty() {
+            Expected::None
+        } else {
+            Expected::text(expected)
+        };
+        let t0 = Instant::now();
+        let res = env.compile(
+            &ast,
+            CompileOptions {
+                expected,
+                ..CompileOptions::default()
+            },
+        );
+        let took = t0.elapsed();
+        assert_eq!(res.err().map(|e| e.first().code), want, "{name}");
+        assert!(
+            took < Duration::from_secs(5),
+            "{name}: the check took {took:?}"
+        );
+    };
+    let env = |vars: &[(&str, &str)]| {
+        let mut b = Env::builder();
+        for (n, t) in vars {
+            b = b.var(n, t);
+        }
+        b.build().unwrap()
+    };
+    let n = 16_000;
+    let written = format!("{{{}}}", joined(n, ", ", |i| format!("a{i}: \"x\"")));
+    let bad = Some("result-mismatch");
+    check("fit_written", env(&[]), &written, "map<int>", bad);
+    let required = format!("{{{}}}", joined(n, ", ", |i| format!("a{i}: int")));
+    check("fit_required", env(&[]), &written, &required, bad);
+    let spread = format!("{{{}}}", joined(n, ", ", |i| format!("...m, a{i}: \"x\"")));
+    check(
+        "fit_spread",
+        env(&[("m", "{q: string}")]),
+        &spread,
+        "map<int>",
+        bad,
+    );
+    let any = format!(
+        "{{{}}}",
+        joined(4000, ", ", |i| format!("...y, a{i}: \"x\""))
+    );
+    check(
+        "fit_spread_any",
+        env(&[("y", "any")]),
+        &any,
+        "map<int>",
+        bad,
+    );
+    let any = format!("{{{}}}", joined(8000, ", ", |i| format!("...y, a{i}: 1")));
+    check("spread_any", env(&[("y", "any")]), &any, "", None);
+    let sites = format!("[{}]", joined(32_000, ", ", |_| "xs[0]".into()));
+    let rejecting = Env::builder()
+        .var("xs", "int[]")
+        .reject(&["constant-condition", "index"])
+        .build()
+        .unwrap();
+    check("rejected_sites", rejecting, &sites, "", Some("may-fail"));
+    let wide = format!("{{{}}}", joined(20_000, ", ", |i| format!("k{i}: int")));
+    let is = format!(
+        "type Tt = {{k0: string, ...}}; [{}]",
+        joined(8000, ", ", |_| "a is Tt".into())
+    );
+    check(
+        "is_disjoint",
+        env(&[("a", &wide)]),
+        &is,
+        "",
+        Some("always-falsy"),
+    );
+    let side = joined(12_000, " && ", |i| format!("m.a{i} is int"));
+    let or = format!("if (({side}) || ({side})) {{ 1 }} else {{ 2 }}");
+    check("or_conforms", env(&[("m", "any")]), &or, "", None);
+    // A union narrowed by 240 tests, then read under two histories of four
+    // more facts each, in alternation, 240 times.
+    let k = 240;
+    let un = tagged_union(2 * k + 16);
+    let prefix = joined(k, " && ", |i| format!("u.k != \"a{i}\""));
+    let elems = joined(k, ", ", |i| {
+        let at = 2 * k + 8 * (i % 2);
+        format!(
+            "{} && u.v",
+            joined(4, " && ", |j| format!("u.k != \"a{}\"", at + j))
+        )
+    });
+    let alt = format!("{un}{prefix} && [{elems}] != null");
+    check("facts_in_alternation", env(&[("x", "any")]), &alt, "", None);
+}
+
+// ---- the check deadline and cancellation (`05-types.md` 20.8) ---------------
+
+/// An environment of the variables `vars` with a check deadline.
+fn deadline_env(vars: &[(&str, &str)], deadline: Option<Duration>) -> Env {
+    let mut b = Env::builder();
+    for (n, t) in vars {
+        b = b.var(n, t);
+    }
+    b.limits(Limits {
+        check_deadline: deadline,
+        ..Limits::default()
+    })
+    .build()
+    .unwrap()
+}
+
+/// The failure of 20.8 item 4: `check-limit` of phase `check`, the message
+/// of the template, no span, and nothing beside it.
+fn assert_stopped(e: &Error, template: &str) {
+    let message = match template {
+        "deadline" => "the check passed its deadline",
+        _ => "the host cancelled the check",
+    };
+    assert_eq!(e.phase, Phase::Check, "{e:?}");
+    assert_eq!(e.diagnostics.len(), 1, "{e:?}");
+    let d = &e.diagnostics[0];
+    assert_eq!((d.code, d.message.as_str()), ("check-limit", message));
+    assert_eq!(d.phase, Phase::Check);
+    assert!(d.span.is_none(), "{d:?}");
+}
+
+/// A program for the tests of the check deadline: its name, its vars and
+/// their types, and its text.
+type SlowProgram = (&'static str, Vec<(&'static str, &'static str)>, String);
+
+/// Programs that take a check seconds, because the type each node has grows
+/// with the program: a union of n variants narrowed by a test of its tag at
+/// each of n steps gives the node at step k a union of n - k variants.
+fn slow_programs() -> Vec<SlowProgram> {
+    let n = 6000;
+    let un = tagged_union(n);
+    let fields = joined(n, " | ", |i| format!("{{k: \"a{i}\", v{i}: int}}"));
+    vec![
+        (
+            "or_tag",
+            vec![("x", "any")],
+            format!(
+                "{un}if ({}) {{ u.v }} else {{ u.v }}",
+                joined(n - 1, " || ", |i| format!("u.k == \"a{i}\""))
+            ),
+        ),
+        (
+            "match_tag",
+            vec![("x", "any")],
+            format!(
+                "{un}match u.k {{{}}}",
+                joined(n, ", ", |i| format!("\"a{i}\" => u.v"))
+            ),
+        ),
+        (
+            "match_tag_fields",
+            vec![("x", "any")],
+            format!(
+                "type Un = {fields}; const u = x as Un; match u.k {{{}}}",
+                joined(n, ", ", |i| format!("\"a{i}\" => u.v{i}"))
+            ),
+        ),
+    ]
+}
+
+/// A check deadline of zero fails every check at its first test: check,
+/// compile, a template's program, the load of a config, a program with a
+/// static error (the deadline is its one diagnostic). Completion and hover
+/// give their empty result. A run does not read it.
+#[test]
+fn check_deadline_of_zero_fails_every_check() {
+    let env = deadline_env(&[("n", "int")], Some(Duration::ZERO));
+    let x = parse("n + 1").unwrap();
+    assert_stopped(&env.check(&x, &Expected::None).err().unwrap(), "deadline");
+    assert_stopped(
+        &env.check_with(&x, &CompileOptions::default())
+            .err()
+            .unwrap(),
+        "deadline",
+    );
+    assert_stopped(
+        &env.compile(&x, CompileOptions::default()).err().unwrap(),
+        "deadline",
+    );
+    let bad = parse("const a = 1; nope + 1").unwrap();
+    assert_stopped(&env.check(&bad, &Expected::None).err().unwrap(), "deadline");
+    let t = parse_template("total ${{ n + 1 }}").unwrap();
+    assert_stopped(
+        &env.compile(&t.program(TemplateMode::String), CompileOptions::default())
+            .err()
+            .unwrap(),
+        "deadline",
+    );
+    let e = load_value(&env, "{a: 1}", &NoVars, LoadOptions::default())
+        .err()
+        .unwrap();
+    assert_eq!(e.step, STEP_CHECK);
+    assert_stopped(
+        &Error {
+            phase: Phase::Check,
+            diagnostics: e.diagnostics,
+        },
+        "deadline",
+    );
+    let c = env.complete("n.", Pos { line: 1, column: 3 }, &Expected::None);
+    assert!(c.items.is_empty());
+    let c = env.complete("", Pos { line: 1, column: 1 }, &Expected::None);
+    assert!(c.items.is_empty(), "{:?}", c.items);
+    assert!(env
+        .hover("n + 1", Pos { line: 1, column: 1 }, &Expected::None)
+        .is_none());
+    // Without the check, nothing checks: the compile and the run go on.
+    let p = env
+        .compile(
+            &x,
+            CompileOptions {
+                check: false,
+                ..CompileOptions::default()
+            },
+        )
+        .unwrap();
+    let mut vars = BTreeMap::new();
+    vars.insert("n".to_string(), Data::Int(2));
+    assert_eq!(p.run(&vars).unwrap().as_i64(), Some(3));
+}
+
+/// A deadline of 50 ms ends checks that take seconds within a second.
+#[test]
+fn check_deadline_ends_a_slow_check() {
+    for (name, vars, src) in slow_programs() {
+        let env = deadline_env(&vars, Some(Duration::from_millis(50)));
+        let x = parse(&src).unwrap();
+        let t0 = Instant::now();
+        let e = env.compile(&x, CompileOptions::default()).err().unwrap();
+        let took = t0.elapsed();
+        assert_stopped(&e, "deadline");
+        assert!(took < Duration::from_secs(1), "{name}: {took:?}");
+        // So do completion after the last `u.` and hover over its `u`,
+        // which check the whole program, with their empty result. With no
+        // deadline each gives a result there.
+        let at = src.rfind("u.").unwrap() as u32;
+        let (u, dot) = (
+            Pos {
+                line: 1,
+                column: at + 1,
+            },
+            Pos {
+                line: 1,
+                column: at + 3,
+            },
+        );
+        let t0 = Instant::now();
+        let c = env.complete(&src, dot, &Expected::None);
+        assert!(c.items.is_empty(), "{name}");
+        let h = env.hover(&src, u, &Expected::None);
+        assert!(h.is_none(), "{name}");
+        assert!(t0.elapsed() < Duration::from_secs(2), "{name}");
+    }
+}
+
+/// A signal set before the check cancels it at its first test; one set
+/// during the check ends it within a second; one never set changes nothing.
+/// The signal of a load's run options is its check's too (`f10-config.md`
+/// 5.1, 5.2 step 2): a load with a signal set fails at the check.
+#[test]
+fn cancel_before_and_during_a_check() {
+    let env = deadline_env(&[("n", "int")], None);
+    let x = parse("n + 1").unwrap();
+    let set = Arc::new(AtomicBool::new(true));
+    let opts = CompileOptions {
+        cancel: Some(set.clone()),
+        ..CompileOptions::default()
+    };
+    assert_stopped(&env.check_with(&x, &opts).err().unwrap(), "cancelled");
+    assert_stopped(&env.compile(&x, opts.clone()).err().unwrap(), "cancelled");
+    let load = LoadOptions {
+        run: RunOptions {
+            cancel: Some(set.clone()),
+        },
+        ..LoadOptions::default()
+    };
+    let e = load_value(&env, "{a: 1}", &NoVars, load).err().unwrap();
+    assert_eq!(e.step, STEP_CHECK);
+    assert_eq!(e.diagnostics.len(), 1);
+    assert_eq!(e.diagnostics[0].message, "the host cancelled the check");
+    // A signal never set.
+    let clear = CompileOptions {
+        cancel: Some(Arc::new(AtomicBool::new(false))),
+        ..CompileOptions::default()
+    };
+    let r = env.check_with(&x, &clear).unwrap();
+    assert_eq!(r.ty.to_string(), "int");
+    // During: the signal is set 20 ms into a check that takes seconds.
+    let (name, vars, src) = slow_programs().swap_remove(0);
+    let env = deadline_env(&vars, None);
+    let x = parse(&src).unwrap();
+    let flag = Arc::new(AtomicBool::new(false));
+    let setter = {
+        let flag = flag.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            flag.store(true, Ordering::Relaxed);
+        })
+    };
+    let t0 = Instant::now();
+    let e = env
+        .check_with(
+            &x,
+            &CompileOptions {
+                cancel: Some(flag),
+                ..CompileOptions::default()
+            },
+        )
+        .unwrap_err();
+    let took = t0.elapsed();
+    setter.join().unwrap();
+    assert_stopped(&e, "cancelled");
+    assert!(took < Duration::from_secs(1), "{name}: {took:?}");
+}
+
+/// With no check deadline and no signal a check is what it was, and so is
+/// one with a deadline it does not reach: the same type, sites and
+/// diagnostics.
+#[test]
+fn no_check_deadline_behaves_as_before() {
+    assert_eq!(Limits::default().check_deadline, None);
+    let srcs = [
+        "m.a.b ?? 1",
+        "const f = (x) => x + 1; [f(1), f(2)]",
+        "nope + 1",
+        "if (m is {k: \"a\"}) { m.k } else { null }",
+    ];
+    for src in srcs {
+        let x = parse(src).unwrap();
+        let off = deadline_env(&[("m", "any")], None).check(&x, &Expected::None);
+        let far = deadline_env(&[("m", "any")], Some(Duration::from_secs(600)))
+            .check(&x, &Expected::None);
+        assert_eq!(format!("{off:?}"), format!("{far:?}"), "{src}");
+    }
 }

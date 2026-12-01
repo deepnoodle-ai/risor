@@ -55,7 +55,17 @@ impl Table {
 
     /// Set the definitions, in the order of the references' indexes. The
     /// references of this table within them become weak.
+    ///
+    /// The table outlives the check that resolves it, so nothing computed
+    /// past the check deadline (`05-types.md` 20.8) is published: a mapping
+    /// cut short would leave a reference of the table strong in its own
+    /// definitions, a cycle of `Arc`s that is never freed, or a definition
+    /// in part. Past the deadline the definitions stay unset, and the
+    /// check, which fails, reads none of them.
     pub fn set(&self, defs: Vec<Ty>) {
+        if crate::check::clock::stopped() {
+            return;
+        }
         let id = self.id;
         let mut memo = Memo::default();
         let mut out = Vec::with_capacity(defs.len());
@@ -78,6 +88,9 @@ impl Table {
                 }
             }
             out.push(Def { ty, top });
+        }
+        if crate::check::clock::stopped() {
+            return;
         }
         let _ = self.defs.set(out.into_boxed_slice());
     }
@@ -437,9 +450,7 @@ pub fn map_refs(t: &Ty, f: &mut dyn FnMut(&Ref) -> Option<Ref>, memo: &mut Memo)
 
 fn map_rec(r: &Rec, f: &mut dyn FnMut(&Ref) -> Option<Ref>, memo: &mut Memo) -> Rec {
     let mut out = r.clone();
-    for fl in out.fields.values_mut() {
-        fl.ty = map_refs(&fl.ty, f, memo);
-    }
+    out.fields = r.fields.map_types(|t| map_refs(t, f, memo));
     out.rest = map_refs(&r.rest, f, memo);
     for (b, fl) in out.fills.values_mut() {
         *b = map_refs(b, f, memo);
@@ -462,6 +473,10 @@ pub fn has_refs_deep(t: &Ty) -> bool {
     let mut seen: HashSet<usize> = HashSet::new();
     let mut stack: Vec<&Ty> = vec![t];
     while let Some(t) = stack.pop() {
+        // `05-types.md` 20.8 item 3: a test in each loop over the parts.
+        if crate::check::clock::tick() {
+            return false;
+        }
         if !t.refs.is_empty() {
             return true;
         }
@@ -470,22 +485,30 @@ pub fn has_refs_deep(t: &Ty) -> bool {
                 stack.push(e);
             }
         }
-        let recs: Vec<&Rec> = match (&t.variants, &t.map) {
-            (Some(vs), Some(m)) => vs
-                .iter()
-                .map(|v| &**v)
-                .chain(std::iter::once(m.as_ref()))
-                .collect(),
-            (None, Some(m)) => vec![m.as_ref()],
-            _ => Vec::new(),
+        let Some(m) = t.map.as_deref() else {
+            continue;
         };
-        for r in recs {
+        // The variants and the flat, then the parts of each: a test before
+        // each, so a stop is seen within a part (20.8 item 3).
+        let vs = t.variants.as_deref().map_or(&[][..], |v| v.as_slice());
+        for r in vs.iter().map(|v| &**v).chain(std::iter::once(m)) {
+            if crate::check::clock::tick() {
+                return false;
+            }
             if !seen.insert(r as *const Rec as usize) {
                 continue;
             }
-            stack.extend(r.fields.values().map(|f| &f.ty));
+            for f in r.fields.values() {
+                if crate::check::clock::tick() {
+                    return false;
+                }
+                stack.push(&f.ty);
+            }
             stack.push(&r.rest);
             for (b, f) in r.fills.values() {
+                if crate::check::clock::tick() {
+                    return false;
+                }
                 stack.push(b);
                 stack.push(f);
             }
@@ -531,7 +554,14 @@ pub fn reach<'a>(ts: impl Iterator<Item = &'a Ty>) -> Vec<Ref> {
             }
         }
         for r in recs {
-            stack.extend(r.fields.values().map(|f| f.ty.clone()));
+            // 20.8 item 3: a test before each part; past the deadline the
+            // walk ends with what it found, which no one reads.
+            for f in r.fields.values() {
+                if crate::check::clock::tick() {
+                    return found;
+                }
+                stack.push(f.ty.clone());
+            }
             stack.push(r.rest.clone());
         }
         keep.push(t);
@@ -545,9 +575,12 @@ pub fn can_be_falsy(u: &Ty) -> bool {
     u.null
         || matches!(&u.str, Some(Strs::Lits(l)) if l.contains(""))
         || u.list.as_ref().is_some_and(|e| e.is_never())
-        || u.variants()
-            .iter()
-            .any(|r| r.fields.values().all(|f| f.optional))
+        || u.variants().iter().any(|r| {
+            // 20.8 item 3: a test before each field.
+            r.fields
+                .values()
+                .all(|f| !crate::check::clock::tick() && f.optional)
+        })
 }
 
 /// Where F17 12.2 item 6 found a reference beside a type of its kind: in a
@@ -649,4 +682,52 @@ fn beside_walk(t: &Ty, at: Beside, seen: &mut HashSet<usize>) -> Option<(String,
         (None, None) => {}
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::check::ty::{Field, Rec};
+    use std::collections::BTreeMap;
+
+    /// `{next: Link | null}`, with `Link` the reference of index 0 of the
+    /// table, held strongly.
+    fn link(table: &Arc<Table>) -> Ty {
+        let next = Ty {
+            refs: [Ref::new(table, 0, "Link")].into(),
+            null: true,
+            ..Ty::default()
+        };
+        let mut fields = BTreeMap::new();
+        fields.insert(
+            "next".to_string(),
+            Field {
+                ty: next,
+                optional: false,
+                doc: Default::default(),
+            },
+        );
+        Ty::rec(Rec::new(fields, Ty::never()))
+    }
+
+    /// A table set past the check deadline keeps no definition, so none
+    /// holds the table: no cycle outlives the check. Set with no stop, its
+    /// definitions hold it weakly (review of #766).
+    #[test]
+    fn a_stopped_check_publishes_no_table() {
+        let table = Table::new();
+        let r = Ref::new(&table, 0, "Link");
+        {
+            let _c = crate::check::clock::stop_after(0);
+            table.set(vec![link(&table)]);
+        }
+        assert!(!r.complete());
+        drop(r);
+        assert_eq!(Arc::strong_count(&table), 1);
+        let r = Ref::new(&table, 0, "Link");
+        table.set(vec![link(&table)]);
+        assert!(r.complete());
+        drop(r);
+        assert_eq!(Arc::strong_count(&table), 1);
+    }
 }

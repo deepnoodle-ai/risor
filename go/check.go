@@ -1,6 +1,7 @@
 package risor
 
 import (
+	"context"
 	"fmt"
 	"sort"
 
@@ -400,7 +401,12 @@ func (e *Env) checkEnv(names *static.Names, varNames []string) *check.Env {
 // analyze applies the static rules and, when checked, the type rules. It
 // returns the names' resolution, the check's result (nil when not checked)
 // and the check's failure.
-func (e *Env) analyze(x *Expr, names *static.Names, varNames []string, opts []CheckOption) (*static.Result, *check.Result, error) {
+//
+// ctx is the cancellation signal of the check, or nil (05-types.md 20.8).
+func (e *Env) analyze(ctx context.Context, x *Expr, names *static.Names, varNames []string, opts []CheckOption) (*static.Result, *check.Result, error) {
+	// The check deadline is measured from the start of the check.
+	m := e.meter(ctx)
+	defer m.Close()
 	exp, checked, err := e.expected(opts)
 	if err != nil {
 		return nil, nil, err
@@ -456,7 +462,12 @@ func (e *Env) analyze(x *Expr, names *static.Names, varNames []string, opts []Ch
 	}
 	var cr *check.Result
 	if checked {
-		cr = check.Check(x.tree, res, e.cached().checkEnv(e), exp)
+		cr = check.Check(x.tree, res, e.cached().checkEnv(e), exp, m)
+		if cr.Stopped != "" {
+			// Past the deadline, or cancelled: check-limit is the one
+			// diagnostic of the check, and has no span (20.8 item 4).
+			return nil, nil, &Error{Diagnostics: []Diagnostic{stoppedDiag(cr.Stopped)}}
+		}
 		for _, d := range cr.Diags {
 			add(d.Code, d.Span.Start, d.Span.End, d.Class, d.Tmpl, d.Params)
 		}
@@ -507,12 +518,33 @@ func sortDiags(ds []Diagnostic) []Diagnostic {
 // result type, its residual sites and its exported entry points, or an
 // *Error of phase check (or phase declare for invalid options).
 func (e *Env) Check(x *Expr, opts ...CheckOption) (*CheckResult, error) {
+	return e.CheckContext(context.Background(), x, opts...)
+}
+
+// CheckContext is Check with a cancellation signal (05-types.md 20.8): when
+// ctx is done before the check ends, the check fails with check-limit, of
+// phase check and with no span, the only diagnostic. The check deadline of
+// Limits applies to Check and CheckContext alike.
+func (e *Env) CheckContext(ctx context.Context, x *Expr, opts ...CheckOption) (*CheckResult, error) {
 	names, varNames := e.staticNames()
-	res, cr, err := e.analyze(x, names, varNames, opts)
+	res, cr, err := e.analyze(ctx, x, names, varNames, opts)
 	if err != nil {
 		return nil, err
 	}
 	return checkResult(x, res, cr), nil
+}
+
+// meter is the meter of a check that starts now: the environment's check
+// deadline and the signal ctx (05-types.md 20.8). It is nil, and costs
+// nothing, when there is neither.
+func (e *Env) meter(ctx context.Context) *types.Meter {
+	return types.NewMeter(ctx, e.checkDeadline, e.checkTimed)
+}
+
+// stoppedDiag is the one diagnostic of a check that passed its deadline or
+// was cancelled: check-limit, of phase check, with no span (20.8 item 4).
+func stoppedDiag(tmpl string) Diagnostic {
+	return Diagnostic{Phase: PhaseCheck, Code: "check-limit", Message: messages.Build("check-limit", tmpl)}
 }
 
 // checkResult is the binding's form of a check's result, or nil.
@@ -522,6 +554,9 @@ func checkResult(x *Expr, res *static.Result, cr *check.Result) *CheckResult {
 	}
 	entries, _ := buildEntries(x.tree, res, cr)
 	out := &CheckResult{Type: Type{t: cr.Type}, Entries: entries}
+	if len(cr.Sites) > 0 {
+		out.Sites = make([]Site, 0, len(cr.Sites))
+	}
 	for _, s := range cr.Sites {
 		out.Sites = append(out.Sites, Site{Class: s.Class, Span: x.file.Span(s.Span.Start, s.Span.End)})
 	}

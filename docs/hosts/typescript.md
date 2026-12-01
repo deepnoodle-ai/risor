@@ -277,12 +277,15 @@ Configure limits on `createEnv({ limits: { ... } })` or `env.with({ limits: { ..
 | `steps` | `1_000_000` | `null` | `steps-exceeded` |
 | `allocation` | `1_000_000` | `null` | `allocation-exceeded` |
 | `deadlineMs` | `null` (off) | `null` | `deadline-exceeded` |
+| `checkDeadlineMs` | `null` (off) | `null` | `check-limit` |
 | `depth` | `200` | `1` to `400` (cannot disable) | `depth-exceeded` |
 | `sourceLimit` | `SOURCE_LIMIT` (1,048,576 code points) | Option on `parse`, `parseTemplate`, `format`, `loadValue`, `complete`, `hover` | `source-too-large` |
 
 Pass an `AbortSignal` to `program.run(vars, { signal })` or `program.measure(vars, { signal })` to cancel a run (`cancelled`). On failure, `RisorError.usage` still reports the usage charged up to the failure. Limit errors cannot be caught by `try { ... } catch`.
 
-<!-- risor-verify: {"mode": "ts", "expectStdout": "sum=45 steps>0=true\nlimitCode=steps-exceeded hasUsage=true\ncancelCode=cancelled\nsourceCode=source-too-large\n"} -->
+`checkDeadlineMs` bounds each check, measured from its start: `env.check`, `env.compile`, step 2 of `loadValue`, a template's program and a case of the test runner (`spec/core/05-types.md` 20.8). The check of a short program can be slow by its shape alone, so a host that checks text it did not write should set it. Past it the check throws `RisorError` with one diagnostic, `check-limit`, phase `check`, no span, and the message "the check passed its deadline"; `complete` gives no items and `hover` gives `null`. Pass an `AbortSignal` to `env.compile(x, { signal })`, `env.check(x, expected, entryExpected, { signal })` or `loadValue(env, text, { expected, signal })` to cancel a check: the message is then "the host cancelled the check". A check is synchronous, so it sees the signal only when the signal was aborted before the call, or when the signal is aborted by code the check runs.
+
+<!-- risor-verify: {"mode": "ts", "expectStdout": "sum=45 steps>0=true\nlimitCode=steps-exceeded hasUsage=true\ncancelCode=cancelled\nsourceCode=source-too-large\ncheckCode=check-limit cancelledCheck=check-limit\n"} -->
 ```ts
 import { RisorError, createEnv, parse } from "@deepnoodle/risor";
 
@@ -306,6 +309,7 @@ const env = createEnv({
     steps: 5_000,
     allocation: 2_000,
     deadlineMs: 500,
+    checkDeadlineMs: 500,
     depth: 50,
   },
 });
@@ -330,6 +334,13 @@ console.log(`cancelCode=${cancelRes.code}`);
 // Restrict source size at parse time.
 const srcRes = errorCode(() => parse('"this source is too long"', { sourceLimit: 8 }));
 console.log(`sourceCode=${srcRes.code}`);
+
+// A check deadline of 0 ms fails every check; a cancelled signal stops one.
+const late = errorCode(() => env.with({ limits: { checkDeadlineMs: 0 } }).compile(parse("1 + 2")));
+const stop = new AbortController();
+stop.abort();
+const halted = errorCode(() => env.compile(parse("1 + 2"), { signal: stop.signal }));
+console.log(`checkCode=${late.code} cancelledCheck=${halted.code}`);
 ```
 
 ### Writing and copying a result: `jsonText` and `decode`

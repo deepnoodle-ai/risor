@@ -364,7 +364,9 @@ impl Env {
                 Some(_) => 0,
                 None => defaults.depth,
             },
+            // F1 5.1 item 2: neither deadline is described.
             deadline: None,
+            check_deadline: None,
         };
         b = b.limits(limits);
         match b.build() {

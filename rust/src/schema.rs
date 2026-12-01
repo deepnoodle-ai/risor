@@ -754,7 +754,7 @@ impl<'a> Mapper<'a> {
             self.opts.closed && props.is_some() && additional.is_none() && patterns.is_none();
         Ok((
             Rec {
-                fields,
+                fields: fields.into(),
                 rest,
                 closable,
                 cache: Default::default(),
@@ -1042,7 +1042,7 @@ fn try_meet(a: &Rec, b: &Rec) -> Option<Rec> {
         );
     }
     Some(Rec {
-        fields,
+        fields: fields.into(),
         rest: try_pick(&[a.rest.clone(), b.rest.clone()])?,
         closable: a.closable && b.closable,
         cache: Default::default(),
@@ -1072,7 +1072,7 @@ impl Closer {
     /// A record closed and with its fills dropped. Not memoized itself: a
     /// variant is held in a list, not behind its own `Arc`.
     fn rec(&mut self, r: &Rec) -> Rec {
-        let fields = r
+        let fields: crate::check::ty::Fields = r
             .fields
             .iter()
             .map(|(k, f)| {
@@ -1455,7 +1455,7 @@ mod tests {
                 },
             );
             Rec {
-                fields,
+                fields: fields.into(),
                 rest: Ty::any(),
                 closable,
                 cache: Default::default(),
@@ -1476,7 +1476,8 @@ mod tests {
                     doc: Default::default(),
                 },
             )]
-            .into(),
+            .into_iter()
+            .collect(),
             rest: Ty::any(),
             closable: true,
             cache: Default::default(),

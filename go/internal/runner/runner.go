@@ -549,12 +549,12 @@ func (cr *caseRun) runMode(checked, allClasses bool) Result {
 		}
 	}
 	if checked {
-		o.cr, err = env.Check(x, opts...)
+		o.cr, err = env.CheckContext(cr.ctx.context(), x, opts...)
 		if err != nil {
 			return fail(err, nil)
 		}
 	}
-	prog, err := env.Compile(x, opts...)
+	prog, err := env.CompileContext(cr.ctx.context(), x, opts...)
 	if err != nil {
 		return fail(err, nil)
 	}

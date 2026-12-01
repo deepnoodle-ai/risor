@@ -6,6 +6,7 @@
 // written as `"large": true` with no `value` (suite/README.md, item 4 of the
 // lines): the writer stops at the limit and walks no further.
 
+import { once } from "node:events";
 import { loadCaseFile } from "../src/suite/casefile.ts";
 import { outcomeLine } from "../src/suite/outcome.ts";
 
@@ -19,6 +20,10 @@ if (!file.ok) {
   process.stderr.write(`invalid case file: ${file.error}\n`);
   process.exit(2);
 }
-const out: string[] = [];
-for (const c of file.cases) out.push(outcomeLine(c));
-process.stdout.write(out.join("\n") + (out.length > 0 ? "\n" : ""));
+// Each line, then its line end: a long line is written as it is, with no copy of it made to add the end.
+// When the reader falls behind, the next case waits for the pipe to drain, so no more than a line is held.
+for (const c of file.cases) {
+  const a = process.stdout.write(outcomeLine(c));
+  const b = process.stdout.write("\n");
+  if (!a || !b) await once(process.stdout, "drain");
+}
