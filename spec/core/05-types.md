@@ -1621,11 +1621,14 @@ the `const` lines in order, the children of a node left to right, a call's plain
 arguments before its body, and a lambda argument at step 3 of 13.5. A use met
 while a body is checked is counted at that point, each time that body is
 checked, also when an implementation reuses a kept check. A check that the seed
-rule discards (13.5 step 3a) keeps its counts. Every use past the 1,000th is
-`check-limit` on the use, and has type `never`. The check of an unused
-const-bound lambda is not a use, but the uses met in it count. So 1,001 calls of
-one const-bound lambda written one after another give `check-limit` on the last
-call, and on nothing else.
+rule discards (13.5 step 3a) keeps its counts. The second check that the seed
+rule makes of a const-bound lambda named at the call is one more body check,
+and counts 1 more: 501 calls `xs.reduce(f, 0)` whose seed rules all fire check
+the body of `f` 1,002 times, and the 501st is `check-limit` on its `f`. Every
+use past the 1,000th is `check-limit` on the use, and has type `never`. The
+check of an unused const-bound lambda is not a use, but the uses met in it
+count. So 1,001 calls of one const-bound lambda written one after another give
+`check-limit` on the last call, and on nothing else.
 
 **Lambda text.** The count of uses does not bound the checker's work. One use
 may check a long body, and the seed rule (13.5 step 3a) checks a body twice, so
@@ -1643,7 +1646,9 @@ lambda text, counted by these two events.
    first token to the last of its last. White space and comments between them
    count.
 2. An event adds its length when its check of the body begins, in the order of
-   the walk above. A length added in a check that the seed rule discards stays
+   the walk above. A check that is both events adds it once: the second check
+   of a const-bound lambda named at the call counts 1 as a use, and adds the
+   length once. A length added in a check that the seed rule discards stays
    added. An implementation that reuses a kept check adds what that check
    added, event by event.
 3. The first check of a lambda written as an argument adds nothing. Its text

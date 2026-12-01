@@ -270,42 +270,92 @@ func Shared(t *Type) (*Named, bool) {
 	return nil, false
 }
 
+// Fault is why a recursive definition fails by F17 12.2 item 6 or item 9.
+type Fault uint8
+
+const (
+	// FaultNone is no fault.
+	FaultNone Fault = iota
+	// FaultUnion is a reference beside a type of its kind (item 6): the
+	// template union of circular-type.
+	FaultUnion
+	// FaultField is a reference beside a type of its kind in flat(U) of a
+	// union U of the definition (item 6, the fields of a union): the
+	// template field.
+	FaultField
+	// FaultAny is a recursive item whose definition is any (item 9): the
+	// template any.
+	FaultAny
+)
+
+// AnyDef reports whether item i is recursive and its definition is any
+// (12.2 item 9).
+func (b *ListBuild) AnyDef(i int) bool {
+	return b.Named[i] != nil && b.Built[i] != nil && b.Built[i].any
+}
+
 // SharedIn is the first reference in item i's definition that shares a
 // kind other than null with another alternative of the type where it
-// stands (12.2 item 6). The walk takes a type before its parts, and the
-// parts in the order printed: the list's element, then each record by
-// the order of its variants, its fields in key order and then its rest.
-// A reference is not followed.
-func (b *ListBuild) SharedIn(i int) (*Named, bool) { return SharedDeep(b.Built[i]) }
+// stands (12.2 item 6), and whether it stands in the flat of a union
+// (FaultField) or not (FaultUnion). The walk takes a type before its
+// parts, and the parts in the order printed: the list's element, then each
+// record by the order of its variants, its fields in key order and then its
+// rest; for a union, flat(U) after its variants, its fields in key order
+// and then its rest. A reference is not followed.
+func (b *ListBuild) SharedIn(i int) (*Named, Fault) { return SharedDeep(b.Built[i]) }
 
-// SharedDeep is SharedIn of a type.
-func SharedDeep(t *Type) (*Named, bool) {
-	var walk func(t *Type) (*Named, bool)
-	walk = func(t *Type) (*Named, bool) {
-		if t == nil || t.any {
-			return nil, false
+// SharedDeep is SharedIn of a type. A part met again, at another place or
+// in a flat whose Join kept it, is not walked again: it gave nothing the
+// first time. So the walk is linear in the parts of t, flats included.
+func SharedDeep(t *Type) (*Named, Fault) {
+	seenT := map[*Type]bool{}
+	seenR := map[*Record]bool{}
+	var walk func(t *Type, flat bool) (*Named, Fault)
+	walkRec := func(r *Record, flat bool) (*Named, Fault) {
+		if seenR[r] {
+			return nil, FaultNone
 		}
+		seenR[r] = true
+		for _, f := range r.Fields {
+			if n, bad := walk(f.Type, flat); bad != FaultNone {
+				return n, bad
+			}
+		}
+		return walk(r.Rest, flat)
+	}
+	walk = func(t *Type, flat bool) (*Named, Fault) {
+		if t == nil || t.any || seenT[t] {
+			return nil, FaultNone
+		}
+		seenT[t] = true
 		if n, bad := Shared(t); bad {
-			return n, true
+			if flat {
+				return n, FaultField
+			}
+			return n, FaultUnion
 		}
 		if t.list != nil {
-			if n, bad := walk(t.list); bad {
-				return n, true
+			if n, bad := walk(t.list, flat); bad != FaultNone {
+				return n, bad
 			}
 		}
 		for _, r := range ownVariants(t) {
-			for _, f := range r.Fields {
-				if n, bad := walk(f.Type); bad {
-					return n, true
-				}
-			}
-			if n, bad := walk(r.Rest); bad {
-				return n, true
+			if n, bad := walkRec(r, flat); bad != FaultNone {
+				return n, bad
 			}
 		}
-		return nil, false
+		if t.uni != nil {
+			// The fields of a union: flat(U), after its variants. Its Joins
+			// were made while the component was resolved, so a reference
+			// of the component stands there beside the other variants'
+			// types (12.2 items 5 and 6, R412).
+			if n, bad := walkRec(t.rec, true); bad != FaultNone {
+				return n, bad
+			}
+		}
+		return nil, FaultNone
 	}
-	return walk(t)
+	return walk(t, false)
 }
 
 // Shown is the type a message prints for a receiver whose map alternative
@@ -337,8 +387,11 @@ func RecordShown(t *Type) *Type {
 // a schema's or a Go type's (12.4): defs[i] is ns[i]'s type, whose top may
 // hold references of ns, each replaced by its own definition. It reports
 // the first reference that shares a kind other than null with another
-// alternative where it stands, at the top or below.
-func SetDefs(ns []*Named, defs []*Type) (*Named, bool) {
+// alternative where it stands, at the top (FaultUnion) or below, in a
+// definition or in the flat of a union of one (SharedDeep); or else the
+// first reference whose definition is any (FaultAny, 12.2 item 9). After a
+// fault the caller discards every reference of ns.
+func SetDefs(ns []*Named, defs []*Type) (*Named, Fault) {
 	idx := make(map[*Named]int, len(ns))
 	for i, n := range ns {
 		idx[n] = i
@@ -378,17 +431,24 @@ func SetDefs(ns []*Named, defs []*Type) (*Named, bool) {
 		get(i)
 	}
 	if bad != nil {
-		return bad, true
+		return bad, FaultUnion
+	}
+	// 12.2 item 9, then item 6 (12.4 item 5): a definition that is any
+	// fails, and then item 6 is not applied.
+	for i, n := range ns {
+		if out[i] != nil && out[i].any {
+			return n, FaultAny
+		}
 	}
 	for i, n := range ns {
 		n.SetDef(out[i])
 	}
 	for _, n := range ns {
-		if m, ok := SharedDeep(n.def); ok {
-			return m, true
+		if m, f := SharedDeep(n.def); f != FaultNone {
+			return m, f
 		}
 	}
-	return nil, false
+	return nil, FaultNone
 }
 
 // RecNames are the recursive names that ts reach, at any depth and through

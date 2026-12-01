@@ -90,6 +90,9 @@ limits), F1 (`spec/packages/f01-host-types.md`), F2
 | `05-types.md` 2.5 and 20.7 | A reference has depth 0 and size 1 (12.6) |
 | `05-types.md` 3.9 | A reference prints by its name (12.6) |
 | `05-types.md` 4.1, 4.2, F4 6.2, F5 2.5 | Fits, Equal, Join and disjoint follow references, coinductively, in a fixed order, with a bound of 4,096 pairs (12.5) |
+| F5 4.5 and 5.4 | Unite with a reference: the Join, then the union of the variants unfolded, each a named computation (12.5 item 9) |
+| `05-types.md` 10.5, F4 6.4, F5 5.4 | A computation that a rule of facts makes has an outcome past the bound of pairs, and is not `check-limit` (12.5 item 10) |
+| F4 6.4 item 3 | Two facts about types with a reference are the same when the types are identical as written (12.5 item 10) |
 | `05-types.md` 20.6 | The depth of a type no longer bounds those computations; the bound does (12.5 item 7) |
 | `05-types.md` 10.3, F4 6.2 | Truthy, Falsy, nonnull and without with a reference (12.5 item 8) |
 | F4 4.4 items 2 and 5, F4 5.4 item 4, F4 7.1 item 2 | A walk follows the data; the conformance function stops past the default depth limit (12.7) |
@@ -1158,7 +1161,8 @@ its component failed is `bad-type` too.
    a definition that is `any` fails, and so does a reference beside a type of
    its kind, in a definition or in the flat of a union of one. Each
    definition's depth and size are tested (12.6). A failure is `bad-type`.
-   12.2 item 6 holds for the schema's own type too, which is no definition:
+   12.2 item 6 holds for the schema's own type too, which is no definition,
+   and for the flat of each union in it:
    `{"anyOf": [{"$ref": "#/$defs/node"}, {"type": "object", ...}]}`, with
    `node` a recursive object, puts a reference beside a record and is
    `bad-type`, so that every type a description prints reads back (R316).
@@ -1209,7 +1213,10 @@ rules below.
 
 1. **One computation.** A call of Fits, Equal, Join or disjoint by a rule of
    the checker is one computation. A Fits that a Join makes, as in item 4, is
-   part of the Join's computation.
+   part of the Join's computation. So is each Join, Fits or Equal that Core's
+   rule makes of the parts of the two types: the Join of two records joins
+   their fields in the computation of the Join of the records, and not in
+   one computation for each field (`15-build-rulings.md` R417).
 2. **Pairs.** A computation keeps the pairs it is in progress on, and the
    pairs that have failed in it. Two types are **identical as written** when
    they have the same alternatives, the same references and identical parts,
@@ -1274,7 +1281,7 @@ rules below.
 
 | Where | Outcome |
 | --- | --- |
-| A rule of the checker | `check-limit`, template `pairs`, on the innermost node whose check is in progress. A fit that a `const` line makes after its value is checked is on the value; the fit of the program's result to the expected result is on the result. **The check ends**: its diagnostics are this one alone. The diagnostics of the static rules stand |
+| A rule of the checker, the rules of facts excepted (item 10) | `check-limit`, template `pairs`, on the innermost node whose check is in progress. A fit that a `const` line makes after its value is checked is on the value; the fit of the program's result to the expected result is on the result. **The check ends**: its diagnostics are this one alone. The diagnostics of the static rules stand |
 | A program type, a type line among them | `check-limit`, template `pairs`, on the program type, as F4 6.1 reports `check-limit` |
 | An environment, a schema, `TypeOf` | `bad-type`. The Equal of two recursive types of one name (12.4) is the exception: it counts as not equal, so `name-clash`. In a host function's signature it is `bad-signature`, as every error in a signature is (`03-host.md` 3.3.4; R317) |
 | A host's call of the type API (Fits, Join, Equal of a binding) | A binding rule: Go gives `false`, or an invalid type for Join |
@@ -1285,6 +1292,9 @@ rules below.
    next twice, take 4,095 entries to fit and never more than twelve pairs in
    progress. With the count, a computation's work and the depth of its native
    recursion are bounded by the bound times the work of one pair.
+   An implementation that keeps the result of a computation, or of a part of
+   one, to use it again counts the pairs that the computation enters without
+   it: a result kept changes no count.
 8. **Truthy, Falsy, nonnull and without.**
 
 | Rule | With a reference R |
@@ -1294,17 +1304,19 @@ rules below.
 | nonnull | R is unfolded when its definition has `null`; otherwise it stays |
 | without(X, T) (F4 6.2) | Each reference of X that shares a kind with T, `null` included, is unfolded. The others stay |
 
-9. **Unite(A, B)** (F5 4.5), when A or B has a reference, is the Join of
-   item 4 with one change. Where step 8 joins the two unfolded types by
-   Core's rule, Unite joins them by F5's rule for Unite: the variants are
-   those of the two types with their references unfolded as step 8 unfolds
-   them, and a reference that is not unfolded stands beside the result and
-   gives no variant. A Unite that ends at one of steps 1 to 6 has the Join's
-   result. The whole is one computation.
+9. **Unite(A, B)** (F5 4.5) is made of the computations of this section, so
+   that it enters the same pairs in every implementation.
+
+| Step | Rule |
+| --- | --- |
+| 1 | J is Join(A, B) by item 4: one computation, the whole of it, also where step 3 or step 4 below replaces a part of J |
+| 2 | Neither A nor B has a reference: the variants of step 3 are those of A's map alternative and of B's, as F5 4.5 takes them. A or B has a reference, and J was decided at one of steps 1 to 6 of item 4: Unite(A, B) is J. Otherwise step 8 decided J, and the variants are those of A's map alternative and of B's with the references unfolded that step 8 unfolded. A reference that step 8 did not unfold stands beside the result and gives no variant |
+| 3 | The variants are taken in order, A's before B's. Each is tested against the variants kept before it, in the order they were kept: Equal(kept, new) (item 5), references followed, each test a computation of its own. At the first test that holds the new variant is dropped and its tests stop; when none holds it is kept. A test of two records with no reference in either enters no pair |
+| 4 | When two or more variants are left and they form a tagged union (F5 2.1), Unite(A, B) is J with its map alternative replaced by that union. flat of the union is F5 2.3's, a Join of its variants folded from the left, each Join of the fold a computation of its own (item 4). Otherwise Unite(A, B) is J |
 
 | A | B | Unite(A, B) |
 | --- | --- | --- |
-| `Aa` | `Bb` | `{kids: Aa[], tag: "a"} \| {kids: Bb[], n: int, tag: "b"}`: step 8 unfolds both, and the two records form a union. It is the type that `Aa \| Bb` written is (12.2 item 5) |
+| `Aa` | `Bb` | `{kids: Aa[], tag: "a"} \| {kids: Bb[], n: int, tag: "b"}`: step 8 unfolds both, and the two records form a union. It is the type that `Aa \| Bb` written is (12.2 item 5), and its flat is that type's: `kids` reads `{kids: any[], n?: int, tag: "a" \| "b"}[]` |
 | `Aa` | `{tag: "c"}` | `{kids: Aa[], tag: "a"} \| {tag: "c"}` |
 | `Aa` | `{m: int, tag: "a"}` | `{kids?: Aa[], m?: int, tag: "a"}`: the two share a tag string, so the map alternative is the Join's |
 | `Aa` | `Aa \| null` | `Aa \| null`, by step 6 |
@@ -1313,7 +1325,41 @@ rules below.
    Here `type Aa = {tag: "a", kids: Aa[]}` and `type Bb = {tag: "b", kids:
    Bb[], n: int}`. So after `x is Aa || x is Bb` (F5 5.4) a test of `x.tag`
    narrows `x` to one of the two records, as it does when neither type is
-   recursive (`15-build-rulings.md` R414).
+   recursive (`15-build-rulings.md` R414). The Join of step 1 is made in
+   full though step 4 replaces its map alternative: a Unite never holds where
+   the Join of the same two types passes the bound.
+10. **A rule of facts never ends the check.** The rules that combine facts
+    and apply them (`05-types.md` 10.4, 10.5 and 13.8; F4 6.4; F5 5) make
+    computations of this section. One of them that passes the bound (item 7)
+    is not `check-limit`. It has the outcome below, and the check goes on.
+
+| Computation | Where | Past the bound |
+| --- | --- | --- |
+| Unite: its Join, an Equal of its step 3, a Join of the flat of its step 4 | T(d \|\| e) unites two conforms facts about one path (F4 6.4 item 4, F5 5.4) | There is no conforms fact about the path, as when a side has none |
+| Fits | A conforms fact {p: T} is applied: "the type of p already surely fits T" (F4 6.4) | It does not surely fit: p has the type T |
+| Fits, disjoint | A does-not-conform fact is applied: without tests whether an alternative or a variant surely fits T, or is disjoint from it (F4 6.2, F5 4.5) | The test does not hold: the alternative or the variant stays |
+| Join | The variants that without, hit or all leave form a union, and its flat is made (F5 2.3, 4.5 item 2) | without removes nothing: the path keeps its type. A test of a field (F5 5.2) gives no fact about the path, true or false, and an arm of a `match` on a field (F5 5.3) gives none: the subject keeps its type in that arm and in the arms after it |
+
+    The ∩ of `05-types.md` 10.5 makes no computation. Two facts are about
+    one type (F4 6.4 item 3) when the two types are identical as written
+    (item 2), or are the same by structure with no reference in either. So
+    with `type Aa = {x: Aa[]}` and `type Bb = {x: Bb[]}`, the facts {p: Aa}
+    and {p: Bb} are two facts, and `!(v is Aa) && !(v is Bb)` gives its false
+    branch no fact about `v` (`15-build-rulings.md` R418).
+
+    The tests that hit and all make of one variant (F5 4.5) compare a
+    field's type with a set of strings. No program is known in which one
+    passes the bound: a tag whose type is a chain of 4,200 named types is
+    tested within it (`ran`, the three implementations). Should one pass it,
+    the test of the field gives no fact, as in the last row.
+
+    Each outcome narrows less than the computation would have, so the
+    checker's promises hold. The rule is here because an implementation may
+    combine and apply facts when it first needs them or when it meets the
+    test, and a `check-limit` there would be on a node, or in a program, that
+    depends on which (`15-build-rulings.md` R416). The tests of `x is T` and
+    `x as T` themselves (F4 6.1) are rules of the checker on that node, and
+    are `check-limit` as item 7 says.
 
 ### 12.6 Depth, size and printing
 

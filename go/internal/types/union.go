@@ -104,7 +104,8 @@ func newUnion(recs []*Record) (*Union, bool) {
 	return u, true
 }
 
-// flatOf is flat(U) (2.3): the Join of the variants as records.
+// flatOf is flat(U) (2.3): the Join of the variants as records, folded from
+// the left, each Join of the fold a computation of its own (F17 12.5).
 func flatOf(vs []*Record) *Record {
 	r := vs[0]
 	for _, v := range vs[1:] {
@@ -206,12 +207,42 @@ func (c *rctx) sameUnion(a, b *Union) bool {
 }
 
 // Unite is Join, except that the map alternatives keep their variants and
-// form a union when they can (4.5).
+// form a union when they can (4.5). It is made of named computations (F17
+// 12.5 item 9): the whole Join of a and b, one computation, also when its
+// map alternative is then replaced; one Equal for each test of two
+// variants; and the Joins of the union's flat, each its own (flatOf). With
+// a reference at the top of a or b, a Join decided before step 8 of 12.5
+// item 4 is the result. Otherwise the variants are those of a and b with
+// the references unfolded that step 8 unfolded; a reference it kept stands
+// beside the result and gives no variant. Past the bound of pairs it panics
+// with PairLimit, as Join does.
 func Unite(a, b *Type) *Type {
-	j := Join(a, b)
-	if len(a.refs) > 0 || len(b.refs) > 0 {
+	if len(a.refs) == 0 && len(b.refs) == 0 {
+		return uniteMap(Join(a, b), a, b)
+	}
+	switch {
+	case a.any || b.any:
+		return Any
+	case a.IsNever():
+		return b
+	case b.IsNever():
+		return a
+	}
+	j, at8 := (&rctx{}).joinRefsAt(a, b)
+	if !at8 {
 		return j
 	}
+	ap, _ := splitRefs(a, b)
+	bp, _ := splitRefs(b, a)
+	return uniteMap(j, ap, bp)
+}
+
+// uniteMap gives j, the Join of a and b, F5's map alternative of Unite: the
+// variants of a's map alternative and of b's, in that order, each dropped
+// that is the same by structure as one taken before, when two or more are
+// left and form a tagged union (4.5). Each test of two variants and each
+// Join of the flat is a computation of its own (F17 12.5 item 9).
+func uniteMap(j, a, b *Type) *Type {
 	if a.any || b.any || a.rec == nil || b.rec == nil {
 		return j
 	}
@@ -248,29 +279,47 @@ func keyType(r *Record, k string) *Type {
 }
 
 // Hit is the type of hit(M, f, S) (4.5): the variants in which the type of f
-// is not disjoint from the literal set of S.
+// is not disjoint from the literal set of S. It serves the rules of facts,
+// so a test that passes the bound of pairs does not hold: the variant stays
+// (F17 12.5 item 10).
 func Hit(t *Type, f string, s []string) *Type {
 	lit := Lit(s...)
 	var vs []*Record
 	for _, v := range variants(t) {
-		if !Disjoint(keyType(v, f), lit) {
+		disjoint := false
+		if Guard(func() { disjoint = Disjoint(keyType(v, f), lit) }) {
+			disjoint = false
+		}
+		if !disjoint {
 			vs = append(vs, v)
 		}
 	}
-	return MapOfVariants(vs)
+	return factVariants(vs)
 }
 
 // All is the type of all(M, f, S) (4.5): the variants that list f as a
-// required field whose type surely fits the literal set of S.
+// required field whose type surely fits the literal set of S. It serves the
+// rules of facts, so a test that passes the bound of pairs does not hold
+// (F17 12.5 item 10).
 func All(t *Type, f string, s []string) *Type {
 	lit := Lit(s...)
 	var vs []*Record
 	for _, v := range variants(t) {
-		if g, ok := v.field(f); ok && !g.Optional && SurelyFits(g.Type, lit) {
+		if g, ok := v.field(f); ok && !g.Optional && SurelyFitsFact(g.Type, lit) {
 			vs = append(vs, v)
 		}
 	}
-	return MapOfVariants(vs)
+	return factVariants(vs)
+}
+
+// factVariants is MapOfVariants for a rule of facts: a flat that passes the
+// bound of pairs gives never, so the rule makes no fact, which narrows less
+// (F17 12.5 item 10).
+func factVariants(vs []*Record) (t *Type) {
+	if Guard(func() { t = MapOfVariants(vs) }) {
+		return Never
+	}
+	return t
 }
 
 // TagType is the tag type of a union: every string of every tag set.

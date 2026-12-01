@@ -415,7 +415,8 @@ func (c *checker) call(n syntax.Node, args []syntax.Node, fs facts) *types.Type 
 
 // use counts a use of a const-bound lambda against the limits of 20.2 and
 // 20.3. It reports whether the use may be checked, and its expanded
-// nesting base.
+// nesting base. A use that may be checked adds its lambda's length to the
+// lambda text of 20.3; one that is check-limit adds nothing.
 func (c *checker) use(at syntax.Node, l *syntax.Lambda) (int, bool) {
 	c.uses++
 	info := c.lambdas[l]
@@ -424,6 +425,7 @@ func (c *checker) use(at syntax.Node, l *syntax.Lambda) (int, bool) {
 		c.m(useTmpl(c.uses), word("name", c.callName(at))).diag("check-limit", at.Span())
 		return 0, false
 	}
+	c.addText(at, l)
 	return base, true
 }
 
@@ -926,7 +928,25 @@ func (c *checker) checkLambda(at syntax.Node, l *syntax.Lambda, named bool, fn *
 		}
 	}
 	var narrowed *types.Type
+	checks := 0
 	check := func() *types.Type {
+		checks++
+		if checks > 1 && once == nil {
+			// The seed rule's second check of a body adds the lambda's
+			// length to the lambda text of 20.3, and past the limit ends
+			// the check on the lambda argument. The first check of a
+			// lambda written here adds nothing. The second check of a
+			// const-bound lambda named here is a use as well: it counts 1
+			// and adds the length once (20.3 item 2); a use past the count
+			// checks no body.
+			if named {
+				if _, ok := c.use(at, l); !ok {
+					return types.Never
+				}
+			} else {
+				c.addText(at, l)
+			}
+		}
 		// Each value passed to an annotated parameter must fit it (F16
 		// 3.4).
 		for i, p := range l.Params {

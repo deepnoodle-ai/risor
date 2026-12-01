@@ -126,7 +126,13 @@ function diag(code: string, message: string): Diagnostic {
 function listMessage(d: TypeDiag): string {
   switch (d.code) {
     case "undefined-name": return `${String(d.params.name)} is not a declared type`;
-    case "circular-type": return d.template === "union" ? `the reference ${String(d.params.name)} stands beside a type of its kind` : `${String(d.params.name)} is itself with no list, record or map between`;
+    case "circular-type":
+      switch (d.template) {
+        case "union": return `the reference ${String(d.params.name)} stands beside a type of its kind`;
+        case "field": return `the reference ${String(d.params.name)} shares a kind with another type of the same field in another variant`;
+        case "any": return `${String(d.params.name)} refers to itself, but its type is any`;
+      }
+      return `${String(d.params.name)} is itself with no list, record or map between`;
     case "untagged-union": return "records that form no tagged union in one type";
     case "check-limit": return d.template === "depth" ? "a type deeper than 64" : d.template === "size" ? "a type larger than 100,000" : "a comparison of types went past 4,096 pairs";
   }

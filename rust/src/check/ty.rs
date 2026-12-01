@@ -20,8 +20,7 @@ mod refs;
 
 pub use pairs::{fits_looking, passed, watch};
 pub use refs::{
-    add_alts, beside_its_kind, can_be_falsy, has_refs_deep, map_refs, reach, strengthen, Kinds,
-    Memo, Ref, Table,
+    add_alts, beside_its_kind, can_be_falsy, has_refs_deep, reach, strengthen, Kinds, Ref, Table,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -828,8 +827,13 @@ pub fn disjoint(a: &Ty, b: &Ty) -> bool {
 }
 
 /// without(X, T) (F4 6.2): what is left of X when a value of type X is
-/// known not to conform to T.
+/// known not to conform to T. It is a rule of facts (F17 12.5 item 10): a
+/// test past the bound does not hold, and the alternative or the variant
+/// stays; where the flat of the variants left passes it, without removes
+/// nothing. No computation of it ends the check.
 pub fn without(x: &Ty, t: &Ty) -> Ty {
+    let _facts = pairs::watch();
+    let input = x;
     if x.any {
         return Ty::any();
     }
@@ -905,7 +909,12 @@ pub fn without(x: &Ty, t: &Ty) -> Ty {
             .cloned()
             .collect();
         if left.len() != x.variants().len() {
-            out = out.with_variants(left);
+            let w = pairs::watch();
+            let narrowed = out.with_variants(left);
+            if w.passed() {
+                return input.clone();
+            }
+            out = narrowed;
         }
     }
     let opaque: BTreeSet<String> = out
@@ -918,28 +927,102 @@ pub fn without(x: &Ty, t: &Ty) -> Ty {
     out
 }
 
-/// Unite(A, B) (F5 4.5): the Join, but variants of the two map
-/// alternatives that form a tagged union stay a union.
-pub fn unite(a: &Ty, b: &Ty) -> Ty {
-    let j = join(a, b);
-    if j.any || a.has_refs() || b.has_refs() || a.map.is_none() || b.map.is_none() {
-        return j;
+/// Unite(A, B) (F5 4.5, F17 12.5 item 9): the Join, but variants of the two
+/// map alternatives that form a tagged union stay a union. Unite is a rule
+/// of facts (F5 5.4): `None` when one of its computations passes the bound,
+/// and the check goes on (12.5 item 10).
+pub fn unite(a: &Ty, b: &Ty) -> Option<Ty> {
+    let w = pairs::watch();
+    let out = unite_steps(a, b, &w);
+    if w.passed() {
+        None
+    } else {
+        out
     }
+}
+
+/// The steps of 12.5 item 9, each computation its own; `None` once one has
+/// passed the bound.
+fn unite_steps(a: &Ty, b: &Ty, w: &pairs::Watch) -> Option<Ty> {
+    if a.any || b.any {
+        return Some(Ty::any());
+    }
+    let refs = a.has_refs() || b.has_refs();
+    // Step 1: J, the whole Join(A, B), one computation.
+    let (j, step8) = if refs {
+        pairs::run(|| (Ty::any(), false), |cx| cx.join_traced(a, b))
+    } else {
+        (join(a, b), false)
+    };
+    if w.passed() {
+        return None;
+    }
+    if j.any {
+        return Some(j);
+    }
+    // Step 2: the sides whose variants are taken. With a reference, only a
+    // Join that step 8 decided, with the references unfolded that it
+    // unfolded; a reference not unfolded stands beside J and gives none.
+    let unfolded;
+    let (x, y) = if !refs {
+        (a, b)
+    } else if step8 {
+        let (x, y, _) = pairs::Cx::unfold_pair(a, b);
+        unfolded = (x, y);
+        (&unfolded.0, &unfolded.1)
+    } else {
+        return Some(j);
+    };
+    // Step 3: A's variants before B's; each test of two is an Equal, a
+    // computation of its own. Two variants of one side are never the same:
+    // a union's tags differ. Their test is made where it may enter a pair,
+    // when one of the two has a reference, and skipped where it enters none.
     let mut vs: Vec<Rec> = Vec::new();
-    for v in a.variants().into_iter().chain(b.variants()) {
-        if !vs.iter().any(|w| w == v) {
+    let mut kept: Vec<(bool, bool)> = Vec::new();
+    let sides = x.variants().into_iter().map(|v| (true, v));
+    for (side, v) in sides.chain(y.variants().into_iter().map(|v| (false, v))) {
+        let deep = has_refs_deep(&Ty::rec(v.clone()));
+        let mut same = false;
+        for (u, &(s, d)) in vs.iter().zip(&kept) {
+            if s == side && !d && !deep {
+                continue;
+            }
+            if equal_rec(u, v) {
+                same = true;
+                break;
+            }
+            if w.passed() {
+                return None;
+            }
+        }
+        if w.passed() {
+            return None;
+        }
+        if !same {
             vs.push(v.clone());
+            kept.push((side, deep));
         }
     }
+    // Step 4: two or more that form a tagged union replace J's map
+    // alternative; the flat is F5 2.3's, each Join of its fold a
+    // computation of its own.
     if vs.len() >= 2 {
         if let Some(t) = Ty::of_variants(vs) {
+            if w.passed() {
+                return None;
+            }
             let mut out = j;
             out.map = t.map;
             out.variants = t.variants;
-            return out;
+            return Some(out);
         }
     }
-    j
+    Some(j)
+}
+
+/// Equal of two records (F5 2.5, F17 12.5 item 5): one computation.
+fn equal_rec(a: &Rec, b: &Rec) -> bool {
+    a == b || pairs::run(|| false, |cx| cx.equal_rec(a, b))
 }
 
 /// hit(M, f, S) (F5 4.5): the variants in which the type of f is not

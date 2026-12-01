@@ -83,6 +83,20 @@ func TestCheckLimitUses(t *testing.T) {
 	assert.Equal(t, ds[0].Span.Array(), [4]int{1, 6020, 1, 6024})
 }
 
+// 05-types.md 20.3 item 2: the seed rule's second check of a const-bound
+// lambda named at reduce is a use too, so 500 calls are 1,000 uses and the
+// 1,001st is the second check of call 501, on the name.
+func TestCheckLimitUsesSecondCheck(t *testing.T) {
+	env, _ := risor.NewEnv(risor.VarRecord("{xs: int[]}"))
+	calls := strings.Repeat("xs.reduce(f, 0), ", 500)
+	x, _ := risor.Parse(`const f = (a, x) => "s"; [` + calls + "]")
+	_, err := env.Check(x)
+	assert.NoError(t, err)
+	ds := checkErr(t, env, `const f = (a, x) => "s"; [`+calls+"xs.reduce(f, 0)]")
+	assert.Equal(t, ds[0].Code, "check-limit")
+	assert.Equal(t, ds[0].Span.Array(), [4]int{1, 8537, 1, 8538})
+}
+
 // 05-types.md 20.2: the expanded nesting of a use.
 func TestCheckLimitNesting(t *testing.T) {
 	env, _ := risor.NewEnv()

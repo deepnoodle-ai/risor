@@ -103,10 +103,8 @@ pub fn ty_schema_named(schema: &Json, opts: SchemaOptions, root_name: &str) -> R
         m.set_definitions(&mut closer)?;
         // F17 12.4 item 5 (R316): the schema's own type is tested as a
         // definition is: a reference beside a type of its kind.
-        if let Some(n) = beside_its_kind(&t) {
-            return Err(format!(
-                "the schema's type: {n} shares a kind with another type of its union"
-            ));
+        if let Some((n, at)) = beside_its_kind(&t) {
+            return Err(format!("the schema's type: {}", at.message(&n)));
         }
     }
     Ok(t)
@@ -309,11 +307,22 @@ impl<'a> Mapper<'a> {
             }
         }
         self.table.set(defs.clone());
+        // F17 12.2 item 9, then item 6, in a definition or in the flat of a
+        // union of one.
         for (i, d) in defs.iter().enumerate() {
-            if let Some(n) = beside_its_kind(d) {
+            if d.any {
                 return Err(format!(
-                    "the recursive type {}: {n} shares a kind with another type of its union",
+                    "the recursive type {} refers to itself, but its type is any",
                     self.names[i]
+                ));
+            }
+        }
+        for (i, d) in defs.iter().enumerate() {
+            if let Some((n, at)) = beside_its_kind(d) {
+                return Err(format!(
+                    "the recursive type {}: {}",
+                    self.names[i],
+                    at.message(&n)
                 ));
             }
             if d.too_big() {

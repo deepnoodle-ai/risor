@@ -155,11 +155,21 @@ export function resolveList(items: readonly ListItem[], lookup: (name: string, a
     }
     if (!fails) {
       for (const i of comp) refs[i]!.def = done.get(i);
-      // 12.2 item 6: a reference beside a type of its kind, the first of each definition.
+      // 12.2 item 9: a recursive item whose definition is any, each such line of the component.
+      for (const i of comp) {
+        if (isAny(refs[i]!.def!)) {
+          diagnostics[i].push({ code: "circular-type", span: nameSpan(i), template: "any", params: { name: items[i].name } });
+          fails = true;
+        }
+      }
+    }
+    if (!fails) {
+      // 12.2 item 6, not applied to a component that item 9 fails: a reference beside a type of its kind,
+      // in a definition or in the flat of a union of one, the first of each definition.
       for (const i of comp) {
         const r = besideRef(refs[i]!.def!);
         if (r !== null) {
-          diagnostics[i].push({ code: "circular-type", span: nameSpan(i), template: "union", params: { name: r.name } });
+          diagnostics[i].push({ code: "circular-type", span: nameSpan(i), template: r.template, params: { name: r.ref.name } });
           fails = true;
         }
       }
@@ -257,12 +267,17 @@ function components(n: number, edges: readonly (readonly number[])[]): number[][
  * takes a type before its parts: its references in the order printed, the
  * list's element, then each record by the order of F5's variants, its fields
  * in key order and its rest. A reference is not followed.
+ *
+ * The fields of a union (R412): after the variants of a union U the walk takes
+ * flat(U), its fields in key order and then its rest, each as a type before
+ * its parts. A reference met at any depth of a flat has the template `field`;
+ * any other, `union`. The walk reports the first reference it meets.
  */
-export function besideRef(t: Type): Ref | null {
+export function besideRef(t: Type): { ref: Ref; template: "union" | "field" } | null {
   const seen = new Set<object>();
-  const stack: Type[] = [t];
+  const stack: { x: Type; flat: boolean }[] = [{ x: t, flat: false }];
   while (stack.length > 0) {
-    const x = stack.pop()!;
+    const { x, flat } = stack.pop()!;
     if (isAny(x) || seen.has(x)) continue;
     seen.add(x);
     if (x.refs !== undefined) {
@@ -270,15 +285,20 @@ export function besideRef(t: Type): Ref | null {
         if (r.def === undefined) continue;
         const others = kindsOf(withoutRefs(x));
         for (const o of x.refs) if (o !== r && o.def !== undefined) for (const k of kindsOf(o.def)) others.add(k);
-        for (const k of kindsOf(r.def)) if (others.has(k)) return r;
+        for (const k of kindsOf(r.def)) if (others.has(k)) return { ref: r, template: flat ? "field" : "union" };
       }
     }
     // The parts, pushed in reverse so that they come off the stack in order.
-    const parts: Type[] = [];
-    if (x.list) parts.push(x.list);
+    const parts: { x: Type; flat: boolean }[] = [];
+    if (x.list) parts.push({ x: x.list, flat });
     for (const v of variantsPrinted(x)) {
-      for (const k of sortedKeys(v)) parts.push(v.fields.get(k)!.type);
-      parts.push(v.rest);
+      for (const k of sortedKeys(v)) parts.push({ x: v.fields.get(k)!.type, flat });
+      parts.push({ x: v.rest, flat });
+    }
+    // The map alternative of a union is flat(U) (f05 2.3), walked after its variants.
+    if (x.union !== undefined && x.map !== undefined) {
+      for (const k of sortedKeys(x.map)) parts.push({ x: x.map.fields.get(k)!.type, flat: true });
+      parts.push({ x: x.map.rest, flat: true });
     }
     for (let k = parts.length - 1; k >= 0; k--) stack.push(parts[k]);
   }

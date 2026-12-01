@@ -88,6 +88,9 @@
     {"name": "no fact: a key tested with in", "source": "\"r\" in s ? s.r : 0", "expect": {"phase": "check", "diagnostics": [{"code": "maybe-absent", "span": [1, 14, 1, 15]}]}},
     {"name": "no fact: the receiver is not a path", "source": "shapes[0].kind == \"circle\" ? shapes[0].r : 0", "expect": {"phase": "check", "diagnostics": [{"code": "maybe-absent", "span": [1, 40, 1, 41]}]}},
     {"name": "no fact: one record and no union", "source": "r?.kind == \"a\" ? r.x : 0", "expect": {"phase": "check", "diagnostics": [{"code": "maybe-null", "span": [1, 18, 1, 19]}]}},
-    {"name": "no fact: order", "source": "s.kind < \"d\" ? s.r : 0", "expect": {"phase": "check", "diagnostics": [{"code": "maybe-absent", "span": [1, 18, 1, 19]}]}}
+    {"name": "no fact: order", "source": "s.kind < \"d\" ? s.r : 0", "expect": {"phase": "check", "diagnostics": [{"code": "maybe-absent", "span": [1, 18, 1, 19]}]}},
+    {"name": "||: the right operand of && reads the union of the two is facts", "source": "(blob is {tag: \"a\"} || blob is {tag: \"b\", n: int}) && blob.n > 0", "expect": {"phase": "check", "diagnostics": [{"code": "maybe-absent", "span": [1, 60, 1, 61]}]}},
+    {"name": "||: a tag test after && narrows the union of the two is facts", "source": "(blob is {tag: \"a\"} || blob is {tag: \"b\", n: int}) && blob.tag == \"b\" && blob.n > 0", "expect": {"type": "bool", "sites": []}},
+    {"name": "||: in parentheses as the test of ? :", "source": "(blob is {tag: \"a\"} || blob is {tag: \"b\", n: int}) ? blob.tag : \"z\"", "expect": {"type": "\"a\" | \"b\" | \"z\"", "sites": []}}
   ]
 }

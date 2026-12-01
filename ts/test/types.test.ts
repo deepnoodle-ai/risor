@@ -133,6 +133,17 @@ describe("05 section 20: the checker's limits", () => {
     assert.deepEqual(codes(uses(1000)), []);
     assert.deepEqual(codes(uses(1001)), ["check-limit"]);
   });
+  test("20.3 item 2: the seed rule's second check of a named lambda is a use too", () => {
+    const xs = createEnv({ varRecord: "{xs: int[]}" });
+    const calls = (n: number) => 'const f = (a, x) => "s"; [' + Array.from({ length: n }, () => "xs.reduce(f, 0)").join(", ") + "]";
+    const at = (src: string) => {
+      const c = tryCheck(xs, parse(src));
+      return c.ok ? [] : c.diagnostics.map((d) => `${d.code} ${d.span?.start.column}`);
+    };
+    // Each call is two uses, its check and its second check: 500 calls are 1,000, and the 501st call is the 1,001st.
+    assert.deepEqual(at(calls(500)), []);
+    assert.deepEqual(at(calls(501)), [`check-limit ${calls(501).lastIndexOf("f, 0)") + 1}`]);
+  });
   test("20.4: a type the checker builds deeper than 64", () => {
     assert.deepEqual(codes("[".repeat(64) + "]".repeat(64)), []);
     const c = tryCheck(env, parse("[".repeat(65) + "]".repeat(65)));

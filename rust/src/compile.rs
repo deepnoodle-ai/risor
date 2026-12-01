@@ -1239,13 +1239,29 @@ impl Resolver<'_> {
             if !text_bad {
                 let ds: Vec<Ty> = defs.iter().map(|d| d.clone().unwrap_or_default()).collect();
                 table.set(ds.clone());
-                // 12.2 item 6: a reference beside a type of its kind.
-                for &i in comp {
-                    if let Some(name) = beside_its_kind(&ds[idx(i) as usize]) {
+                // 12.2 item 9: a recursive item whose definition is `any`.
+                // Item 6 is then not applied, and the other lines of the
+                // component fail with no diagnostic of their own.
+                let mut any_lines: Vec<usize> = comp
+                    .iter()
+                    .copied()
+                    .filter(|&i| ds[idx(i) as usize].any)
+                    .collect();
+                any_lines.sort_by_key(|&i| rank[i]);
+                for &i in &any_lines {
+                    let p = [("name", types[i].name.clone())];
+                    self.diag("circular-type", types[i].name_span, "any", &p);
+                    text_bad = true;
+                }
+                // 12.2 item 6: a reference beside a type of its kind, in a
+                // definition or in flat(U) of a union of it.
+                let walked: &[usize] = if any_lines.is_empty() { comp } else { &[] };
+                for &i in walked {
+                    if let Some((name, at)) = beside_its_kind(&ds[idx(i) as usize]) {
                         self.diag(
                             "circular-type",
                             types[i].name_span,
-                            "union",
+                            at.template(),
                             &[("name", name)],
                         );
                         text_bad = true;

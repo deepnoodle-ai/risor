@@ -90,6 +90,17 @@ func TestTypeOfRecursiveStruct(t *testing.T) {
 	assert.Equal(t, ds[0].Message, `Node has no field "childs"`)
 }
 
+func TestSchemaRecursiveTypeAny(t *testing.T) {
+	// 12.4 item 5 with 12.2 item 9 (R413): a recursive schema whose type is
+	// any is bad-type, as such a type line is circular-type.
+	weird := map[string]any{"anyOf": []any{true, map[string]any{"type": "array", "items": map[string]any{"$ref": "#"}}}}
+	_, err := risor.NewEnv(risor.VarSchema("weird", weird))
+	var e *risor.Error
+	assert.True(t, errors.As(err, &e))
+	assert.Equal(t, e.Diagnostics[0].Code, "bad-type")
+	assert.True(t, strings.Contains(e.Diagnostics[0].Message, "its type is any"))
+}
+
 func TestConformDepth(t *testing.T) {
 	// 12.7: the conformance function stops at the default depth limit.
 	env, err := risor.NewEnv(risor.NamedType("Tree", "{kids: Tree[]}"))
