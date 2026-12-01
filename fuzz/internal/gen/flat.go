@@ -4,7 +4,7 @@ import "github.com/deepnoodle-ai/risor/fuzz/internal/ast"
 
 // The lengths of a flat chain, in links of 01-language.md 13.3. Most chains
 // are within the limit of MaxChain links, so they parse and every part of an
-// implementation walks them; one in five of those has MaxChain links, the
+// implementation walks them; about one in six of those has MaxChain links, the
 // most allowed. One flat chain in twenty has MaxChain+1 links, just over the
 // limit, so the implementations are compared on the refusal. One in twenty
 // has 1,000 to 20,000 links: the parser and the count of 13.3 must read it

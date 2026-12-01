@@ -194,9 +194,10 @@ each on the chain before it or on a projection `[*]` of it (a call on a
 projection counts two links, the call and the `Each`), and then a run of `as
 any`; or `as any` alone, which also counts the level-6 run of the value it
 wraps. A chain has at most 256 links (13.3), so most flat chains have 128 to
-256, and one in five of those has 256. One flat chain in twenty has 257
+256, and about one in six of those has 256. One flat chain in twenty has 257
 links, just over the limit, so the implementations are compared on the
-refusal, `nesting-exceeded` at link 257; and one in twenty has 1,000 to
+refusal, `nesting-exceeded` at link 257 (a mangled case whose text has
+another parse error reports that error instead); and one in twenty has 1,000 to
 20,000, which the parser and the count must read with no cost to the stack
 before they refuse it (13.3 item 8). An implementation that overflows its
 stack on one gives no outcome, which is a finding. `-flat P` sets the share.
