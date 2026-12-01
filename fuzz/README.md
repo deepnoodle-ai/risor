@@ -187,13 +187,19 @@ A share of cases gets a small step, unit or depth limit. At most one of the step
 limit and the unit limit is small in one case, so that a finding points at one
 count.
 
-About one case in fifty has its result wrapped in a long flat chain: 1,000 to
-20,000 links that open no level of nesting, so their length must cost an
-implementation no stack (`spec/core/01-language.md` 13.2 item 6). The links
-are calls of `map`, each on the chain before it or on a projection `[*]` of
-it, and then a run of `as any`; or `as any` alone. An implementation that
-overflows its stack on one gives no outcome, which is a finding. `-flat P`
-sets the share.
+About one case in fifty has its result wrapped in a flat chain: links that
+open no level of nesting, so their length must cost an implementation no
+stack (`spec/core/01-language.md` 13.2 item 6). The links are calls of `map`,
+each on the chain before it or on a projection `[*]` of it (a call on a
+projection counts two links, the call and the `Each`), and then a run of `as
+any`; or `as any` alone, which also counts the level-6 run of the value it
+wraps. A chain has at most 256 links (13.3), so most flat chains have 128 to
+256, and one in five of those has 256. One flat chain in twenty has 257
+links, just over the limit, so the implementations are compared on the
+refusal, `nesting-exceeded` at link 257; and one in twenty has 1,000 to
+20,000, which the parser and the count must read with no cost to the stack
+before they refuse it (13.3 item 8). An implementation that overflows its
+stack on one gives no outcome, which is a finding. `-flat P` sets the share.
 
 ## Running it
 
@@ -220,7 +226,7 @@ The status is 1 when there was any finding, else 0.
 | `-typed`, `-loose`, `-mangled` | The weight of each mode: 5, 3 and 2 by default |
 | `-limits P` | The percent of cases with a small limit, 25 by default; -1 for none |
 | `-nocheck P` | The percent of cases with `"check": false`, 20 by default; -1 for none |
-| `-flat P` | The percent of cases whose result is wrapped in a long flat chain, 2 by default; -1 for none |
+| `-flat P` | The percent of cases whose result is wrapped in a flat chain, 2 by default; -1 for none |
 | `-sound` | The soundness mode (below). `-cases` is then programs a round |
 | `-nof3` | Leave out the string forms of package F3 |
 | `-nof4` | Leave out the forms of packages F4 and F5 |
@@ -435,13 +441,13 @@ families:
 
 | Family | Sizes | What it makes |
 | --- | --- | --- |
-| `spine` | terms, 4 to 32,000 | An operator spine: `&&`, `\|\|`, `??`, `? :`, a mix of `&&` and `\|\|`, or a chain of `is`. The operands are string, number, record (`{a7: 1}`, so a join of all of them has thousands of optional keys), tagged record, list, `null`, member reads, an earlier part's value, or tests: `c`, `m.a7 != null`, `m.a7 == null`, `v is {tag: "t7"}`, `w != "a7"`, `y is "a7"`. A `??` or `\|\|` spine starts at a nullable variable of the operands' type. `{a7: 1}` and the `is` test of a record are drawn three times as often as the other operands |
-| `literal` | items, 4 to 60,000 | A large literal or a long form of many parts: a list, a map, a map of spreads or of computed keys, a `match` of n arms on a string or a number, an `if` chain, n `const` lines, a template, a test of `in` |
-| `union` | variants, 2 to 4,000 | A tagged union, declared by a type line or the case field `types`, whose variants share a field, have one each, or give the field four kinds; narrowed by an exhaustive `match`, a `match` with `_`, an `if` chain of tag tests, a test of `\|\|`, a chain of `!=` joined by `&&`, an `if` chain of `is`, or `in`, then a field read |
+| `spine` | terms, 4 to 32,000 | An operator spine: `&&`, `\|\|`, `??`, `? :`, a mix of `&&` and `\|\|`, or a chain of `is`. The operands are string, number, record (`{a7: 1}`, so a join of all of them has thousands of optional keys), tagged record, list, `null`, member reads, an earlier part's value, or tests: `c`, `m.a7 != null`, `m.a7 == null`, `v is {tag: "t7"}`, `w != "a7"`, `y is "a7"`. A `??` or `\|\|` spine starts at a nullable variable of the operands' type. `{a7: 1}` and the `is` test of a record are drawn three times as often as the other operands. Past 256 links the spine is `const` lines of at most 256 links, each starting at the line before (for `? :`, ending at the line after), so the checker still joins every term |
+| `literal` | items, 4 to 60,000 | A large literal or a long form of many parts: a list, a map, a map of spreads or of computed keys (at most 32, spaced evenly among n entries), a `match` of n arms on a string or a number, an `if` chain (past 256 links, `const` lines), n `const` lines, a template, a test of `in` |
+| `union` | variants, 2 to 4,000 | Tagged unions of at most 256 variants each, the n variants split evenly among them, each declared by a type line or the case field `types`, whose variants share a field, have one each, or give the field four kinds; narrowed by an exhaustive `match`, a `match` with `_`, an `if` chain of tag tests, a test of `\|\|`, a chain of `!=` joined by `&&`, an `if` chain of `is`, or `in`, then a field read; with more than one union, a list of the narrowed values |
 | `doubling` | depth 2 to 30, uses 1 to 2,000, leaf 1 to 65,536 | A record or list type built by doubling (`const a1 = {l: a0, r: a0}`), with leaves of several kinds, a long string among them, and then joined (`c ? a : b`), listed, tested with `is`, spread, given to `as`, compared with `==` against a twin, printed in a diagnostic, read down in a template, given to `string`, `json.stringify` or `fail`, or made the result |
-| `chain` | links, 16 to 200,000 | A long chain of member reads or indexes, plain, `?.` or mixed, under a fact about another value or about the chain itself |
-| `rectype` | variants or types 2 to 400, depth 1 to 120 | Recursive types: a union whose variants give one field different types (a reference, a list of it, a type of another kind; or a record or a map beside the reference, which is `circular-type`); a recursive type with `any` inside; n recursive types of one shape under `is` and `\|\|` and joined; a cycle of n types; a JSON-like type. A host value nested to the depth is read with `as`, `is`, a typed recursive lambda, `match`, or joined |
-| `longstr` | length 16 to 262,144, references 2 to 20,000 | One long string, of ASCII, two-byte or astral characters, written as a literal, made with `repeat`, or given as host data, referenced many times: in a list, through `join`, `repeat`, `split`, `replaceAll`, `startsWith`, `indexOf`, `sort`, `unique`, `groupBy`, `json.stringify`, in templates and `+`, as a map key, compared by `==` with an equal string built apart, in `in`, against a literal arm of `match` |
+| `chain` | links, 16 to 200,000 | Chains of member reads or indexes, plain, `?.` or mixed, of at most 256 links each, the n links split evenly among them, each read from one variable under a fact about another value or about the chain itself; with more than one, a list of them |
+| `rectype` | variants or types 2 to 400, depth 1 to 120 | Recursive types: a union whose variants (at most 256) give one field different types (a reference, a list of it, a type of another kind; or a record or a map beside the reference, which is `circular-type`); a recursive type with `any` inside; n recursive types of one shape under `is` and `\|\|` and joined; a cycle of n types; a JSON-like type. A host value nested to the depth is read with `as`, `is`, a typed recursive lambda, `match`, or joined. Tests of `\|\|` and joins of `? :` past 256 links are `const` lines |
+| `longstr` | length 16 to 262,144, references 2 to 20,000 | One long string, of ASCII, two-byte or astral characters, written as a literal, made with `repeat`, or given as host data, referenced many times: in a list, through `join`, `repeat`, `split`, `replaceAll`, `startsWith`, `indexOf`, `sort`, `unique`, `groupBy`, `json.stringify`, in templates and `+` (past 256 links, `const` lines), as a map key, compared by `==` with an equal string built apart, in `in`, against a literal arm of `match` |
 | `shared` | depth 4 to 40, leaf 1 to 4,096 | A value built by doubling, by `const` lines or at run time by a typed callback of `reduce`, made the result, the data of `fail`, caught as an error, a field of the result, or the subject of `json.stringify`, `string` or a template, so that what writes the result is measured |
 
 **Sizes.** Each size is drawn from its range on a log scale bent toward the
@@ -451,6 +457,19 @@ points, and one in ten is over 100,000. The sizes are not tuned to the shapes
 known to be slow. After the draw, the largest size is halved until the source
 fits the source limit of 1,048,576 code points and the host values a
 mebibyte.
+
+**Fixed limits.** The language fixes three counts: a chain has at most 256
+links (`spec/core/01-language.md` 13.3), a tagged union at most 256 variants
+(`spec/packages/f05-unions.md` 2.6), and a map literal at most 32 entries that
+are a spread or a computed key (`spec/core/05-types.md` 20.9). A part keeps
+inside them, and a large size grows what the language does not limit: `const`
+lines, lists, map entries, arms, separate chains and separate unions. So the
+cost of a case near the top of its sizes is the cost the limits allow, not a
+refusal. One part in twenty that has such a form, fixed by the part's seed,
+puts one of them just over its limit: a chain of 257 links, a union of 257
+variants, or a map literal of 33 merges. The implementations are then
+compared on the refusal (`nesting-exceeded`, `check-limit` or `bad-type`).
+Its description ends in `over`, so its findings are counted apart.
 
 Other fields of a scaled case: one in four has the case field `jsonLimit`
 (`spec/packages/f06-groups.md` 11.2 item 6), from 0 to 5,000,000 units, so the
@@ -543,10 +562,13 @@ small parser written from the grammar, and the spans of nodes), the comparer on
 canned lines (`large`, `declare` codes and digests of long fields among them),
 the reducer on a fake difference, the reducer by sizes, that one seed gives
 one file, that every family of scaled shapes builds at both ends of its sizes
-within the source limit, type text read and printed and the conformance of
-values (18.1), that every value set conforms, the judge of the promise on
-canned lines, the rules of the cost mode on canned numbers, and the time and
-memory guards on a child that sleeps or takes memory.
+within the source limit, that generated chains, unions and map literals keep
+inside the fixed limits but for the share just over them (counted in the tree
+of a differential case and in the text of a scaled case), type text read and
+printed and the conformance of values (18.1), that every value set conforms,
+the judge of the promise on canned lines, the rules of the cost mode on canned
+numbers, and the time and memory guards on a child that sleeps or takes
+memory.
 
 ## Campaign records
 

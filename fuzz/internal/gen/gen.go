@@ -20,7 +20,7 @@ type Options struct {
 	// NoCheckShare is the share of cases, in percent, with "check": false.
 	NoCheckShare int
 	// FlatShare is the share of cases, in percent, whose result is wrapped in
-	// a long flat chain (flat.go). Zero means 2. A negative value means none.
+	// a flat chain (flat.go). Zero means 2. A negative value means none.
 	FlatShare int
 	// NoRemoved leaves out the case field removed.
 	NoRemoved bool
