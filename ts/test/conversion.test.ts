@@ -67,6 +67,43 @@ describe("named types in a child environment (f04 3.4)", () => {
     assert.equal(child.compile(parse("v is Order")).run({ v: { id: "a", lines: [{ sku: "x" }] } }), false);
   });
 
+  test("an inherited function's and method's signature keep the parent's type for a name the child redeclares", () => {
+    class Store {}
+    const parent = createEnv({
+      namedTypes: [{ name: "Order", type: "{id: int}" }],
+      vars: { order: "Order", st: "Store" },
+      functions: { mk: { type: "() => Order", call: () => ({ id: 7 }) } },
+      opaque: { Store: { test: (v) => v instanceof Store, methods: { get: { type: "(o: Order) => Order", call: () => ({ id: 9 }) } } } },
+    });
+    const child = parent.with({
+      namedTypes: [{ name: "Order", type: "{id: string}" }],
+      functions: { mk2: { type: "() => Order", call: () => ({ id: "s" }) } },
+      opaque: { Store: { methods: { put: { type: "() => Order", call: () => ({ id: "t" }) } } } },
+    });
+    const vars = { order: { id: 5 }, st: new Store() };
+    for (const env of [child, child.with({})]) {
+      // The parent's Order is {id: int}: a checked program cannot fail with a wrong kind.
+      assert.equal(env.compile(parse("mk().id + 1")).run(vars), 8);
+      assert.equal(code(() => env.compile(parse("mk().id.trim()"))), "no-method");
+      assert.equal(env.compile(parse("st.get(order).id + 1")).run(vars), 10);
+      assert.equal(code(() => env.compile(parse("st.get({id: \"a\"})"))), "arg-mismatch");
+      assert.equal(env.compile(parse("order.id + 1")).run(vars), 6);
+      // What the child declares reads the child's Order.
+      assert.equal(env.compile(parse("mk2().id.trim() + st.put().id")).run(vars), "st");
+      const d = env.describe();
+      assert.deepEqual(d.functions, { mk: "() => {id: int}", mk2: "() => {id: string}" });
+      assert.deepEqual(d.opaque, { Store: { get: "(o: {id: int}) => {id: int}", put: "() => {id: string}" } });
+      assert.equal(env.hover("mk()", { line: 1, column: 1 })?.signature, "() => {id: int}");
+    }
+    // A child that replaces the function or the opaque type reads its own Order.
+    const own = parent.with({
+      namedTypes: [{ name: "Order", type: "{id: string}" }],
+      functions: { mk: { type: "() => Order", call: () => ({ id: "x" }) } },
+      opaque: { Store: { test: (v) => v instanceof Store, methods: { get: { type: "() => Order", call: () => ({ id: "y" }) } } } },
+    });
+    assert.equal(own.compile(parse("mk().id + st.get().id")).run(vars), "xy");
+  });
+
   test("a parent's opaque name for a named type, or a named type's name for an opaque type, is name-clash", () => {
     const parent = createEnv({ namedTypes: types, opaque: { Time: { test: () => false } } });
     assert.equal(code(() => parent.with({ namedTypes: [{ name: "Time", type: "int" }] })), "name-clash");

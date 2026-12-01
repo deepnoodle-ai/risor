@@ -44,6 +44,31 @@ export function readHost(v: unknown): unknown {
   }
 }
 
+/** Host text made well formed (03 3.4.5): each unpaired surrogate as U+FFFD. */
+export function wellFormed(s: string): string {
+  return s.isWellFormed() ? s : s.toWellFormed();
+}
+
+/**
+ * The weight from which a string read out of a container is checked once in
+ * a run rather than at each read (03 3.4.5). The check of a shorter string
+ * costs at most a constant, which the step of the read covers.
+ */
+export const LONG = 256;
+
+/**
+ * What values the run holds add to a container it builds of them (Run.built):
+ * 1 when one of them is a string of weight LONG or more, else 0. A value the
+ * run holds was read or made by the run, so its text is well formed.
+ */
+export function heldLong(xs: unknown[]): number {
+  for (let i = 0; i < xs.length; i++) {
+    const v = xs[i];
+    if (typeof v === "string" && v.length >= LONG) return 1;
+  }
+  return 0;
+}
+
 /** Tells the kind of a value, and the declared opaque type of a host object. */
 const OBJECT_PROTO = Object.prototype;
 
