@@ -541,7 +541,13 @@ the mapping meets in that schema: nested, in `items`, in a branch, and through
    every part that fills the key. In a Join, a key in both records has the
    Join of the bases and of the fills; a key in one only has its base joined
    with the other record's rest, and keeps its fill. A field that carries a
-   fill is required.
+   fill is required. These are the Joins made while a schema is mapped: the
+   host fills by the mapped record (item 4), so every value has the key. A
+   Join of the types of two expressions of a program (`05-types.md` 4.1)
+   keeps no fill. It takes each field as its type, Join(base, fill), and a
+   key that one record lacks is optional in the result: the host filled it
+   in no value of the record that lacks it. So `(f ? p : q).x` is
+   `maybe-absent` when `p` fills `x` and `q` is `{}`.
 4. **The marked keys.** The mapped record marks a key as filled when its
    field carries a fill. The host fills those keys, and only those, as the
    table of 4 states; it fills an object it put in place as a default as
