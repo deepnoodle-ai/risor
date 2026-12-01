@@ -606,7 +606,8 @@ The description of an environment is a JSON object with exactly these keys.
 1. It describes the whole environment: a child's description holds what its
    parents declare, with the child's replacements.
 2. The deadline is not described. It bounds a run on one host, and a
-   description is for check.
+   description is for check. The check deadline (`05-types.md` 20.8) is not
+   described either: it is time on one host too.
 3. Documentation of a function is not in the description.
 4. A later package adds keys: F4 adds named types, F6 the groups that are on.
 5. **The text of a description** is its JSON form by `01-language.md` 12: no
@@ -615,8 +616,8 @@ The description of an environment is a JSON object with exactly these keys.
    implementations give the same text for one environment.
 6. **A description is bounded.** Every type in it has size at most 100,000
    (3.10, `05-types.md` 20.7), and the printed text of a type of size n is
-   at most n times a constant plus the length of the keys and strings its
-   nodes carry. So the text of a description grows with the declarations of
+   at most n times a constant: the size counts the text of its strings, keys
+   and names (`05-types.md` 20.7). So the text of a description grows with the declarations of
    its environment and with the limit, never exponentially.
 
 This environment, with `order` declared by the schema of 2.3's second row and

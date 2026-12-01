@@ -1325,7 +1325,7 @@ by name; the code stays a type rule everywhere else
 | `arity` | Too few or too many arguments, or a lambda with too many parameters (22.5; at a `MethodCall`, 13.5) | The whole call; or the lambda argument: the `Lambda`, or the `Ident` that names a const-bound lambda | | `never` for the call; the lambda is not checked |
 | `arg-mismatch` | An argument that does not fit its parameter; a plain argument at an `Fn`; a lambda body that does not fit R with its `Var`s solved (13.5 step 3, 3a); a bound that does not hold (13.2, 13.5) | For a plain argument, each place of failure (15.1); else the lambda's body, or the whole call | | The signature's result type (13.5, step 6) |
 | `cannot-infer` | A `Var` still unbound in the Q of a parameter that the lambda declares (13.5) | The lambda | | The lambda is not checked. |
-| `check-limit` | A limit of 20 is passed | The use of a const-bound lambda; for the text limit of 20.3, the use or the lambda argument whose check passes it, and then the check ends; the node whose type is too deep (20.4); for a type over the size limit, the node of the table of 20.7: the expression, the call, or for a name bound by a pattern with a default, the value bound | | `never` |
+| `check-limit` | A limit of 20 is passed | The use of a const-bound lambda; for the text limit of 20.3, the use or the lambda argument whose check passes it, and then the check ends; the node whose type is too deep (20.4); for a type over the size limit, the node of the table of 20.7: the expression, the call, or for a name bound by a pattern with a default, the value bound; for the check deadline and cancellation (20.8), no node: the diagnostic has no span | | `never` |
 | `duplicate-case` | A `match` literal equal to an earlier one (22.8) | The later literal | | The literal is ignored. |
 | `unreachable-arm` | An arm after `_` (22.8) | The arm | | The arm is checked and joined. |
 | `recursion-needs-types` | A `const`-bound lambda refers to its own name in its body or its defaults (22.5); with F17, one whose parameters and result do not all carry a type (`spec/packages/f17-recursion.md` 11.2) | Its first such reference: the name of the `Call`, or the `Ident` | | `never` for a `Call`. Plain arguments are synthesized; a lambda argument there is not checked. |
@@ -1725,16 +1725,27 @@ expansion doubles at each line. Its size is bounded.
 
 | Type | Size |
 | --- | --- |
-| `any`, `never`, `null`, `bool`, `int`, `float`, `string`, an opaque type's name, a type variable | 1 |
-| A literal set | 1 for each string in it |
+| `any`, `never`, `null`, `bool`, `int`, `float`, `string`, a type variable | 1 |
+| An opaque type's name | 1 plus the size of the name as a string |
+| A literal set | For each string in it, 1 plus the size of the string (`02-evaluation.md` 4 item 2: its weight in UTF-16 code units, divided by 64 and rounded down) |
 | `T[]` | 1 plus the size of T |
-| A record | 1, plus the size of each field's type, plus the size of its rest. A rest of `never` counts 0. |
+| A record | 1, plus for each field the size of its key as a string and the size of its type, plus the size of its rest. A rest of `never` counts 0. |
 | A type with several alternatives | The sum of the sizes of its alternatives |
-| A reference to a recursive type (package F17) | 1 (`spec/packages/f17-recursion.md` 12.6) |
+| A reference to a recursive type (package F17) | 1 plus the size of its name as a string (`spec/packages/f17-recursion.md` 12.6) |
 
 The size is that of the type written out by structure, with no sharing. A
 field's mark (required or optional) does not count. **The limit is 100,000.**
 The specification fixes it, and a host cannot change it.
+
+**Text counts.** A string, a key and a name of weight under 64 add nothing,
+so the size of a type with no long text is the count of its parts. A long one
+adds its size, because a type is also printed: a record that holds a literal
+of 65,536 code units, shared twice at each of 12 levels, has 16,383 parts and
+a text of 268 million code units (`ran`). With the text counted its size is
+4,210,687, and the map literal of the seventh level, of size 131,583, is
+`check-limit`. So the
+printed text of a type within the limit weighs at most 64 for each unit of
+its size and a constant for each part (`15-build-rulings.md` R422).
 
 **Where it is tested.** A type is tested when it becomes the type of one of
 these nodes or names. A type over the limit is `check-limit` on the node in the
@@ -1776,6 +1787,41 @@ The doubling chain `const a0 = {l: 1, r: 1};` and, for each k from 1, `const ak
 | 16 | 15 | 131,071 | Over: `check-limit` on the map literal of line 16 |
 
 Worked examples 130 to 134 (21.15) show it.
+
+### 20.8 Time
+
+The limits above bound each recursion of the checker and the size of each
+type. They do not bound the work of a check: a source inside every limit can
+still take a check seconds, by a shape that no rule here names. A run has a
+deadline for that (`02-evaluation.md` 8.3). A check has one too.
+
+1. **The check deadline** is a limit of the environment (`03-host.md` 3.6.1):
+   a duration of wall-clock time, measured from the start of each check. It
+   is off by default. It is not the deadline of a run, and a run does not
+   read it.
+2. **Cancellation.** The check and the compile of a binding take a
+   cancellation signal, in the form in which its run takes one.
+3. **Where it is tested.** An implementation tests the deadline and the
+   signal at least once for each node it checks, and in every loop over the
+   parts of a type at least once in each 1,024 turns. So a check that has
+   passed its deadline, or is cancelled, ends within a bounded amount of
+   further work.
+4. **The failure.** A check that has passed its deadline at a test is
+   `check-limit`, template `deadline`. A check that is cancelled is
+   `check-limit`, template `cancelled`. The check ends: its diagnostics are
+   this one alone, and the diagnostic has no span. Compile fails the same
+   way.
+5. **Not deterministic.** The same program can pass on one machine and fail
+   on another (`03-host.md` 3.6.2). A case cannot give a check deadline, and
+   each binding tests it with tests of its own. A check deadline of zero
+   fails every check at its first test.
+6. **What it covers.** Check and compile, and every call that checks a
+   program: the load of F10, a template of F2, the test runner. Completion
+   and hover never fail: past the deadline, or cancelled, they give their
+   empty result. Parse, the static rules alone (22) and the formatter do
+   work in proportion to the source, and take no deadline.
+7. A host that checks text it did not write sets a check deadline. A
+   service gives each request one (`15-build-rulings.md` R423).
 
 ## 21. Worked examples
 
