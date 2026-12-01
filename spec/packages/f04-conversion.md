@@ -591,7 +591,7 @@ is tested here: the type is resolved in every compile.
 | --- | --- | --- |
 | A `Name` in a program type that is not a type name of the environment | `undefined-name` | The name |
 | Two or more record alternatives in one `PType`, after names are replaced (3.5 step 4) | `untagged-union` | That `PType`, from its first token to its last: the innermost `PType` whose own alternatives, with parentheses removed, hold the records |
-| A program type whose resolved type is deeper than 64 (3.5 step 5), or whose size is over 100,000 (3.5 step 6) | `check-limit` | The program type |
+| A program type whose resolved type is deeper than 64 (3.5 step 5), or whose size is over 100,000 (3.5 step 6). Package F5 adds a union of more than 256 variants (F5 2.6) | `check-limit` | The program type |
 
 1. `05-types.md` 22.2 gains a row: the rules read the names of the opaque
    types and the named types of the environment, and the named types' types.

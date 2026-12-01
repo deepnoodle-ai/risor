@@ -1760,7 +1760,9 @@
       "depth": "the type here is more than 64 levels deep",
       "size": "the type here has more than 100000 parts",
       "deadline": "the check passed its deadline",
-      "cancelled": "the host cancelled the check"
+      "cancelled": "the host cancelled the check",
+      "merges": "this map literal has more than 32 spreads and computed keys",
+      "variants": "the union here has more than 256 variants"
     },
     "when": {
       "nesting": "05-types.md 20.2",
@@ -1769,7 +1771,9 @@
       "depth": "05-types.md 20.4; a program type (F4 6.1)",
       "size": "05-types.md 20.7; a program type (F4 6.1)",
       "deadline": "05-types.md 20.8: the check passed the check deadline of its environment. The diagnostic has no span, and no case holds it",
-      "cancelled": "05-types.md 20.8: the host cancelled the check. The diagnostic has no span, and no case holds it"
+      "cancelled": "05-types.md 20.8: the host cancelled the check. The diagnostic has no span, and no case holds it",
+      "merges": "05-types.md 20.9: a map literal with more than 32 entries that are a spread or a computed key",
+      "variants": "Package F5 2.6: a union of more than 256 variants in a program type (F4 6.1). Its cases are in suite/unions/unions-variants.json"
     },
     "cases": [
       {
@@ -1887,6 +1891,66 @@
                 29
               ],
               "message": "the type here has more than 100000 parts"
+            }
+          ]
+        }
+      },
+      {
+        "name": "check-limit: a map literal with too many spreads",
+        "env": "{input: {role: \"admin\" | \"member\" | \"owner\", note?: string, tags: string[], priority: int | null, options: {retries?: int, backoff?: string} | null}, gate: {failed: int, score: float, items: {name: string, status: \"fail\" | \"pass\", owner: string | null, ms: float}[]}, report: {verdict: \"APPROVE\" | \"REJECT\", body: string} | null, scores: map<float>, event: {action: string, pull_request?: {number: int, head: {sha: string}}, ...}, blob: any, started: Time, ids: (int | null)[]}",
+        "opaque": [
+          "Time"
+        ],
+        "methods": {
+          "Time.format": "(layout: string) => string"
+        },
+        "functions": {
+          "rate": "(code: string) => float !",
+          "geo.distance": "(a: string, b: string) => float"
+        },
+        "source": "{...scores, ...scores, ...scores, ...scores, ...scores, ...scores, ...scores, ...scores, ...scores, ...scores, ...scores, ...scores, ...scores, ...scores, ...scores, ...scores, ...scores, ...scores, ...scores, ...scores, ...scores, ...scores, ...scores, ...scores, ...scores, ...scores, ...scores, ...scores, ...scores, ...scores, ...scores, ...scores, ...scores}",
+        "expect": {
+          "phase": "check",
+          "diagnostics": [
+            {
+              "code": "check-limit",
+              "span": [
+                1,
+                1,
+                1,
+                364
+              ],
+              "message": "this map literal has more than 32 spreads and computed keys"
+            }
+          ]
+        }
+      },
+      {
+        "name": "check-limit: a union of too many variants",
+        "env": "{input: {role: \"admin\" | \"member\" | \"owner\", note?: string, tags: string[], priority: int | null, options: {retries?: int, backoff?: string} | null}, gate: {failed: int, score: float, items: {name: string, status: \"fail\" | \"pass\", owner: string | null, ms: float}[]}, report: {verdict: \"APPROVE\" | \"REJECT\", body: string} | null, scores: map<float>, event: {action: string, pull_request?: {number: int, head: {sha: string}}, ...}, blob: any, started: Time, ids: (int | null)[]}",
+        "opaque": [
+          "Time"
+        ],
+        "methods": {
+          "Time.format": "(layout: string) => string"
+        },
+        "functions": {
+          "rate": "(code: string) => float !",
+          "geo.distance": "(a: string, b: string) => float"
+        },
+        "source": "blob as {k: \"a0\"} | {k: \"a1\"} | {k: \"a2\"} | {k: \"a3\"} | {k: \"a4\"} | {k: \"a5\"} | {k: \"a6\"} | {k: \"a7\"} | {k: \"a8\"} | {k: \"a9\"} | {k: \"a10\"} | {k: \"a11\"} | {k: \"a12\"} | {k: \"a13\"} | {k: \"a14\"} | {k: \"a15\"} | {k: \"a16\"} | {k: \"a17\"} | {k: \"a18\"} | {k: \"a19\"} | {k: \"a20\"} | {k: \"a21\"} | {k: \"a22\"} | {k: \"a23\"} | {k: \"a24\"} | {k: \"a25\"} | {k: \"a26\"} | {k: \"a27\"} | {k: \"a28\"} | {k: \"a29\"} | {k: \"a30\"} | {k: \"a31\"} | {k: \"a32\"} | {k: \"a33\"} | {k: \"a34\"} | {k: \"a35\"} | {k: \"a36\"} | {k: \"a37\"} | {k: \"a38\"} | {k: \"a39\"} | {k: \"a40\"} | {k: \"a41\"} | {k: \"a42\"} | {k: \"a43\"} | {k: \"a44\"} | {k: \"a45\"} | {k: \"a46\"} | {k: \"a47\"} | {k: \"a48\"} | {k: \"a49\"} | {k: \"a50\"} | {k: \"a51\"} | {k: \"a52\"} | {k: \"a53\"} | {k: \"a54\"} | {k: \"a55\"} | {k: \"a56\"} | {k: \"a57\"} | {k: \"a58\"} | {k: \"a59\"} | {k: \"a60\"} | {k: \"a61\"} | {k: \"a62\"} | {k: \"a63\"} | {k: \"a64\"} | {k: \"a65\"} | {k: \"a66\"} | {k: \"a67\"} | {k: \"a68\"} | {k: \"a69\"} | {k: \"a70\"} | {k: \"a71\"} | {k: \"a72\"} | {k: \"a73\"} | {k: \"a74\"} | {k: \"a75\"} | {k: \"a76\"} | {k: \"a77\"} | {k: \"a78\"} | {k: \"a79\"} | {k: \"a80\"} | {k: \"a81\"} | {k: \"a82\"} | {k: \"a83\"} | {k: \"a84\"} | {k: \"a85\"} | {k: \"a86\"} | {k: \"a87\"} | {k: \"a88\"} | {k: \"a89\"} | {k: \"a90\"} | {k: \"a91\"} | {k: \"a92\"} | {k: \"a93\"} | {k: \"a94\"} | {k: \"a95\"} | {k: \"a96\"} | {k: \"a97\"} | {k: \"a98\"} | {k: \"a99\"} | {k: \"a100\"} | {k: \"a101\"} | {k: \"a102\"} | {k: \"a103\"} | {k: \"a104\"} | {k: \"a105\"} | {k: \"a106\"} | {k: \"a107\"} | {k: \"a108\"} | {k: \"a109\"} | {k: \"a110\"} | {k: \"a111\"} | {k: \"a112\"} | {k: \"a113\"} | {k: \"a114\"} | {k: \"a115\"} | {k: \"a116\"} | {k: \"a117\"} | {k: \"a118\"} | {k: \"a119\"} | {k: \"a120\"} | {k: \"a121\"} | {k: \"a122\"} | {k: \"a123\"} | {k: \"a124\"} | {k: \"a125\"} | {k: \"a126\"} | {k: \"a127\"} | {k: \"a128\"} | {k: \"a129\"} | {k: \"a130\"} | {k: \"a131\"} | {k: \"a132\"} | {k: \"a133\"} | {k: \"a134\"} | {k: \"a135\"} | {k: \"a136\"} | {k: \"a137\"} | {k: \"a138\"} | {k: \"a139\"} | {k: \"a140\"} | {k: \"a141\"} | {k: \"a142\"} | {k: \"a143\"} | {k: \"a144\"} | {k: \"a145\"} | {k: \"a146\"} | {k: \"a147\"} | {k: \"a148\"} | {k: \"a149\"} | {k: \"a150\"} | {k: \"a151\"} | {k: \"a152\"} | {k: \"a153\"} | {k: \"a154\"} | {k: \"a155\"} | {k: \"a156\"} | {k: \"a157\"} | {k: \"a158\"} | {k: \"a159\"} | {k: \"a160\"} | {k: \"a161\"} | {k: \"a162\"} | {k: \"a163\"} | {k: \"a164\"} | {k: \"a165\"} | {k: \"a166\"} | {k: \"a167\"} | {k: \"a168\"} | {k: \"a169\"} | {k: \"a170\"} | {k: \"a171\"} | {k: \"a172\"} | {k: \"a173\"} | {k: \"a174\"} | {k: \"a175\"} | {k: \"a176\"} | {k: \"a177\"} | {k: \"a178\"} | {k: \"a179\"} | {k: \"a180\"} | {k: \"a181\"} | {k: \"a182\"} | {k: \"a183\"} | {k: \"a184\"} | {k: \"a185\"} | {k: \"a186\"} | {k: \"a187\"} | {k: \"a188\"} | {k: \"a189\"} | {k: \"a190\"} | {k: \"a191\"} | {k: \"a192\"} | {k: \"a193\"} | {k: \"a194\"} | {k: \"a195\"} | {k: \"a196\"} | {k: \"a197\"} | {k: \"a198\"} | {k: \"a199\"} | {k: \"a200\"} | {k: \"a201\"} | {k: \"a202\"} | {k: \"a203\"} | {k: \"a204\"} | {k: \"a205\"} | {k: \"a206\"} | {k: \"a207\"} | {k: \"a208\"} | {k: \"a209\"} | {k: \"a210\"} | {k: \"a211\"} | {k: \"a212\"} | {k: \"a213\"} | {k: \"a214\"} | {k: \"a215\"} | {k: \"a216\"} | {k: \"a217\"} | {k: \"a218\"} | {k: \"a219\"} | {k: \"a220\"} | {k: \"a221\"} | {k: \"a222\"} | {k: \"a223\"} | {k: \"a224\"} | {k: \"a225\"} | {k: \"a226\"} | {k: \"a227\"} | {k: \"a228\"} | {k: \"a229\"} | {k: \"a230\"} | {k: \"a231\"} | {k: \"a232\"} | {k: \"a233\"} | {k: \"a234\"} | {k: \"a235\"} | {k: \"a236\"} | {k: \"a237\"} | {k: \"a238\"} | {k: \"a239\"} | {k: \"a240\"} | {k: \"a241\"} | {k: \"a242\"} | {k: \"a243\"} | {k: \"a244\"} | {k: \"a245\"} | {k: \"a246\"} | {k: \"a247\"} | {k: \"a248\"} | {k: \"a249\"} | {k: \"a250\"} | {k: \"a251\"} | {k: \"a252\"} | {k: \"a253\"} | {k: \"a254\"} | {k: \"a255\"} | {k: \"a256\"}",
+        "expect": {
+          "phase": "check",
+          "diagnostics": [
+            {
+              "code": "check-limit",
+              "span": [
+                1,
+                9,
+                1,
+                3494
+              ],
+              "message": "the union here has more than 256 variants"
             }
           ]
         }
