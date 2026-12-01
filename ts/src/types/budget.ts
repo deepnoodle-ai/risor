@@ -51,8 +51,7 @@ export function tick(): void {
 }
 
 /**
- * The test at a node the checker checks (05 20.8 item 3), and the last test
- * before a check's result is given. With a signal, both are read now, so a
+ * The test at a node the checker checks (05 20.8 item 3). With a signal, both are read now, so a
  * signal set is seen at the next node. With a deadline alone, the clock is
  * read at the first node and then once in NODES nodes.
  */
@@ -63,8 +62,8 @@ export function tickNode(): void {
 /**
  * A test that reads the clock and the signal now, with a deadline or a
  * signal: before work in proportion to the source, as a parse of the whole
- * text in the repair of completion and hover, and when such a call starts
- * and ends.
+ * text in the repair of completion and hover, when such a call starts and
+ * ends, and as the last test before a check's result is given.
  */
 export function tickNow(): void {
   if (active) poll();
