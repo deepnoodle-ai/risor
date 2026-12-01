@@ -1,6 +1,6 @@
 //! The checker against the worked examples of `05-types.md` 21.
 
-use risor::{parse, Data, Diagnostic, Env, Expected, Expr, HostError, Span};
+use risor::{parse, Data, Diagnostic, Env, Expected, Expr, HostError, Limits, Span};
 
 /// The check of a program as the host sees it: the diagnostics of a
 /// failure, or none.
@@ -247,7 +247,17 @@ fn checker_declare_errors() {
 /// stack in the checker either.
 #[test]
 fn checker_limits() {
+    // About 40,000 links are checked on purpose below, which can take a
+    // second in a debug build on a slow machine: the check deadline is off.
     let e = env(CC);
+    let e = e
+        .with()
+        .limits(Limits {
+            check_deadline: None,
+            ..e.limits()
+        })
+        .build()
+        .unwrap();
     // The uses are the items of a list: a chain has at most 256 links
     // (`01-language.md` 13.3), and a list has no limit of count.
     let mut src = String::from("const f = x => x;\n");

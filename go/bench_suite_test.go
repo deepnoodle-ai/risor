@@ -102,7 +102,9 @@ func BenchmarkSuite(b *testing.B) {
 		if err := json.Unmarshal(text, &f); err != nil {
 			b.Fatal(path, err)
 		}
-		env, err := risor.NewEnv(risor.VarRecord(f.Env), risor.Limits{Steps: f.Limits.Steps, Allocation: f.Limits.Allocation})
+		// The check deadline is off, as in each environment a runner of
+		// cases builds (05-types.md 20.8 item 5).
+		env, err := risor.NewEnv(risor.VarRecord(f.Env), risor.Limits{Steps: f.Limits.Steps, Allocation: f.Limits.Allocation, CheckDeadline: risor.NoLimit})
 		if err != nil {
 			b.Fatal(path, err)
 		}

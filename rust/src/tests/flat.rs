@@ -13,8 +13,8 @@
 use super::host::stated_stack;
 use crate::{
     format, format_template, json_text, load_value, parse, parse_template, CompileOptions, Data,
-    Env, Expected, Expr, HostList, HostMap, Hover, LoadOptions, Pos, Span, TemplateMode, Vars,
-    View,
+    Env, Expected, Expr, HostList, HostMap, Hover, Limits, LoadOptions, Pos, Span, TemplateMode,
+    Vars, View,
 };
 use std::collections::BTreeMap;
 
@@ -89,8 +89,15 @@ fn host() -> Host {
     )
 }
 
+/// The environment of every form. Each checks a source of up to 1,048,576
+/// code points on purpose, which takes seconds in a debug build, so the
+/// check deadline is off (`05-types.md` 20.8 item 7).
 fn env() -> Env {
     Env::builder()
+        .limits(Limits {
+            check_deadline: None,
+            ..Limits::default()
+        })
         .var("y", "string")
         .var("n", "int")
         .var("b", "bool")

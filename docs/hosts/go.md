@@ -453,7 +453,7 @@ Limits are declared on the environment and enforced deterministically for every 
 | `Steps` | `1_000_000` | `risor.NoLimit` (off), `risor.ZeroLimit` (`0`) | `steps-exceeded` |
 | `Allocation` | `1_000_000` | `risor.NoLimit` (off), `risor.ZeroLimit` (`0`) | `allocation-exceeded` |
 | `Deadline` | `0` (off) | `time.Duration` measured from run start | `deadline-exceeded` |
-| `CheckDeadline` | off | `time.Duration` measured from the start of each check; `risor.NoLimit` (off), `risor.ZeroLimit` (`0`) | `check-limit`, phase `check` |
+| `CheckDeadline` | 1 second (`risor.DefaultCheckDeadline`) | `time.Duration` measured from the start of each check; `risor.NoLimit` (off), `risor.ZeroLimit` (`0`) | `check-limit`, phase `check` |
 | `Depth` | `200` | `1` to `400` (cannot be disabled) | `depth-exceeded` |
 | `SourceLimit` | `risor.MaxSource` (1,048,576 code points) | Option on `Parse`, `ParseTemplate`, `Format`, `Load`, `Complete`, `Hover` | `source-too-large` |
 
@@ -463,7 +463,9 @@ Use `prog.Measure(ctx, vars)` to inspect `risor.Usage{Steps, Allocated}` whether
 
 ### The check deadline
 
-The run limits do not bound the check. A source inside every limit of the checker can still take seconds to check, so the check has a deadline of its own: `Limits.CheckDeadline`, measured from the start of each check made by `Check`, `Compile`, `Load`, `LoadValue`, `Complete` and `Hover` ([`spec/core/05-types.md`](../../spec/core/05-types.md) 20.8). It is off by default, and a run does not read it. `env.CheckContext(ctx, expr, opts...)` and `env.CompileContext(ctx, expr, opts...)` also take a cancellation signal; `Load` and `LoadValue` take theirs from their context. Past the deadline, or cancelled, the check fails with one diagnostic: `check-limit`, phase `check`, no span, and the message "the check passed its deadline" or "the host cancelled the check". `Complete` and `Hover` give their empty result. A host that checks text it did not write sets a check deadline.
+The run limits do not bound the check. A source inside every limit of the checker can still take seconds to check, so the check has a deadline of its own: `Limits.CheckDeadline`, measured from the start of each check made by `Check`, `Compile`, `Load`, `LoadValue`, `Complete` and `Hover`, and so by the check of a template's program ([`spec/core/05-types.md`](../../spec/core/05-types.md) 20.8). It is **one second by default** (`risor.DefaultCheckDeadline`): a check of an expression over host data takes milliseconds, and one that takes a second is refused rather than waited for. A host whose programs are large sets a longer duration, or turns the deadline off with `risor.NoLimit`; `risor.ZeroLimit` fails every check. A field of `0` keeps the default, or the parent's in a child environment: a child keeps its parent's check deadline unless it gives its own. A run does not read it. `env.CheckContext(ctx, expr, opts...)` and `env.CompileContext(ctx, expr, opts...)` also take a cancellation signal; `Load` and `LoadValue` take theirs from their context. Past the deadline, or cancelled, the check fails with one diagnostic: `check-limit`, phase `check`, no span, and the message "the check passed its deadline" or "the host cancelled the check". `Complete` and `Hover` give their empty result.
+
+The deadline makes a result depend on the machine. So the case runners, `risortest` and `risor test`, turn it off in every environment they build: a case's result is the same on a slow machine as on a fast one. The `risor` command's `eval` and `check`, and its REPL, keep the default of one second.
 
 <!-- risor-verify: {"mode": "go", "expectStdout": "type=int\ndeadline=check-limit: the check passed its deadline\ncancelled=check-limit: the host cancelled the check\n"} -->
 ```go
@@ -488,7 +490,8 @@ func diag(err error) string {
 }
 
 func main() {
-	env, err := risor.NewEnv(risor.Var("x", "int"), risor.Limits{CheckDeadline: 100 * time.Millisecond})
+	// The check deadline is one second by default.
+	env, err := risor.NewEnv(risor.Var("x", "int"))
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -501,6 +504,16 @@ func main() {
 		log.Fatal(err)
 	}
 	fmt.Printf("type=%s\n", res.Type)
+
+	// A host whose programs are large sets a longer deadline, or turns it
+	// off. A child keeps its parent's unless it gives its own.
+	long, _ := env.With(risor.Limits{CheckDeadline: 10 * time.Second})
+	off, _ := env.With(risor.Limits{CheckDeadline: risor.NoLimit})
+	for _, e := range []*risor.Env{long, off} {
+		if _, err := e.Check(expr); err != nil {
+			log.Fatal(err)
+		}
+	}
 
 	// A deadline of zero fails every check.
 	zero, _ := env.With(risor.Limits{CheckDeadline: risor.ZeroLimit})

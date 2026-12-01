@@ -1,4 +1,4 @@
-import { describe, test } from "node:test";
+import { describe, mock, test } from "node:test";
 import assert from "node:assert/strict";
 import { createEnv } from "@deepnoodle/risor";
 import { DEFAULT_CHECK_TIMEOUT_MS, describeSample, localService, parseJsonTree, prettyJSON, TextIndex, typeOfJSON, workerService } from "../src/index.ts";
@@ -428,6 +428,24 @@ describe("the check deadline (05-types 20.8)", () => {
     const off = workerService({ worker: () => new FakeWorker(), checkTimeoutMs: null });
     assert.deepEqual(await off.environment(describeSample({ a: 1 })).check("a + 1"), []);
     off.dispose();
+  });
+
+  test("null is no deadline, not the one second Risor gives an environment that sets none", async () => {
+    // A clock that moves on a day at each read: any deadline is passed at the check's first test.
+    let reads = 0;
+    const m = mock.method(performance, "now", () => reads++ * 86_400_000);
+    try {
+      const off = localService({ checkTimeoutMs: null });
+      for (const description of [undefined, describeSample({ a: 1 })]) {
+        const env = off.environment(description);
+        assert.deepEqual(await env.check("1 + 1"), []);
+        assert.ok((await env.complete("le", 2))?.items.some((i) => i.label === "len"));
+      }
+      // The same clock with a deadline: the check passes it.
+      assert.deepEqual(await localService({ checkTimeoutMs: 60_000 }).environment(describeSample({ a: 1 })).check("a + 1"), [passed]);
+    } finally {
+      m.mock.restore();
+    }
   });
 
   test("a checked run's timer adds the check deadline; an unchecked run's does not", async () => {

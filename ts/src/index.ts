@@ -90,7 +90,7 @@
 // is the separate entry point "@deepnoodle/risor/testing".
 
 // E.3 The environment.
-export { createEnv, Env, descriptionText } from "./host/api.ts";
+export { createEnv, Env, descriptionText, DEFAULT_CHECK_DEADLINE_MS } from "./host/api.ts";
 export type { EnvOptions, WithOptions, LibraryNames, ChildOpaqueType, NamedType, Limits, Description, HostFunction, OpaqueType } from "./host/api.ts";
 
 // E.4 Programs.

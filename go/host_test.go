@@ -348,7 +348,7 @@ func TestInvalidText(t *testing.T) {
 // text stays within the size of a source text (2.1).
 func TestFlatPrograms(t *testing.T) {
 	n := 40000
-	env, _ := risor.NewEnv(risor.VarRecord("{c: bool, m: map<any>}"))
+	env, _ := risor.NewEnv(risor.VarRecord("{c: bool, m: map<any>}"), noCheckDeadline)
 	var consts strings.Builder
 	for i := 0; i < n; i++ {
 		fmt.Fprintf(&consts, "const a%d = %d;\n", i, i)

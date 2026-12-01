@@ -25,7 +25,7 @@ import {
 } from "./type.ts";
 import type { Alts, Field, Fit, Rec, Type, Union } from "./type.ts";
 import { CATALOG } from "../generated/messages.ts";
-import { CheckStop, tick, tickNode, ticks } from "./budget.ts";
+import { CheckStop, tick, tickNode, tickNow, ticks } from "./budget.ts";
 import type { StopTemplate } from "./budget.ts";
 
 /** A signature the checker calls (13.1). */
@@ -416,7 +416,8 @@ function finish(c: Checker, t: Type, staticDiags: Diagnostic[], source: Source |
     if (dynamicSpans.has(spanKey(body))) extra.push(spanKey(call));
   }
   for (const k of extra) dynamicSpans.add(k);
-  tickNode();
+  // The last test reads the clock now: a check that gives a result had not passed its deadline here.
+  tickNow();
   return { type: t, sites, diagnostics: diags, dynamicSpans, hostSpans, valueSpans, types: c.typesOf(), slotTypes: c.slotTypesOf(), entryTypes: c.entryTypesOf() };
 }
 

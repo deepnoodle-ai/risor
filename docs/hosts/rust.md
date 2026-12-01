@@ -340,14 +340,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## 4. Limits, usage, and cancellation
 
-Configure execution limits on `EnvBuilder::limits(Limits { ... })`:
+Configure execution limits on `EnvBuilder::limits(Limits { ... })`. A limit not given takes its default: start from `Limits::default()`, or from `env.limits()` in a child, and change the fields you mean to. A child built without `limits` keeps its parent's.
 
 | Field | Default | Disable | Error code |
 | --- | --- | --- | --- |
 | `steps` | `Some(1_000_000)` | `None` | `steps-exceeded` |
 | `allocation` | `Some(1_000_000)` | `None` | `allocation-exceeded` |
 | `deadline` | `None` (off) | `None` | `deadline-exceeded` |
-| `check_deadline` | `None` (off) | `None` | `check-limit`, phase `check` |
+| `check_deadline` | `Some(Limits::DEFAULT_CHECK_DEADLINE)` (1 s) | `None` | `check-limit`, phase `check` |
 | `depth` | `200` | `1..=400` (cannot disable) | `depth-exceeded` |
 | `ParseOptions::source_limit` | `SOURCE_LIMIT` (1,048,576) | Option on `parse_with`, `parse_template_with`, `format_with`, `load_with`, `complete_with`, `hover_with` | `source-too-large` |
 
@@ -360,7 +360,7 @@ Two more limits apply after a run, to a whole value that leaves it. Each is a nu
 
 The copy limit counts a value before it is copied ([`spec/packages/f10-config.md`](../../spec/packages/f10-config.md) 6.1 item 12): a list of `n` counts `1 + n`, a map of `n` counts `1 + n` plus the size of each key, a string counts its size, and a number, bool or null counts 0. A part counts at each place it stands, so a string held 50 times counts 50 times. A hand-written `Decode` impl needs no change: `decode` counts the whole value before it calls `Decode::decode`.
 
-`check_deadline` bounds the wall-clock time of each check, measured from its start: `check`, `check_with`, `compile` with the check, the check step of `load`, and completion and hover. A check past it fails with one diagnostic, `check-limit` of phase `check` with no span (`the check passed its deadline`), and nothing else; completion and hover give their empty result instead. A run does not read it. A host that checks text it did not write should set it. `CompileOptions { cancel: Some(Arc<AtomicBool>), .. }` cancels a check or a compile the same way (`the host cancelled the check`), and a load's `RunOptions { cancel }` cancels its check as well as its run.
+`check_deadline` bounds the wall-clock time of each check, measured from its start: `check`, `check_with`, `compile` with the check, the check step of `load`, a template's check, and completion and hover. It is one second by default: an ordinary program checks in milliseconds, and a check that takes a second is a shape no other limit names, better refused than waited for. A check past it fails with one diagnostic, `check-limit` of phase `check` with no span (`the check passed its deadline`), and nothing else; completion and hover give their empty result instead. A run does not read it. A host whose programs are large sets a longer one, `Limits { check_deadline: Some(Duration::from_secs(10)), ..Limits::default() }`, or turns it off with `check_deadline: None`. A deadline of zero fails every check. A runner of conformance cases (`risor::testing`, the `outcome` command) turns it off in each environment it builds, so a case's result does not depend on the machine. `CompileOptions { cancel: Some(Arc<AtomicBool>), .. }` cancels a check or a compile the same way (`the host cancelled the check`), and a load's `RunOptions { cancel }` cancels its check as well as its run.
 
 Pass `RunOptions { cancel: Some(Arc<AtomicBool>) }` to `prog.run_with` or `prog.measure_with` to cancel a run (`cancelled`). `prog.measure` / `prog.measure_with` return `(Result<Value<'_>, Error>, Usage)` so you always receive usage counts even on failure. Limit errors cannot be caught by `try { ... } catch`.
 

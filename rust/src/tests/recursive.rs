@@ -39,7 +39,17 @@ fn a_comparison_that_reaches_the_bound_runs_within_the_stated_stack() {
 
 fn deep_comparisons() {
     let n = 4100;
-    let env = Env::builder().var_record("{x: any}").build().unwrap();
+    // Each check here reaches the bound of pairs on purpose, which takes
+    // longer than a second in a debug build: the check deadline is off.
+    let off = crate::Limits {
+        check_deadline: None,
+        ..crate::Limits::default()
+    };
+    let env = Env::builder()
+        .var_record("{x: any}")
+        .limits(off)
+        .build()
+        .unwrap();
     // Type lines: the resolution of one component of 8,200 lines, then a
     // fit past the bound.
     let src = format!("{}const a = x as A0;\nconst b: B0 = a;\n1", chains(n));
@@ -80,7 +90,7 @@ fn deep_comparisons() {
             b = b.named_type(&format!("{p}{i}"), &format!("{{n: {p}{}}}", (i + 1) % n));
         }
     }
-    let env = b.var_record("{x: A0}").build().unwrap();
+    let env = b.var_record("{x: A0}").limits(off).build().unwrap();
     let text = env.description_text();
     assert!(text.contains(r#""A0":"{n: A1}""#));
     let a0 = env.parse_type("A0").unwrap();

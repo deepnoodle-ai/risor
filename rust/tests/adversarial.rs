@@ -763,9 +763,11 @@ fn string_weights_are_kept_and_found_only_for_a_charge() {
 // the bound is far above what the check takes now.
 
 /// Compiles `src` in an environment of the variables `vars` and returns how
-/// long it took and the code of the first error, if any.
+/// long it took and the code of the first error, if any. Each test bounds
+/// the time itself, far above the check deadline's default, so the check
+/// deadline is off: on a slow machine the check is slow, not refused.
 fn timed_check(vars: &[(&str, &str)], src: &str) -> (Duration, Option<&'static str>) {
-    let mut b = Env::builder();
+    let mut b = Env::builder().limits(no_check_deadline());
     for (n, t) in vars {
         b = b.var(n, t);
     }
@@ -774,6 +776,14 @@ fn timed_check(vars: &[(&str, &str)], src: &str) -> (Duration, Option<&'static s
     let t0 = Instant::now();
     let res = env.compile(&ast, CompileOptions::default());
     (t0.elapsed(), res.err().map(|e| e.first().code))
+}
+
+/// The default limits with the check deadline off.
+fn no_check_deadline() -> Limits {
+    Limits {
+        check_deadline: None,
+        ..Limits::default()
+    }
 }
 
 /// Asserts that `src` checks within `secs` seconds, with the error `want`.
@@ -1271,7 +1281,7 @@ fn check_cost_found_in_the_review_of_766() {
         );
     };
     let env = |vars: &[(&str, &str)]| {
-        let mut b = Env::builder();
+        let mut b = Env::builder().limits(no_check_deadline());
         for (n, t) in vars {
             b = b.var(n, t);
         }
@@ -1342,6 +1352,7 @@ fn check_cost_found_in_the_review_of_766() {
     check("spread_any_lines", env(&[("y", "any")]), &lines, "", None);
     let sites = format!("[{}]", joined(32_000, ", ", |_| "xs[0]".into()));
     let rejecting = Env::builder()
+        .limits(no_check_deadline())
         .var("xs", "int[]")
         .reject(&["constant-condition", "index"])
         .build()
@@ -1702,12 +1713,20 @@ fn cancel_before_and_during_a_check() {
     assert!(took < Duration::from_secs(1), "{name}: {took:?}");
 }
 
-/// With no check deadline and no signal a check is what it was, and so is
-/// one with a deadline it does not reach: the same type, sites and
-/// diagnostics.
+/// The check deadline is one second by default (`05-types.md` 20.8 item
+/// 1), in the limits and in an environment that gives none. With it off and
+/// no signal a check is what it was, and so is one with a deadline it does
+/// not reach: the same type, sites and diagnostics.
 #[test]
 fn no_check_deadline_behaves_as_before() {
-    assert_eq!(Limits::default().check_deadline, None);
+    let second = Some(Duration::from_secs(1));
+    assert_eq!(Limits::DEFAULT_CHECK_DEADLINE, Duration::from_secs(1));
+    assert_eq!(Limits::default().check_deadline, second);
+    assert_eq!(Env::default().limits().check_deadline, second);
+    assert_eq!(
+        Env::builder().build().unwrap().limits().check_deadline,
+        second
+    );
     let srcs = [
         "m.a.b ?? 1",
         "const f = (x) => x + 1; [f(1), f(2)]",

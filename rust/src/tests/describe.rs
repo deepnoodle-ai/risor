@@ -64,7 +64,20 @@ fn round_trip_over_the_suite() {
                 // The text form reads back to the same description.
                 let e3 = Env::from_description(&e1.description_text()).unwrap();
                 assert_eq!(e3.description_text(), e1.description_text());
+                drop(e3);
                 if case.check {
+                    // A description holds no check deadline, so `e2` has
+                    // the default; a runner of cases turns it off
+                    // (`05-types.md` 20.8 item 5), as `case_env` did for
+                    // `e1`.
+                    let e2 = e2
+                        .with()
+                        .limits(Limits {
+                            check_deadline: None,
+                            ..e2.limits()
+                        })
+                        .build()
+                        .unwrap();
                     assert_eq!(
                         check_text(&e2, &case.source, case.returns.as_deref()),
                         check_text(&e1, &case.source, case.returns.as_deref()),
@@ -119,9 +132,13 @@ fn limits_that_are_off_are_null() {
     let e2 = Env::from_description(&env.description_text()).unwrap();
     assert_eq!(e2.data().limits.steps, None);
     assert_eq!(e2.data().limits.depth, 7);
-    // Neither deadline is described.
+    // Neither deadline is described (F1 5.1 item 2), so each takes its
+    // default: the run's off, the check's one second (`05-types.md` 20.8).
     assert_eq!(e2.data().limits.deadline, None);
-    assert_eq!(e2.data().limits.check_deadline, None);
+    assert_eq!(
+        e2.data().limits.check_deadline,
+        Some(Limits::DEFAULT_CHECK_DEADLINE)
+    );
 }
 
 #[test]

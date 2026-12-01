@@ -64,7 +64,7 @@ function thrown(f: () => unknown): RisorError {
 describe("E.2: the root exports the surface and nothing else", () => {
   test("the value exports", () => {
     assert.deepEqual(Object.keys(risor).sort(), [
-      "Analysis", "Env", "Expr", "HostError", "LoadError", "Program", "RisorError", "SOURCE_LIMIT",
+      "Analysis", "DEFAULT_CHECK_DEADLINE_MS", "Env", "Expr", "HostError", "LoadError", "Program", "RisorError", "SOURCE_LIMIT",
       "STEP_CHECK", "STEP_CONFORM", "STEP_DECLARE", "STEP_DECODE", "STEP_PARSE", "STEP_RUN", "Template", "Type",
       "conform", "conformAll", "createEnv", "decode", "descriptionText", "exactRecordType", "format", "formatTemplate",
       "join", "jsonText", "listType", "literalType", "loadValue", "mapType", "nullable", "opaqueTypeNamed",

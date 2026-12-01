@@ -114,7 +114,8 @@ describe("05 3.9: printing reads back as the same type", () => {
 });
 
 describe("05 section 20: the checker's limits", () => {
-  const env = createEnv({ varRecord: "{x: int}" });
+  // The check deadline is off: these programs are large on purpose, and a slow machine must not stop their check.
+  const env = createEnv({ varRecord: "{x: int}", limits: { checkDeadlineMs: null } });
   const codes = (src: string) => {
     const c = tryCheck(env, parse(src));
     return c.ok ? [] : c.diagnostics.map((d) => d.code);

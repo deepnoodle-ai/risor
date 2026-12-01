@@ -811,7 +811,8 @@ func TestAdversarialCheckCost(t *testing.T) {
 				return gen(4, func(j int) string { return fmt.Sprintf(`u.k != "a%d" && `, 240+8*(i%2)+j) }, "") + "u.v"
 			}, ", ") + "] != null", false},
 	} {
-		env, err := risor.NewEnv(tc.decls...)
+		// The deadline is off: each case is bounded by its own time below.
+		env, err := risor.NewEnv(append(tc.decls[:len(tc.decls):len(tc.decls)], noCheckDeadline)...)
 		assert.NoError(t, err, tc.name)
 		code := "none"
 		d, peak := checkCost(func() {

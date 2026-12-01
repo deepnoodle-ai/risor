@@ -380,7 +380,7 @@ func manyTypeLines(n int) string {
 func TestManyTypeLines(t *testing.T) {
 	// A long list of type lines resolves. BenchmarkManyTypeLines measures
 	// how its time grows: near linear (it was quadratic).
-	env, err := risor.NewEnv()
+	env, err := risor.NewEnv(noCheckDeadline)
 	assert.NoError(t, err)
 	x, err := risor.Parse(manyTypeLines(10000)) // within the size of a source text
 	assert.NoError(t, err)

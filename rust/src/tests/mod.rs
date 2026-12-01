@@ -3,6 +3,7 @@
 mod assist;
 mod conform_steps;
 mod conversion;
+mod deadline;
 mod describe;
 mod env;
 mod facts;

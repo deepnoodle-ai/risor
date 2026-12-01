@@ -26,7 +26,9 @@ export interface CaseOptions {
    * The base environment (f09 7.1, 7.3 item 5): the file is checked against it
    * when it is loaded (a stub with no type is valid when it declares the name,
    * 03 3.10.10 item 11), and every case runs in a child of it. By default the
-   * default environment.
+   * default environment. Every environment the runner builds, the child of a
+   * base included, has its check deadline off, whatever the base's (05 20.8
+   * items 5 and 6), so that a case's result does not depend on the machine.
    */
   base?: Env;
 }

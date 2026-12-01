@@ -9,7 +9,7 @@
 import { readFileSync, readdirSync, statSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import {
-  buildEnv,
+  buildEnv as buildHostEnv,
   childEnv,
   conform,
   conformAll,
@@ -141,6 +141,16 @@ function opaqueRef(type: string, id: number): OpaqueRef {
   let o = OPAQUES.get(k);
   if (o === undefined) OPAQUES.set(k, (o = new OpaqueRef(type, id)));
   return o;
+}
+
+/**
+ * An environment the runner builds for a case. Its check deadline is off (05
+ * 20.8 item 5): a case cannot give one, and its result does not depend on the
+ * machine. So is the deadline of the child of a host's base that a case runs
+ * in (20.8 item 6: the test runner of F9 takes no deadline).
+ */
+function buildEnv(options: Parameters<typeof buildHostEnv>[0] = {}): Env {
+  return buildHostEnv({ ...options, limits: { ...options.limits, checkDeadlineMs: null } });
 }
 
 /** A JSON value of a case file as a host value: `$opaque` objects become opaque values. */
@@ -494,7 +504,10 @@ export function executeCase(c: Case, run: boolean, checker = true, testFixtures 
       someNotNull: c.facts,
     };
     // 03 3.10.9: every case runs in a child of the base environment; each limit given replaces the base's.
-    env = base === undefined ? buildEnv(options) : childEnv(base, { ...options, opaqueNames: c.opaque ?? [], limits: limits === undefined ? undefined : { ...be!.limits, ...limits } });
+    // 05 20.8 items 5 and 6: the child of a host's base has no check deadline either, whatever the base's.
+    env = base === undefined
+      ? buildEnv(options)
+      : childEnv(base, { ...options, opaqueNames: c.opaque ?? [], limits: { ...(limits === undefined ? {} : { ...be!.limits, ...limits }), checkDeadlineMs: null } });
     // f10 10.1: the expected result by schema.
     const expected: Expectation | undefined = c.returnsSchema !== undefined ? { schema: c.returnsSchema.schema, options: c.returnsSchema.options as SchemaOption[] | undefined } : c.returns;
     // Steps 3 and 4: parse (a template in its mode, f02 4.1), then the check (or the static rules alone).
