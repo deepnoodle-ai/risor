@@ -573,26 +573,41 @@ export function hasDesc(t: Type): boolean {
   if (isAny(t)) return false;
   const m = descMemo.get(t);
   if (m !== undefined) return m;
+  // The value kept while t is scanned is not an answer: a stop takes it away.
   descMemo.set(t, false);
-  let out = false;
-  if (t.list !== undefined && hasDesc(t.list)) out = true;
-  if (!out && t.map !== undefined) out = recHasDesc(t.map) || (t.union !== undefined && t.union.variants.some(recHasDesc));
-  descMemo.set(t, out);
-  return out;
+  let done = false;
+  try {
+    let out = false;
+    if (t.list !== undefined && hasDesc(t.list)) out = true;
+    if (!out && t.map !== undefined) out = recHasDesc(t.map) || (t.union !== undefined && t.union.variants.some(recHasDesc));
+    descMemo.set(t, out);
+    done = true;
+    return out;
+  } finally {
+    if (!done) descMemo.delete(t);
+  }
 }
 
 function recHasDesc(r: Rec): boolean {
   const m = descMemo.get(r);
   if (m !== undefined) return m;
   descMemo.set(r, false);
-  let out = hasDesc(r.rest);
-  // No test of the check deadline here: a value kept for t before it is known must not be left by a stop.
-  if (!out) for (const f of r.fields.values()) if (f.desc !== undefined || hasDesc(f.type)) {
-    out = true;
-    break;
+  let done = false;
+  try {
+    let out = hasDesc(r.rest);
+    if (!out) for (const f of r.fields.values()) {
+      tick();
+      if (f.desc !== undefined || hasDesc(f.type)) {
+        out = true;
+        break;
+      }
+    }
+    descMemo.set(r, out);
+    done = true;
+    return out;
+  } finally {
+    if (!done) descMemo.delete(r);
   }
-  descMemo.set(r, out);
-  return out;
 }
 
 /** A key in both records of a Join; a fill is kept apart (f01 4.4 item 3). */
@@ -1021,30 +1036,25 @@ function namesSize(names: Iterable<string>): number {
 
 /** The union of two literal sets: the strings of a, then those of b not in a. */
 export function unionLits(a: ReadonlySet<string>, b: ReadonlySet<string>): ReadonlySet<string> {
-  let line = a instanceof LitSet ? a.tip() : null;
-  if (line === null) {
-    // b adds nothing: the set is a's strings, in a's order.
-    let all = true;
-    for (const x of b) {
-      tick();
-      if (!a.has(x)) {
-        all = false;
-        break;
-      }
-    }
-    if (all) return a;
-    line = new Lineage();
-    for (const x of a) {
-      tick();
-      line.push(x);
-    }
-  }
-  const before = line.items.length;
+  // A test of the check deadline can run a host's code (a signal's getter),
+  // and that code can extend the line a shares. So the strings b adds are
+  // found first, and nothing tests the deadline between the last read of
+  // the line and the appends to it.
+  const adds: string[] = [];
   for (const x of b) {
     tick();
-    line.push(x);
+    if (!a.has(x)) adds.push(x);
   }
-  if (line.items.length === before && a instanceof LitSet) return a;
+  // b adds nothing: the set is a's strings, in a's order.
+  if (adds.length === 0) return a;
+  // The copy of a below has no test of its own: this one stands for it.
+  if (!(a instanceof LitSet) || a.tip() === null) ticks(a.size);
+  let line = a instanceof LitSet ? a.tip() : null;
+  if (line === null) {
+    line = new Lineage();
+    for (const x of a) line.push(x);
+  }
+  for (const x of adds) line.push(x);
   return new LitSet(line, line.items.length);
 }
 

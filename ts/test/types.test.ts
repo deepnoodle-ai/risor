@@ -253,6 +253,51 @@ describe("a chain of Joins shares a line of fields (05 20.7)", () => {
   });
 });
 
+describe("a test of the check deadline inside a shared structure (05 20.8)", () => {
+  test("a union of literal sets run by a signal's getter in the middle of another does not leak into it", async () => {
+    const { unionLits } = await import("../src/types/type.ts");
+    const { withCheckBudget } = await import("../src/types/budget.ts");
+    const strs = (from: number, n: number) => new Set(Array.from({ length: n }, (_, i) => `s${from + i}`));
+    // a1 is the newest set of its line: a union that adds to it appends to the line in place.
+    const a1Of = () => unionLits(unionLits(strs(0, 40), new Set(["s40"])), new Set(["s41"]));
+    const b = strs(1000, 3000);
+    const want = [...unionLits(a1Of(), b)];
+    for (let k = 1; k <= 12; k++) {
+      const a1 = a1Of();
+      let reads = 0;
+      const signal = {
+        get aborted() {
+          if (++reads === k) unionLits(a1, new Set([`z${k}`]));
+          return false;
+        },
+      } as unknown as AbortSignal;
+      const got = withCheckBudget(null, signal, () => unionLits(a1, b));
+      assert.deepEqual([...got], want, `the getter's union at read ${k}`);
+      assert.equal(got.size, want.length);
+      assert.equal(got.has(`z${k}`), false);
+    }
+  });
+
+  test("a scan for a description that a stop ends keeps no answer, and tests the deadline as it goes", async () => {
+    const { record, hasDesc, INT } = await import("../src/types/type.ts");
+    const { withCheckBudget, CheckStop } = await import("../src/types/budget.ts");
+    // 20,000 fields, the one description on the last: a stop in the scan must not leave "no description".
+    const fields = Array.from({ length: 20000 }, (_, i) => [`k${i}`, { type: INT, optional: false }] as [string, { type: Type; optional: boolean; desc?: string }]);
+    fields[fields.length - 1][1].desc = "the last";
+    const t = record(fields);
+    let reads = 0;
+    const signal = {
+      get aborted() {
+        return ++reads >= 3;
+      },
+    } as unknown as AbortSignal;
+    assert.throws(() => withCheckBudget(null, signal, () => hasDesc(t)), CheckStop);
+    // The scan read the signal more than once: it tests the deadline inside its loop.
+    assert.equal(reads, 3);
+    assert.equal(hasDesc(t), true);
+  });
+});
+
 // The shortcuts of the third corpus of check cost against the plain rules, on random cases: the walk of the keys of
 // two records in Disjoint (merged in order, stopping at a key that settles it, kept for wide pairs); the fit of a map
 // literal (spreads of exact records only for their keys, spreads of `any` reported at their first key); and a
