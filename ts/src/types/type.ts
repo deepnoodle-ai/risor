@@ -610,18 +610,52 @@ function recHasDesc(r: Rec): boolean {
   }
 }
 
-/** A key in both records of a Join; a fill is kept apart (f01 4.4 item 3). */
+/**
+ * Whether a Join keeps fills apart (f01 4.4 item 3, R430): only the Joins made
+ * while a schema is mapped do, where the host fills by the mapped record. A
+ * Join of the types of two expressions of a program takes each field as its
+ * type, Join(base, fill), and keeps no fill: a key that one record lacks is
+ * optional. False but while withFillJoins runs.
+ */
+let keepFills = false;
+
+/** Run f, the mapping of a schema, with Joins that keep fills apart (f01 4.4 item 3). */
+export function withFillJoins<T>(f: () => T): T {
+  const was = keepFills;
+  keepFills = true;
+  try {
+    return f();
+  } finally {
+    keepFills = was;
+  }
+}
+
+/** Run f with the Joins of a program, which keep no fill: the flat of a union, made while a schema is mapped too. */
+function withProgramJoins<T>(f: () => T): T {
+  if (!keepFills) return f();
+  keepFills = false;
+  try {
+    return f();
+  } finally {
+    keepFills = true;
+  }
+}
+
+/** A key in both records of a Join; while a schema is mapped, a fill is kept apart (f01 4.4 item 3). */
 function joinField(fa: Field, fb: Field): Field {
   const type = join(fa.type, fb.type);
-  if (fa.fill === undefined && fb.fill === undefined) return { type, optional: fa.optional || fb.optional };
+  if (!keepFills || (fa.fill === undefined && fb.fill === undefined)) return { type, optional: fa.optional || fb.optional };
   const fill = fa.fill === undefined ? fb.fill! : fb.fill === undefined ? fa.fill : join(fa.fill, fb.fill);
   return { type, optional: false, base: join(fa.base ?? fa.type, fb.base ?? fb.type), fill };
 }
 
-/** A key in one record of a Join only: its base joined with the other's rest; it keeps its fill. */
+/**
+ * A key in one record of a Join only: its type joined with the other's rest,
+ * optional. While a schema is mapped, its base is joined and it keeps its fill.
+ */
 function oneSide(f: Field, rest: Type): Field {
   const type = isNever(rest) ? f.type : join(f.type, rest);
-  if (f.fill === undefined) return { type, optional: true };
+  if (!keepFills || f.fill === undefined) return { type, optional: true };
   return { type, optional: false, base: isNever(rest) ? f.base! : join(f.base!, rest), fill: f.fill };
 }
 
@@ -629,7 +663,7 @@ function oneSide(f: Field, rest: Type): Field {
 
 /** A field that a Join with a record lacking its key, of rest never, gives back unchanged (oneSide). */
 function settled(f: Field): boolean {
-  return f.desc === undefined && (f.fill === undefined ? f.optional : !f.optional);
+  return f.desc === undefined && (f.fill === undefined ? f.optional : keepFills && !f.optional);
 }
 
 /** Counts kept for each field of a line, summed over a range at once. */
@@ -1234,7 +1268,8 @@ export function join(a: Type, b: Type): Type {
   if (hasRefDeep(a) || hasRefDeep(b)) return compute((c) => joinG(c, a, b));
   // A type is held with shared parts: the Join of two is kept, so joining
   // two records that share parts does no work twice (05 20.7: no work grows with the expansion of a type).
-  if ((a.list || a.map) && (b.list || b.map)) {
+  // The Joins of a mapping keep fills, so they are not kept with a program's.
+  if ((a.list || a.map) && (b.list || b.map) && !keepFills) {
     let m = joinMemo.get(a);
     const hit = m?.get(b);
     if (hit !== undefined) return hit;
@@ -1368,7 +1403,7 @@ function* joinRecG(c: Comp, a: Rec, b: Rec): G<Rec> {
     const fb = b.fields.get(k);
     if (fa !== undefined && fb !== undefined) {
       const type = (yield joinG(c, fa.type, fb.type)) as Type;
-      if (fa.fill === undefined && fb.fill === undefined) fields.set(k, { type, optional: fa.optional || fb.optional });
+      if (!keepFills || (fa.fill === undefined && fb.fill === undefined)) fields.set(k, { type, optional: fa.optional || fb.optional });
       else {
         const fill = fa.fill === undefined ? fb.fill! : fb.fill === undefined ? fa.fill : ((yield joinG(c, fa.fill, fb.fill)) as Type);
         const base = (yield joinG(c, fa.base ?? fa.type, fb.base ?? fb.type)) as Type;
@@ -1378,7 +1413,7 @@ function* joinRecG(c: Comp, a: Rec, b: Rec): G<Rec> {
       const f = (fa ?? fb)!;
       const rest = fa !== undefined ? b.rest : a.rest;
       const type = isNever(rest) ? f.type : ((yield joinG(c, f.type, rest)) as Type);
-      if (f.fill === undefined) fields.set(k, { type, optional: true });
+      if (!keepFills || f.fill === undefined) fields.set(k, { type, optional: true });
       else fields.set(k, { type, optional: false, base: isNever(rest) ? f.base! : ((yield joinG(c, f.base!, rest)) as Type), fill: f.fill });
     }
   }
@@ -3263,12 +3298,15 @@ const flatMemo = new WeakMap<Union, Rec>();
 /**
  * flat(U) (f05 2.3): the Join of the variants folded from the left, each Join
  * of the fold one computation (f17 12.5 items 1 and 9). It is made once, when
- * the union is, and is a part of the type from then on.
+ * the union is, and is a part of the type from then on. Its Joins are a
+ * program's, which keep no fill, even for a union made while a schema is
+ * mapped: the host fills a value by its variant (f05 8.2 item 4), so a key
+ * that another variant fills may be absent from it (f01 4.4 item 3).
  */
 function flatOf(u: Union): Rec {
   let f = flatMemo.get(u);
   if (f === undefined) {
-    f = joinRecs(u.variants);
+    f = withProgramJoins(() => joinRecs(u.variants));
     flatMemo.set(u, f);
   }
   return f;
@@ -3282,7 +3320,8 @@ function flatOf(u: Union): Rec {
  * count the pairs of each apart (f17 12.5 item 7, R417).
  */
 function joinRecs(recs: readonly Rec[]): Rec {
-  if (recs.length > 2 && recs.every((r) => !recHasRef(r) && noFill(r))) return joinRecsFold(recs);
+  // The fold reads each field's type and flag only, as the Joins of a program do (f01 4.4 item 3).
+  if (recs.length > 2 && recs.every((r) => !recHasRef(r) && (!keepFills || noFill(r)))) return joinRecsFold(recs);
   return recs.reduce((x, y) => {
     tick();
     return recHasRef(x) || recHasRef(y) ? compute((c) => joinRecG(c, x, y)) : joinRec(x, y);
@@ -3608,8 +3647,8 @@ function simpleRoot(u: Union): Taken | null {
       tick();
       const f = vs[i].fields.get(k);
       if (f === undefined) continue;
-      // A fill at any depth is left to the plain rule: Equal does not see it, and a Join of the group's first
-      // type in place of its members would lose another member's fill, and with it a field's flag (f01 4.4).
+      // A fill at any depth is left to the plain rule. Equal does not see it, and the group's first type would
+      // stand with its own fills where the fold's Joins, a program's, keep none (f01 4.4 item 3).
       if (hasDesc(f.type) || hasClosable(f.type) || hasFill(f.type)) return null;
       const h = mix(typeHash(f.type), f.optional ? 1 : 0);
       const same = byHash.get(h);

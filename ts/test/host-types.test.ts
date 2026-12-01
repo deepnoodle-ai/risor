@@ -147,3 +147,135 @@ describe("f16 11.5, 11.6: schemaOf, schemaText and Doc", () => {
     assert.equal(env.with({}).hover('rate("EUR")', { line: 1, column: 1 })?.doc, "The rate.");
   });
 });
+
+// f01 4.4 item 3 (R430): fills are kept apart only in the Joins made while a schema is mapped. A Join of the types of
+// two expressions of a program takes each field as its type, Join(base, fill), keeps no fill, and a key that one
+// record lacks is optional. The suite pins the outcomes of programs (suite/host-types/schema-fill-join.json); these
+// pin the Join against the rule as written, at every depth, in both modes.
+describe("f01 4.4 item 3: a Join in a program keeps no fill, a Join of a mapping keeps it", async () => {
+  const T = await import("../src/types/type.ts");
+  type Type = import("../src/types/type.ts").Type;
+  type Field = import("../src/types/type.ts").Field;
+  const filled = (base: Type, fill: Type): Field => ({ type: T.join(base, fill), optional: false, base, fill });
+
+  /** Each field at every depth: its place, its flag, its fill and base, and the type's text. */
+  function shape(t: Type, at = ""): string[] {
+    if (T.isAny(t)) return [`${at}: any`];
+    const out = [`${at}: ${T.printType(t)}`];
+    const r = t.map;
+    if (r !== undefined && t.union === undefined) {
+      out.push(`${at}...: ${T.printType(r.rest)}`);
+      for (const [k, f] of r.fields) {
+        out.push(`${at}.${k}: ${f.optional ? "optional" : "required"}${f.fill !== undefined ? `, fill ${T.printType(f.fill)}, base ${T.printType(f.base!)}` : ""}`);
+        out.push(...shape(f.type, `${at}.${k}`));
+      }
+    }
+    return out;
+  }
+
+  /** The Join of two records by the rule as written: a program's (keep false) or a mapping's (keep true). */
+  function plainJoin(a: Type, b: Type, keep: boolean): Type {
+    if (a === b) return a;
+    if (T.isAny(a) || T.isAny(b) || a.map === undefined || b.map === undefined) return T.join(a, b);
+    // The other alternatives join as ever; the two records by the rule.
+    const other = T.join(T.withoutMap(a), T.withoutMap(b));
+    return { ...(other as import("../src/types/type.ts").Alts), map: plainRec(a.map, b.map, keep) };
+  }
+  function plainRec(ra: Rec, rb: Rec, keep: boolean): Rec {
+    const rest = T.join(ra.rest, rb.rest);
+    const fields: [string, Field][] = [];
+    for (const [k, fa] of ra.fields) {
+      const fb = rb.fields.get(k);
+      if (fb !== undefined) {
+        const type = plainJoin(fa.type, fb.type, keep);
+        if (!keep || (fa.fill === undefined && fb.fill === undefined)) fields.push([k, { type, optional: fa.optional || fb.optional }]);
+        else {
+          const fill = fa.fill === undefined ? fb.fill! : fb.fill === undefined ? fa.fill : T.join(fa.fill, fb.fill);
+          fields.push([k, { type, optional: false, base: T.join(fa.base ?? fa.type, fb.base ?? fb.type), fill }]);
+        }
+      } else fields.push([k, side(fa, rb.rest, keep)]);
+    }
+    for (const [k, fb] of rb.fields) if (!ra.fields.has(k)) fields.push([k, side(fb, ra.rest, keep)]);
+    return T.record(fields, rest).map!;
+  }
+  function side(f: Field, rest: Type, keep: boolean): Field {
+    const type = T.isNever(rest) ? f.type : T.join(f.type, rest);
+    if (!keep || f.fill === undefined) return { type, optional: true };
+    return { type, optional: false, base: T.isNever(rest) ? f.base! : T.join(f.base!, rest), fill: f.fill };
+  }
+
+  function rng(seed: number): () => number {
+    let a = seed >>> 0;
+    return () => {
+      a = (a + 0x6d2b79f5) >>> 0;
+      let t = a;
+      t = Math.imul(t ^ (t >>> 15), t | 1);
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  test("random records with filled fields, nested, against the rule as written", () => {
+    const r = rng(430);
+    const pick = <X,>(xs: readonly X[]) => xs[Math.floor(r() * xs.length)];
+    const rec = (depth: number): Type => {
+      const fields: [string, Field][] = [];
+      for (const k of ["a", "b", "c", "d"]) {
+        if (r() < 0.35) continue;
+        const base = depth < 2 && r() < 0.35 ? rec(depth + 1) : pick([T.INT, T.STRING, T.lit("s"), T.join(T.INT, T.NULL)]);
+        const roll = r();
+        fields.push([k, roll < 0.3 ? filled(base, pick([T.NULL, T.lit("dflt"), T.lit("s")])) : { type: base, optional: roll < 0.5 }]);
+      }
+      return T.record(fields, r() < 0.15 ? T.INT : T.NEVER);
+    };
+    let fillsLost = 0;
+    for (let i = 0; i < 2000; i++) {
+      const a = rec(0);
+      const b = r() < 0.1 ? a : rec(0);
+      const program = T.join(a, b);
+      assert.deepEqual(shape(program), shape(plainJoin(a, b, false)), `a program's Join of ${T.printType(a)} and ${T.printType(b)}`);
+      const mapped = T.withFillJoins(() => T.join(a, b));
+      // The rule of a mapping: its Joins of the parts it does not spell out (a base, a rest, a type) are a mapping's.
+      assert.deepEqual(shape(mapped), shape(T.withFillJoins(() => plainJoin(a, b, true))), `a mapping's Join of ${T.printType(a)} and ${T.printType(b)}`);
+      // The Joins of the two modes are kept apart: the program's Join again gives its own result.
+      assert.deepEqual(shape(T.join(a, b)), shape(program), "a program's Join after a mapping's");
+      if (shape(program).join("\n") !== shape(mapped).join("\n")) fillsLost++;
+    }
+    assert.ok(fillsLost > 300, `${fillsLost} Joins where the two modes differ`);
+  });
+
+  test("a program reads a filled field joined with a record that lacks it as maybe absent, at any depth", () => {
+    const obj = (props: Record<string, unknown>, required: string[] = []) => ({ type: "object", properties: props, required, additionalProperties: false });
+    const env = createEnv({
+      varSchemas: {
+        p: { schema: obj({ v: obj({ x: { type: "integer", default: 5 } }) }, ["v"]), options: ["defaults-applied"] },
+        q: { schema: obj({ v: obj({}) }, ["v"]) },
+        r: { schema: obj({ v: obj({ x: { type: "integer" } }, ["x"]) }, ["v"]) },
+        n: { schema: obj({ v: obj({ x: { type: "integer" } }) }, ["v"]), options: ["absent-is-null"] },
+      },
+      varRecord: "{f: bool}",
+    });
+    const out = (src: string) => {
+      const c = tryCheck(env, parse(src));
+      return c.ok ? c.type : c.diagnostics.map((d) => d.code).join(", ");
+    };
+    assert.equal(out("p.v.x"), "int");
+    assert.equal(out("(f ? p : q).v.x"), "maybe-absent");
+    assert.equal(out("(f ? q : p).v.x"), "maybe-absent");
+    assert.equal(out("[p, q][0].v.x"), "maybe-absent");
+    assert.equal(out("(f ? p : q).v"), "{x?: int}");
+    assert.equal(out("(f ? p : r).v.x"), "int");
+    assert.equal(out("(f ? n : q).v"), "{x?: int | null}");
+    assert.equal(out("(f ? n : r).v.x"), "int | null");
+    // A value read through unchanged keeps what the host filled.
+    assert.equal(out("(f ? p : p).v.x"), "int");
+  });
+
+  test("the mapping of a schema still keeps fills apart: an anyOf of two exact records fills each key", () => {
+    const t = typeFromSchema(
+      { anyOf: [{ type: "object", properties: { a: { type: "string" } }, additionalProperties: false }, { type: "object", properties: { b: { type: "integer" } }, additionalProperties: false }] },
+      ["absent-is-null"],
+    );
+    assert.equal(t.toString(), "{a: string | null, b: int | null}");
+  });
+});
