@@ -2,6 +2,7 @@ package risor_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math/big"
@@ -561,30 +562,46 @@ func TestNilPointers(t *testing.T) {
 	assert.True(t, dst.Sess == nil && dst.Limit == nil && dst.Pattern == nil)
 }
 
-type nilWhen struct {
-	When any `json:"when,omitzero"`
+type zeroIface interface{ IsZero() bool }
+
+// pzero has IsZero on its pointer only.
+type pzero struct{ n int }
+
+func (p *pzero) IsZero() bool { return p.n == 0 }
+
+type omitZeros struct {
+	Any   any        `json:"any,omitzero"`
+	Iface zeroIface  `json:"iface,omitzero"`
+	Ptr   *time.Time `json:"ptr,omitzero"`
+	Val   pzero      `json:"val,omitzero"`
 }
 
-// omitzero tests the value an interface field holds: a nil pointer is zero,
-// and its type's IsZero is not called.
-func TestOmitZeroNilInInterface(t *testing.T) {
-	ty, err := risor.TypeOf[nilWhen]()
+// omitzero leaves out what encoding/json leaves out, decided by the field's
+// declared type, and never calls IsZero on a nil pointer (F1 6.2 item 3).
+func TestOmitZeroAsEncodingJSON(t *testing.T) {
+	ty, err := risor.TypeOf[omitZeros]()
 	assert.NoError(t, err)
-	v := nilWhen{When: (*time.Time)(nil)}
-	assert.Equal(t, len(risor.ConformAll(v, ty, 5)), 0)
-	text, err := risor.JSONText(v)
-	assert.NoError(t, err)
-	assert.Equal(t, text, "{}")
 	env, err := risor.NewEnv(risor.VarType("r", ty))
 	assert.NoError(t, err)
-	x, _ := risor.Parse(`[len(r), r?.when ?? "none"]`)
+	x, _ := risor.Parse(`len(r)`)
 	p, err := env.Compile(x)
 	assert.NoError(t, err)
-	out, err := p.Run(context.Background(), risor.Map{"r": v})
-	assert.NoError(t, err)
-	assert.Equal(t, out, any([]any{0.0, "none"}))
 	when := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
-	text, err = risor.JSONText(nilWhen{When: &when})
-	assert.NoError(t, err)
-	assert.Equal(t, text, `{"when":"2026-01-02T03:04:05Z"}`)
+	for _, v := range []omitZeros{
+		{}, {Any: (*time.Time)(nil)}, {Any: time.Time{}}, {Any: &when},
+		{Iface: (*pzero)(nil)}, {Iface: &pzero{}}, {Iface: &pzero{n: 1}},
+		{Ptr: &time.Time{}}, {Ptr: &when}, {Val: pzero{n: 2}},
+	} {
+		want, err := json.Marshal(v)
+		assert.NoError(t, err)
+		text, err := risor.JSONText(v)
+		assert.NoError(t, err)
+		assert.Equal(t, text, string(want))
+		assert.Equal(t, len(risor.ConformAll(v, ty, 5)), 0, text)
+		var fields map[string]any
+		assert.NoError(t, json.Unmarshal(want, &fields))
+		n, err := p.Run(context.Background(), risor.Map{"r": v})
+		assert.NoError(t, err)
+		assert.Equal(t, n, any(float64(len(fields))), text)
+	}
 }
