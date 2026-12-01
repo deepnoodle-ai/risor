@@ -613,6 +613,26 @@ describe("adversarial: the cost of a check", () => {
     assert.ok(took < 2_000, `|| chain took ${took} ms`);
   });
 
+  test("astral text and types in a message are cut by code points, at and around the cut", () => {
+    // The text of a span and a printed type are cut after 64 code points (03 3.8.3 item 1); an emoji is one code
+    // point and two UTF-16 units. Each expected message is what the checker gave before the text and the type were
+    // written only up to the cut.
+    const E = "\u{1F600}";
+    const cut = (s: string) => (Array.from(s).length <= 64 ? s : Array.from(s).slice(0, 61).join("") + "...");
+    for (const n of [63, 64, 65]) {
+      for (const body of [E.repeat(n - 2), "a" + E.repeat(n - 3)]) {
+        const lit = `"${body}"`;
+        assert.equal(Array.from(lit).length, n);
+        const shown = cut(lit);
+        assert.equal(check("{}", `if (${lit}) { 1 } else { 2 }`), `always-truthy: ${shown} is always truthy: its type is ${shown}`);
+        assert.equal(check("{}", `${lit} + 1`), `kind: + cannot take values of types ${shown} and int`);
+        assert.equal(check("{s: string}", `match s { ${lit} => 1, ${lit} => 2, _ => 3 }`), `duplicate-case: ${shown} is listed twice in this match`);
+        // A key that is not a word is printed as a JSON string, after `{`.
+        assert.equal(check(`{x: {${lit}: int}}`, "x + 1"), `kind: + cannot take a value of type ${cut(`{${lit}: int}`)}`);
+      }
+    }
+  });
+
   test("a map literal of many spreads does not copy its fields at each", () => {
     // Before: 10 s.
     const n = 16_000;
