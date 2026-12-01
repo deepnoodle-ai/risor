@@ -118,8 +118,8 @@ func stopped(t *testing.T, err error, tmpl string) {
 }
 
 // slowCheck are programs whose check takes seconds with no deadline, at
-// sizes that stay slow: the type each step of the first two makes holds
-// every key so far, so their work grows with the square of the source.
+// sizes that stay slow: the type each step makes holds every key so far,
+// so their work grows with the square of the source.
 // Each operand may be null, so the chain is joined one step at a time, not
 // as a run.
 func slowCheck() []struct {
@@ -127,24 +127,15 @@ func slowCheck() []struct {
 	env  string
 	src  string
 } {
-	gen := func(n int, f func(i int) string, sep string) string {
-		parts := make([]string, n)
-		for i := range parts {
-			parts[i] = f(i)
-		}
-		return strings.Join(parts, sep)
-	}
-	un := func(n int) string {
-		return "type Un = " + gen(n, func(i int) string { return fmt.Sprintf(`{k: "a%d", v%d: int}`, i, i) }, " | ") + "; const u = x as Un; "
-	}
 	return []struct {
 		name string
 		env  string
 		src  string
 	}{
-		{"or of records", "{x: {q: int} | null, c: bool}", "x" + gen(24000, func(i int) string { return fmt.Sprintf(" || (c ? {a%d: 1} : null)", i) }, "")},
-		{"?? of records", "{x: {q: int} | null, c: bool}", "x" + gen(24000, func(i int) string { return fmt.Sprintf(" ?? (c ? {a%d: 1} : null)", i) }, "")},
-		{"match of a union", "{x: any}", un(8000) + "match u.k {" + gen(8000, func(i int) string { return fmt.Sprintf(`"a%d" => u.v%d`, i, i) }, ", ") + "}"},
+		// A chain has at most 256 links (01-language.md 13.3): chains of
+		// 256 joined by a list read at 0, 20,000 links in all.
+		{"or of records", "{x: {q: int} | null, c: bool}", opChain("x", linksOf(20000, func(i int) string { return fmt.Sprintf(" || (c ? {a%d: 1} : null)", i) }))},
+		{"?? of records", "{x: {q: int} | null, c: bool}", opChain("x", linksOf(20000, func(i int) string { return fmt.Sprintf(" ?? (c ? {a%d: 1} : null)", i) }))},
 	}
 }
 

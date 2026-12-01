@@ -236,3 +236,82 @@ const u = x as Un;
 		assert.Equal(t, got, plain, "%s", src)
 	}
 }
+
+// The checker keeps the type of only the nodes a rule reads back, and
+// makes the facts of a test of a field once for each check of the test,
+// dropping then the type of its receiver (check.PlainKept off, #767).
+// Random programs of tests of a tag, alone and in runs of || and &&, in
+// lists of strings, under if chains, ?:, match, and a lambda checked at
+// each of its calls with another union, read in forms fitted to an
+// expected type, give the outcome of the plain rule.
+func TestKeptTypesMatchPlainRule(t *testing.T) {
+	e, err := NewEnv(Var("x", "any"), Var("y", "any"), Var("n", "{q: int} | null"))
+	assert.NoError(t, err)
+	pre := `type Un = {k: "a", v: int} | {k: "b", v: string} | {k: "c", w: int} | {k: "d", v: bool} | {k: "e"};
+type Vn = {k: "a", v: string} | {k: "b", w: int} | {k: "c"};
+const u = x as Un;
+const u2 = y as Vn;
+`
+	// $ is the receiver: u, or the lambda's parameter.
+	tests := []string{
+		`$.k == "a"`, `$.k != "b"`, `"c" == $.k`, `$.k != "d"`, `$.k in ["a", "c"]`, `$.k not in ["b", "e"]`,
+		`$?.k == "e"`, `$["k"] == "b"`, `!($.k == "a")`, "y is int", "n != null", `$ is {k: "a", v: int}`,
+	}
+	reads := []string{"$.v", "$", "$.k", "y", "n", "$.w", "n?.q", `$["v"]`}
+	expects := []string{"", "", "any[]", "int | string | null", "{a: any}", "int[]"}
+	rng := rand.New(rand.NewSource(767))
+	trials := 1500
+	if testing.Short() {
+		trials = 150
+	}
+	defer func() { check.PlainKept = false }()
+	var test func(d int, r string) string
+	test = func(d int, r string) string {
+		switch k := rng.Intn(6); {
+		case d > 0 && k == 0:
+			return "(" + test(d-1, r) + " || " + test(d-1, r) + ")"
+		case d > 0 && k == 1:
+			return "(" + test(d-1, r) + " && " + test(d-1, r) + ")"
+		case d > 0 && k == 2:
+			return test(d-1, r) + " || " + test(d-1, r) + " || " + test(d-1, r)
+		}
+		return strings.ReplaceAll(tests[rng.Intn(len(tests))], "$", r)
+	}
+	var expr func(d int, r string, calls bool) string
+	expr = func(d int, r string, calls bool) string {
+		if d == 0 {
+			if calls && rng.Intn(3) == 0 {
+				return []string{"f(u)", "f(u2)", "f(u.k == \"a\" ? u : u2)"}[rng.Intn(3)]
+			}
+			return strings.ReplaceAll(reads[rng.Intn(len(reads))], "$", r)
+		}
+		sub := func() string { return expr(d-1, r, calls) }
+		switch rng.Intn(7) {
+		case 0:
+			return "if (" + test(2, r) + ") { " + sub() + " } else if (" + test(1, r) + ") { " + sub() + " } else { " + sub() + " }"
+		case 1:
+			return test(2, r) + " ? " + sub() + " : " + sub()
+		case 2:
+			return "match " + r + `.k {"a" => ` + sub() + `, "b" | "c" => ` + sub() + ", _ => " + sub() + "}"
+		case 3:
+			return "[" + sub() + ", " + sub() + "]"
+		case 4:
+			return "{a: " + sub() + ", ...{b: " + sub() + "}}"
+		case 5:
+			return "[1, 2].map(i => " + sub() + ")"
+		}
+		return "{ const z = " + sub() + "; [z, " + sub() + "] }"
+	}
+	for trial := 0; trial < trials; trial++ {
+		src := pre + "const f = (w) => " + expr(1+rng.Intn(2), "w", false) + ";\n" + expr(1+rng.Intn(3), "u", true)
+		var opts []CheckOption
+		if w := expects[rng.Intn(len(expects))]; w != "" {
+			opts = append(opts, Expect(w))
+		}
+		check.PlainKept = true
+		plain := mapCheckOutcome(t, e, src, opts...)
+		check.PlainKept = false
+		got := mapCheckOutcome(t, e, src, opts...)
+		assert.Equal(t, got, plain, "%s", src)
+	}
+}

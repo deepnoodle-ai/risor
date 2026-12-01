@@ -120,3 +120,69 @@ describe("a read by a computed key Joins the fields in key order, then the rest 
     assert.equal(env.check(parse(src.replace("a: {x: 1, y: 2}, ", "") + "r[s]")).type.toString(), "any");
   });
 });
+
+// 05 20.9, f05 2.6 items 3 to 6: a tagged union has at most 256 variants, tested where the depth and the size are,
+// after the depth and before the size, in each form a host gives a type. The suite pins program types, declared
+// variables and named types (suite/unions/unions-variants.json); these tests pin the forms of the binding.
+describe("a union has at most 256 variants in each form a type is given (05 20.9)", async () => {
+  const { exactRecordType, literalType, taggedUnionType, typeInt } = await import("../src/host/type.ts");
+  const { typeFromSchema } = await import("../src/host/api.ts");
+  const text = (n: number) => Array.from({ length: n }, (_, i) => `{k: "a${i}", v: int}`).join(" | ");
+  const message = "a union of more than 256 variants";
+
+  test("an expected result, as text, as a Type and as a schema", () => {
+    const env = createEnv();
+    assert.match(codes(() => env.check(parse("1"), text(256)))[0], /^check result-mismatch: /);
+    assert.deepEqual(codes(() => env.check(parse("1"), text(257))), [`declare bad-type: the expected result: ${message}`]);
+    const recs = (n: number) => Array.from({ length: n }, (_, i) => exactRecordType({ key: "k", type: literalType(`a${i}`), optional: false }, { key: "v", type: typeInt, optional: false }));
+    assert.equal(taggedUnionType(...recs(256)).err(), undefined);
+    const over = taggedUnionType(...recs(257));
+    assert.equal(over.kind(), "invalid");
+    assert.equal(over.err()?.diagnostics[0].message, message);
+    assert.deepEqual(codes(() => env.check(parse("1"), { type: over })), [`declare bad-type: ${message}`]);
+    const schema = (n: number) => ({
+      oneOf: Array.from({ length: n }, (_, i) => ({ type: "object", properties: { k: { const: `a${i}` }, v: { type: "integer" } }, required: ["k", "v"], additionalProperties: false })),
+    });
+    assert.match(codes(() => env.check(parse("1"), { schema: schema(256) }))[0], /^check result-mismatch: /);
+    assert.deepEqual(codes(() => env.check(parse("1"), { schema: schema(257) })), [`declare bad-type: the expected result: ${message}`]);
+    assert.equal(typeFromSchema(schema(256)).err(), undefined);
+    assert.deepEqual(codes(() => typeFromSchema(schema(257))), [`declare bad-type: ${message}`]);
+  });
+
+  test("a declared variable and env.parseType; the count of variants before the size", () => {
+    assert.deepEqual(codes(() => createEnv({ vars: { x: text(257) } })), [`declare bad-type: the type of x: ${message}`]);
+    const env = createEnv({ vars: { x: text(256) } });
+    assert.equal(env.check(parse("x.v")).type.toString(), "int");
+    assert.deepEqual(codes(() => env.parseType(text(257))), [`declare bad-type: the type: ${message}`]);
+    // Over the count and the size: the count is reported (f05 2.6 item 4).
+    const big = Array.from({ length: 300 }, (_, i) => `{k: "a${i}", v: {${Array.from({ length: 400 }, (_, j) => `f${j}: int`).join(", ")}}}`).join(" | ");
+    assert.deepEqual(codes(() => env.parseType(big)), [`declare bad-type: the type: ${message}`]);
+  });
+
+  test("a Unite of two facts in || keeps its fact up to 256 variants, and gives none past them (f05 5.4 item 4)", () => {
+    // Variants a{from} to a{from + n - 1}.
+    const range = (from: number, n: number) => Array.from({ length: n }, (_, i) => `{k: "a${from + i}"}`).join(" | ");
+    const typeOf = (types: Record<string, string>, src: string) => {
+      const env = createEnv({ namedTypes: Object.entries(types).map(([name, type]) => ({ name, type })), varRecord: "{v: any, m: {p: any}, w: {k: string}}" });
+      const r = env.check(parse(src));
+      return { type: r.type.toString(), sites: r.sites.length };
+    };
+    const variants = (t: string) => t.split(" | ").filter((x) => x.startsWith("{k: ")).length;
+    // 256 variants: the fact holds, and the branch has the union.
+    const at = typeOf({ TA: range(0, 200), TB: range(200, 56) }, "v is TA || v is TB ? v : null");
+    assert.equal(variants(at.type), 256);
+    // 257: no fact about the path, and nothing reported. v keeps its type.
+    assert.deepEqual(typeOf({ TA: range(0, 200), TB: range(200, 57) }, "v is TA || v is TB ? v : null"), { type: "any", sites: 0 });
+    // The variants are counted once each: 200 and 200 that share 144 are 256.
+    assert.equal(variants(typeOf({ TA: range(0, 200), TB: range(56, 200) }, "v is TA || v is TB ? v : null").type), 256);
+    assert.equal(typeOf({ TA: range(0, 200), TB: range(57, 200) }, "v is TA || v is TB ? v : null").type, "any");
+    // A chain: the third Unite passes the limit, and the fact of the whole test is gone.
+    const three = { TA: range(0, 200), TB: range(200, 56), TC: range(256, 1) };
+    assert.equal(variants(typeOf(three, "v is TA || v is TB ? v : null").type), 256);
+    assert.equal(typeOf(three, "v is TA || v is TB || v is TC ? v : null").type, "any");
+    // A path, and a typed path that keeps the type it had.
+    assert.equal(typeOf({ TA: range(0, 200), TB: range(200, 57) }, "m.p is TA || m.p is TB ? m.p : null").type, "any");
+    assert.equal(variants(typeOf({ TA: range(0, 200), TB: range(200, 56) }, "w is TA || w is TB ? w : null").type), 256);
+    assert.equal(typeOf({ TA: range(0, 200), TB: range(200, 57) }, "w is TA || w is TB ? w : null").type, "{k: string} | null");
+  });
+});

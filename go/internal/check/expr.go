@@ -1,6 +1,8 @@
 package check
 
 import (
+	"slices"
+
 	"github.com/deepnoodle-ai/risor/go/v3/internal/static"
 	"github.com/deepnoodle-ai/risor/go/v3/internal/syntax"
 	"github.com/deepnoodle-ai/risor/go/v3/internal/types"
@@ -11,6 +13,9 @@ import (
 func (c *checker) synth(n syntax.Node, fs facts) *types.Type {
 	defer c.catchPairs(n)
 	c.mt.Tick() // the test of the check deadline at each node (20.8)
+	if len(c.fieldMemo) > 0 {
+		delete(c.fieldMemo, n) // made for a check of n before this one
+	}
 	t := c.synth0(n, fs)
 	c.setTy(n, t)
 	return t
@@ -419,7 +424,34 @@ func (b *mapBuild) merge(t *types.Type) {
 	b.base = b.c.mt.Merge(b.record(), t)
 }
 
+// MaxMerges is the most entries of one map literal that are a spread or a
+// computed key (7.5, 20.9).
+const MaxMerges = 32
+
+// overMerges reports whether a map literal has more than MaxMerges entries
+// that are a spread or a computed key, counted as written (20.9 item 2).
+func overMerges(n *syntax.Map) bool {
+	k := 0
+	for _, e := range n.Entries {
+		switch e := e.(type) {
+		case *syntax.Spread:
+			k++
+		case *syntax.Entry:
+			if e.KeyForm == syntax.KeyComputed {
+				k++
+			}
+		}
+	}
+	return k > MaxMerges
+}
+
 func (c *checker) mapLit(n *syntax.Map, fs facts) *types.Type {
+	// 20.9: the count is tested before any entry is checked; over it, the
+	// literal is never and nothing in it is checked.
+	if overMerges(n) {
+		c.m("merges").diag("check-limit", n.Span())
+		return types.Never
+	}
 	b := &mapBuild{c: c, base: &types.Record{Rest: types.Never}, set: map[string]setField{}}
 	for _, e := range n.Entries {
 		switch e := e.(type) {
@@ -1095,7 +1127,7 @@ func (c *checker) exhaustive(s *types.Type, covered map[string]bool) bool {
 	if s.HasBool() && !(covered["true"] && covered["false"]) {
 		return false
 	}
-	for _, l := range s.Lits() {
+	for _, l := range c.mt.Lits(s) {
 		c.mt.Tick()
 		if !covered["s:"+l] {
 			return false
@@ -1508,8 +1540,8 @@ func (c *checker) fieldTest(q syntax.Node) (p path, f string, m *types.Type, ok 
 	if !ok {
 		return p, "", nil, false
 	}
-	m = c.ty[x]
-	if m == nil || m.Record() == nil || (m.Union() == nil && !m.Tested()) {
+	m = c.tyOf(x)
+	if m.Record() == nil || (m.Union() == nil && !m.Tested()) {
 		return p, "", nil, false
 	}
 	return p, f, m, true
@@ -1518,7 +1550,56 @@ func (c *checker) fieldTest(q syntax.Node) (p path, f string, m *types.Type, ok 
 // fieldFactsOk gives the facts of q == L for each string of ss, combined by
 // ||: {p: H} and {p} when it held, {p: not A} for each string when it failed
 // (F5 5.2).
+//
+// The facts of q are made once for each check of q (fieldMemo): those of
+// a test inside a test, as of each operand of a run of ||, are asked for
+// again by the test around it. Once they are made, the type of the
+// receiver of q is no longer kept (c.ty), as no rule reads it again: a run
+// of tests of a tag does not keep a union for each of them (#767).
 func (c *checker) fieldFactsOk(q syntax.Node, ss []string) (t, f facts, ok bool) {
+	if PlainKept {
+		return c.fieldFacts0(q, ss)
+	}
+	if e, hit := c.fieldMemo[q]; hit && slices.Equal(e.ss, ss) {
+		return e.t, e.f, e.ok
+	}
+	t, f, ok = c.fieldFacts0(q, ss)
+	if c.fieldMemo == nil {
+		c.fieldMemo = map[syntax.Node]fieldMemo{}
+	}
+	c.fieldMemo[q] = fieldMemo{ss: ss, t: t, f: f, ok: ok}
+	if x := receiver(q); x != nil {
+		if _, kept := c.ty[x]; kept {
+			c.ty[x] = nil
+		}
+	}
+	return t, f, ok
+}
+
+// fieldMemo is what fieldFactsOk gave for a node, and for which strings.
+type fieldMemo struct {
+	ss   []string
+	t, f facts
+	ok   bool
+}
+
+// receiver is the node whose type fieldTest reads for q, or nil.
+func receiver(q syntax.Node) syntax.Node {
+	if oc, isOC := q.(*syntax.OptChain); isOC {
+		q = oc.X
+	}
+	switch t := q.(type) {
+	case *syntax.Member:
+		return t.X
+	case *syntax.Index:
+		if _, isS := t.Index.(*syntax.String); isS {
+			return t.X
+		}
+	}
+	return nil
+}
+
+func (c *checker) fieldFacts0(q syntax.Node, ss []string) (t, f facts, ok bool) {
 	p, key, m, ok := c.fieldTest(q)
 	if !ok {
 		return nil, nil, false

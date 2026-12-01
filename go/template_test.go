@@ -3,7 +3,6 @@ package risor_test
 import (
 	"context"
 	"errors"
-	"strings"
 	"testing"
 
 	risor "github.com/deepnoodle-ai/risor/go/v3"
@@ -119,16 +118,21 @@ func TestAnalysisSurface(t *testing.T) {
 func TestAnalysisDeepTrees(t *testing.T) {
 	// Chains and operator runs open no level, so analysis must not use Go
 	// stack for them.
-	long := "a" + strings.Repeat(".b", 200000)
+	// A chain has at most 256 links (01-language.md 13.3); chains of 256
+	// joined by a list read at 0 make a tree as deep as one chain of
+	// 20,000 links.
+	const n = 20000
+	long := stepChain("a", links(".b", n))
 	x, err := risor.Parse(long)
 	assert.NoError(t, err)
 	refs := x.Analyze().Refs
 	assert.Equal(t, len(refs), 1)
-	assert.Equal(t, len(refs[0].Path), 200000)
+	// The path of the reference is the steps of the innermost group.
+	assert.Equal(t, len(refs[0].Path), 256)
 
-	sum := "a" + strings.Repeat(" + a", 200000)
+	sum := opChain("a", links(" + a", n))
 	x, err = risor.Parse(sum)
 	assert.NoError(t, err)
-	assert.Equal(t, len(x.Analyze().Refs), 200001)
+	assert.Equal(t, len(x.Analyze().Refs), n+1)
 	assert.Equal(t, x.Analyze().Names, []string{"a"})
 }

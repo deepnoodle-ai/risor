@@ -25,7 +25,7 @@ func scratchSize(t *Type, memo map[*Type]int) int {
 			}
 		}
 		if t.str == strLits {
-			for _, s := range t.lits {
+			for _, s := range t.lits() {
 				add(1 + StrSize(s))
 			}
 		}
@@ -152,7 +152,7 @@ func TestKeptSizesMatchStructure(t *testing.T) {
 		}
 		if x.str == strLits {
 			text := 0
-			for _, s := range x.lits {
+			for _, s := range x.lits() {
 				text = sat(text + StrSize(s))
 			}
 			if got := litText(nil, x); got != text {

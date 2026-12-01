@@ -102,6 +102,60 @@ describe("the fast paths of tagged unions against the plain rules (random)", asy
     return T.record(fields);
   }
 
+  /** A field that carries a fill (f01 4.4): required, its type Join(base, fill). */
+  const filled = (base: Type, fill: Type): import("../src/types/type.ts").Field => ({ type: T.join(base, fill), optional: false, base, fill });
+
+  /**
+   * The fills of a type at any depth, each with its place, its base and its fill: what typeEqual and the printed
+   * text do not show, and what a later Join reads (f01 4.4 item 3).
+   */
+  function fillsOf(t: Type, at = ""): string[] {
+    if (T.isAny(t)) return [];
+    const out: string[] = [];
+    if (t.list !== undefined) out.push(...fillsOf(t.list, at + "[]"));
+    const rec = (r: Rec, where: string) => {
+      out.push(...fillsOf(r.rest, where + "..."));
+      for (const [k, f] of r.fields) {
+        if (f.fill !== undefined) out.push(`${where}.${k}: base ${T.printType(f.base!)}, fill ${T.printType(f.fill)}`);
+        out.push(...fillsOf(f.type, `${where}.${k}`));
+      }
+    };
+    if (t.union !== undefined) t.union.variants.forEach((v, i) => rec(v, `${at}|${i}`));
+    else if (t.map !== undefined) rec(t.map, at);
+    return out;
+  }
+
+  /**
+   * A variant whose keys other than the tag have several types across a union (a mixed key of a Simple, src/types/
+   * type.ts): v of four shapes, optional now and then; w in some; a record, a list, a literal and a union of
+   * records among the types; and records whose field carries a fill, beside the same record with none and an
+   * empty record, where a Join of the fill and a Join of the field alone differ in the field's flag.
+   */
+  function mixedVariant(r: () => number, i: number): Alts {
+    const fields: [string, import("../src/types/type.ts").Field][] = [];
+    const tags = r() < 0.2 ? [`t${i}`, `t${i}b`] : [r() < 0.1 ? `t${i}${long}` : `t${i}`];
+    fields.push(["k", { type: T.lit(...tags), optional: false }]);
+    const shapes: (() => Type)[] = [
+      () => T.INT,
+      () => T.STRING,
+      () => T.record([["w", { type: T.INT, optional: false }]]),
+      () => T.listOf(T.INT),
+      () => T.lit(`s${i % 3}`),
+      () => T.record([["w", { type: T.STRING, optional: false }], ["q", { type: T.INT, optional: true }]]),
+      () => T.unite(variant(r, 50 + (i % 2)), variant(r, 52)),
+      () => T.join(T.INT, T.NULL),
+      () => T.record([["w", filled(T.INT, T.NULL)]]),
+      () => T.record([["w", { type: T.join(T.INT, T.NULL), optional: false }]]),
+      () => T.record([]),
+    ];
+    const pick = () => shapes[Math.floor(r() * shapes.length)]();
+    fields.push(["v", { type: r() < 0.5 ? shapes[i % 4]() : pick(), optional: r() < 0.15 }]);
+    if (r() < 0.5) fields.push(["w", r() < 0.03 ? filled(T.INT, T.NULL) : { type: r() < 0.6 ? T.INT : pick(), optional: r() < 0.3 }]);
+    if (r() < 0.5) fields.push([`own${i}`, { type: r() < 0.5 ? T.STRING : T.lit(`s${i}`), optional: r() < 0.3 }]);
+    if (r() < 0.05) fields.push(["a", { type: T.INT, optional: false }]);
+    return T.record(fields);
+  }
+
   test("a type cut for a message is the cut of its whole text", async () => {
     // printCut writes only the text before the cut (05 20.7); it must give cutText(printType(t)) (03 3.8.3 item 1).
     const { cutText } = await import("../src/value/value.ts");
@@ -137,8 +191,49 @@ describe("the fast paths of tagged unions against the plain rules (random)", asy
     }
   });
 
-  test("narrowing, the test of a tag, Fits, the key of a union and the size", () => {
-    const r = rng(766);
+  test("a literal set less some strings, again and again, against a new set", () => {
+    // without() keeps a large set less a few strings as the set and the strings gone, shared down a chain of
+    // tests (src/types/type.ts LitMinus). Against a new set of the strings left: the text, the order, the
+    // members, the size of 05 20.7 and a Join.
+    const r = rng(7670);
+    const names = Array.from({ length: 400 }, (_, i) => (r() < 0.1 ? `s${i}${long}` : `s${i}`));
+    for (let round = 0; round < 40; round++) {
+      const base = names.slice(0, 64 + Math.floor(r() * 300)).sort(() => r() - 0.5);
+      let x: Type = T.lit(...base);
+      let plain = [...base];
+      const kept: [Type, string[]][] = [];
+      for (let step = 0; step < 60 && plain.length > 0; step++) {
+        // Now and then from a set kept before: one that is not the newest of its line.
+        if (kept.length > 0 && r() < 0.2) [x, plain] = kept[Math.floor(r() * kept.length)];
+        const out = Array.from({ length: 1 + Math.floor(r() * 6) }, () => (r() < 0.8 ? plain[Math.floor(r() * plain.length)] : names[Math.floor(r() * names.length)]));
+        const y = T.without(x, T.lit(...out), r() < 0.5);
+        const gone = new Set(out);
+        const left = plain.filter((v) => !gone.has(v));
+        const want: Type = left.length === 0 ? T.NEVER : T.lit(...left);
+        assert.equal(T.printType(y), T.printType(want), "the text");
+        assert.ok(T.typeEqual(y, want), "by structure");
+        assert.equal(T.typeSize(y), Math.min(scratch(want), 100_001), "the size");
+        if (left.length > 0) {
+          const ys = (y as Alts).str as ReadonlySet<string>;
+          assert.deepEqual([...ys], left, "the order");
+          assert.equal(ys.size, left.length, "the count");
+          for (let i = 0; i < 20; i++) {
+            const q = names[Math.floor(r() * names.length)];
+            assert.equal(ys.has(q), left.includes(q), `has ${q}`);
+          }
+          const extra = T.lit("zz", left[0], out[0]);
+          assert.equal(T.printType(T.join(y, extra)), T.printType(T.join(want, extra)), "a Join");
+          assert.equal(T.printCut(y), T.printCut(want), "the cut text");
+        }
+        kept.push([y, left]);
+        x = y;
+        plain = left;
+      }
+    }
+  });
+
+  for (const [what, gen, seed] of [["", variant, 766], [", over variants of several shapes", mixedVariant, 767]] as const) test(`narrowing, the test of a tag, Fits, the key of a union and the size${what}`, () => {
+    const r = rng(seed);
     const keys = new T.PrintKeys();
     const byKey = new Map<number, string>();
     const keyOf = (t: Type) => {
@@ -160,7 +255,7 @@ describe("the fast paths of tagged unions against the plain rules (random)", asy
     const checkSize = (t: Type, what: string) => assert.equal(T.typeSize(t), Math.min(scratch(t), 100_001), what);
     for (let round = 0; round < 120; round++) {
       const n = 3 + Math.floor(r() * 30);
-      const vs = Array.from({ length: n }, (_, i) => variant(r, i));
+      const vs = Array.from({ length: n }, (_, i) => gen(r, i));
       // A union grown one variant at a time (uniteGrow), as || of tests makes it.
       let u: Type = vs[0];
       for (let i = 1; i < n; i++) {
@@ -189,6 +284,13 @@ describe("the fast paths of tagged unions against the plain rules (random)", asy
           // The flat's kept counts and sizes: its fields, its tag's literal set, the record.
           assert.equal(ff.fields.size, [...ff.fields].length, "the count of the flat's fields");
           assert.equal(ff.fields.size, plain.map.fields.size, "the flat's fields, against the plain flat");
+          // Each field read by its key, against the plain flat's; a key the plain flat lacks gives none.
+          for (const [k, pf] of plain.map.fields) {
+            const gf = ff.fields.get(k);
+            assert.ok(gf !== undefined && gf.optional === pf.optional && T.typeEqual(gf.type, pf.type), `the flat's field ${k}`);
+            assert.deepEqual(fillsOf({ map: { fields: new Map([[k, gf]]), rest: T.NEVER } }), fillsOf({ map: { fields: new Map([[k, pf]]), rest: T.NEVER } }), `the fills of the flat's field ${k}`);
+          }
+          for (const k of ["v", "w", "a", "some", "own0", "own1", "zz"]) if (!plain.map.fields.has(k)) assert.equal(ff.fields.get(k), undefined, `no field ${k}`);
           checkSize({ map: ff }, "the flat");
           const tagType = ff.fields.get("k")?.type;
           if (tagType !== undefined) checkSize(tagType, "the type of the tag");
@@ -227,6 +329,26 @@ describe("the fast paths of tagged unions against the plain rules (random)", asy
           };
           assert.equal(T.fits(fast, u), fitPlain(fast as Alts, u as Alts), "Fits in the union it came from");
           assert.equal(T.fits(u, fast), fitPlain(u as Alts, fast as Alts), "Fits of the union it came from");
+        }
+        // Disjoint with a union of the tag's variants, against every pair of variants (f05 4.5): records with a tag
+        // of one string, of several, of a string type, with the tag optional or missing, and unions.
+        if (!T.isAny(fast) && fast.map !== undefined) {
+          const others: Alts[] = [
+            gen(r, Math.floor(r() * n)),
+            gen(r, n + 3),
+            T.record([["k", { type: T.lit(`t${Math.floor(r() * n)}`, `t${Math.floor(r() * n)}`), optional: false }], ["v", { type: T.INT, optional: false }]]),
+            T.record([["k", { type: T.STRING, optional: false }], ["v", { type: r() < 0.5 ? T.INT : T.STRING, optional: false }]]),
+            T.record([["k", { type: T.lit(`t${Math.floor(r() * n)}`), optional: true }]]),
+            T.record([["v", { type: T.INT, optional: false }]]),
+            u as Alts,
+            T.unite(gen(r, Math.floor(r() * n)), gen(r, Math.floor(r() * n) + n)) as Alts,
+          ];
+          const disjointPlain = (a: Alts, b: Alts) => T.variantsOf(a).every((v) => T.variantsOf(b).every((w) => T.disjoint({ map: v }, { map: w })));
+          for (const o of others) {
+            if (T.isAny(o) || o.map === undefined) continue;
+            assert.equal(T.disjoint(fast, o), disjointPlain(fast as Alts, o), `disjoint: ${T.printType(o).slice(0, 80)}`);
+            assert.equal(T.disjoint(o, fast), disjointPlain(o, fast as Alts), `disjoint, the other way: ${T.printType(o).slice(0, 80)}`);
+          }
         }
         // A Join with another record, then sizes again.
         const j = T.join(fast, T.record([["k", { type: T.lit("zz"), optional: false }], ["w", { type: T.lit(long), optional: true }]]));

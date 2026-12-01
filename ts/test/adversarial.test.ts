@@ -586,6 +586,11 @@ describe("adversarial: the cost of a check", () => {
 
   const ands = (n: number, f: (i: number) => string, op: string) => Array.from({ length: n }, (_, i) => f(i)).join(op);
   const union = (n: number, more = (_: number) => "") => "type Un = " + ands(n, (i) => `{k: "a${i}", v: int${more(i)}}`, " | ") + "; const u = x as Un; ";
+  // A chain has at most 256 links (01 13.3) and a union at most 256 variants (05 20.9). A program that was one long
+  // chain before is k const lines of a chain each, z0 to z(k-1), then `last`; each z is the same type.
+  const lines = (k: number, f: (j: number) => string, last = " z0") => ands(k, (j) => `const z${j} = ${f(j)};`, " ") + last;
+  // The jth of several tagged unions of 256 variants, Un0, Un1 and so on, and a variable u0, u1 and so on of it.
+  const unionJ = (j: number, v = (_: number) => "v: int") => `type Un${j} = ` + ands(256, (i) => `{k: "a${i}", ${v(i)}}`, " | ") + `; const u${j} = x as Un${j}; `;
 
   test("a type in a message is written only as far as the cut", () => {
     // A record of 2^12 copies of a string. Before: with a 64 KB string, each message
@@ -601,34 +606,39 @@ describe("adversarial: the cost of a check", () => {
     within("{c: bool}", dag + "const b = c ? a12 : {q: 1}; b.q",
       `maybe-absent: field "q" may be absent from {l?: {l: {l: {l: {l: {l: {l: {l: {l: {l: {l: {l: {l: "xxxxxxx...: read it with ?., add ?? and a default, or test for it first`,
       2_000, "maybe-absent");
-    // Each test that is always true quoted the whole operand before it was cut. Before: 8 s.
-    const [got, took] = checkTimed("{x: any}", "x" + " is any".repeat(10_000));
+    // Each test that is always true quoted the whole operand before it was cut. Before: 8 s, for a chain of
+    // 10,000; now 40 lines of 250.
+    const [got, took] = checkTimed("{x: any}", lines(40, () => "x" + " is any".repeat(250)));
     assert.match(got, /^always-truthy: /);
     assert.ok(took < 2_000, `is any chain took ${took} ms`);
   });
 
   test("the facts of a long condition are gathered once", () => {
+    // Each chain of 8,000 to 16,000 tests is now on lines of 250 (01 13.3), and each union of 300 variants has 256
+    // (05 20.9).
     const cases: [string, string, string, string][] = [
       // Before: 9 s, over 30 s and 12 s.
-      ["{m: any}", ands(8_000, (i) => `m.a${i} != null`, " && "), "bool", "!= null chain"],
-      ["{m: any}", "if (" + ands(16_000, (i) => `m.a${i} == null`, " || ") + ") { 1 } else { m.a0 }", "any", "== null chain"],
-      ["{m: any}", ands(8_000, (i) => `m.a${i} is string`, " && ") + " && [m.a0, m.a7999] != null", "bool", "is chain"],
+      ["{m: any}", lines(32, (j) => ands(250, (i) => `m.a${j * 250 + i} != null`, " && ")), "bool", "!= null chain"],
+      ["{m: any}", lines(64, (j) => "if (" + ands(250, (i) => `m.a${j * 250 + i} == null`, " || ") + `) { 1 } else { m.a${j * 250} }`), "any", "== null chain"],
+      ["{m: any}", lines(32, (j) => ands(250, (i) => `m.a${j * 250 + i} is string`, " && ") + ` && [m.a${j * 250}, m.a${j * 250 + 249}] != null`), "bool", "is chain"],
       // A union of tagged records narrowed in each arm. Before: 4 to 27 s each.
-      ["{x: any}", union(300) + "match u.k {" + ands(300, (i) => `"a${i}" => u.v`, ", ") + "}", "int", "match on a tag"],
-      ["{x: any}", union(300, (i) => `, f${i}: int`) + "match u.k {" + ands(300, (i) => `"a${i}" => u.f${i}`, ", ") + "}", "int", "match on a tag, a field each"],
+      ["{x: any}", union(256) + "match u.k {" + ands(256, (i) => `"a${i}" => u.v`, ", ") + "}", "int", "match on a tag"],
+      ["{x: any}", union(256, (i) => `, f${i}: int`) + "match u.k {" + ands(256, (i) => `"a${i}" => u.f${i}`, ", ") + "}", "int", "match on a tag, a field each"],
       ["{x: any}", union(150) + ands(150, (i) => `if (u.k == "a${i}") { u.v } else `, "") + "{ 0 }", "int", "else if on a tag"],
-      ["{x: any}", union(300) + "if (" + ands(300, (i) => `u.k == "a${i}"`, " || ") + ") { u.v } else { 0 }", "int", "|| on a tag"],
-      ["{v: any}", "if (" + ands(1_000, (i) => `v is {tag: "t${i}"}`, " || ") + ") { 1 } else { 2 }", "int", "|| of is"],
+      ["{x: any}", union(256) + "if (" + ands(256, (i) => `u.k == "a${i}"`, " || ") + ") { u.v } else { 0 }", "int", "|| on a tag"],
+      ["{v: any}", lines(4, (j) => "if (" + ands(250, (i) => `v is {tag: "t${j * 250 + i}"}`, " || ") + ") { 1 } else { 2 }"), "int", "|| of is"],
     ];
     for (const [vars, src, want, what] of cases) within(vars, src, want, 3_000, what);
   });
 
   test("a chain of string literals shares them from node to node", () => {
-    const lits = (n: number) => Array.from({ length: n }, (_, i) => `"a${i}"`);
-    // Before: 1.3 s and 1 GB, each node a copy of the literals before it.
-    within("{x: \"q\" | null}", "x ?? " + lits(8_000).join(" ?? "), [...lits(8_000), '"q"'].sort().join(" | "), 2_000, "?? chain");
+    const lits = (n: number, from = 0) => Array.from({ length: n }, (_, i) => `"a${from + i}"`);
+    // 32 lines of 250 literals, each line's chain from the line before (01 13.3).
+    const chain = (op: string) => lines(32, (j) => `${j === 0 ? "x" : `z${j - 1}`} ${op} ${lits(250, j * 250).join(` ${op} `)}`, " z31");
+    // Before: 1.3 s and 1 GB for one chain of 8,000, each node a copy of the literals before it.
+    within("{x: \"q\" | null}", chain("??"), [...lits(8_000), '"q"'].sort().join(" | "), 2_000, "?? chain");
     // Before: 14 s and 1.4 GB, each message after the first printing a copy.
-    const [got, took] = checkTimed("{x: \"q\" | null}", "x || " + lits(8_000).join(" || "));
+    const [got, took] = checkTimed("{x: \"q\" | null}", chain("||"));
     assert.match(got, /^always-truthy: /);
     assert.ok(took < 2_000, `|| chain took ${took} ms`);
   });
@@ -654,52 +664,92 @@ describe("adversarial: the cost of a check", () => {
   });
 
   test("a map literal of many spreads does not copy its fields at each", () => {
-    // Before: 10 s.
-    const n = 16_000;
-    const src = "len({" + Array.from({ length: n }, (_, i) => `...m, a${i}: 1`).join(", ") + "})";
+    // Before: 10 s, for 16,000 spreads each with a key. A map literal has at most 32 spreads and computed keys
+    // (05 7.5): 32 spreads, each with 500 keys.
+    const src = "len({" + ands(32, (j) => "...m, " + ands(500, (i) => `a${j * 500 + i}: 1`, ", "), ", ") + "})";
     within("{m: {z: int}}", src, "int", 2_000, "spreads");
   });
 
   test("a chain of Joins of records shares their fields from node to node", () => {
     // Each Join of the chain adds a key after the keys before it, or before them; the record of
     // each node shares the fields of the one before. Before: 9 to 14 s; ?? and || out of memory.
-    const recs = (n: number) => Array.from({ length: n }, (_, i) => `{a${i}: 1}`);
+    // The chains of 16,000 are on 64 lines of 250, each line's chain from the line before (01 13.3).
+    const recs = (n: number, from = 0) => Array.from({ length: n }, (_, i) => `{a${from + i}: 1}`);
+    const prev = (j: number, first: string) => (j === 0 ? first : `z${j - 1}`);
     within("{}", `len([${recs(16_000).join(", ")}])`, "int", 2_000, "list of records");
-    within("{c: bool}", `len(${recs(16_000).map((r) => `c ? ${r} : `).join("")}{z: 1})`, "int", 2_000, "?: of records");
-    within("{x: {q: int} | null}", `len(x ?? ${recs(16_000).join(" ?? ")})`, "int", 2_000, "?? of records");
-    within("{x: {q: int} | null}", `len(x || ${recs(16_000).join(" || ")})`, "int", 2_000, "|| of records");
+    within("{c: bool}", lines(64, (j) => recs(250, j * 250).map((r) => `c ? ${r} : `).join("") + prev(j, "{z: 1}"), " len(z63)"), "int", 2_000, "?: of records");
+    within("{x: {q: int} | null}", lines(64, (j) => `${prev(j, "x")} ?? ${recs(250, j * 250).join(" ?? ")}`, " len(z63)"), "int", 2_000, "?? of records");
+    within("{x: {q: int} | null}", lines(64, (j) => `${prev(j, "x")} || ${recs(250, j * 250).join(" || ")}`, " len(z63)"), "int", 2_000, "|| of records");
   });
 
   test("a fact about a long path is found in time for each step", () => {
     // Before: 5.5 s for the check, 11 s with the parse; each step read and compared a key as long as its path.
     // After: 0.3 s; 0.8 s with --no-opt, 3 at once; CI took 3.7 s with the parse, which is most of it there.
-    // A check of a quarter of the path first, so that a check on CI is less often run cold.
-    const src = (n: number) => `${"b" + ".x".repeat(n)} != null ? ${"b" + ".x".repeat(n)} : null`;
-    within("{b: any}", src(50_000), "any", 4_000, "a fact about a quarter of the path");
-    within("{b: any}", src(200_000), "any", 4_000, "a fact about the path read");
+    // A check of a quarter of the source first, so that a check on CI is less often run cold. A chain has at most
+    // 256 links (01 13.3): a path of 255 steps of a longer name, on as many lines as give the source its length.
+    const path = "b" + ".xxxxxxxx".repeat(255);
+    const src = (k: number) => lines(k, () => `${path} != null ? ${path} : null`);
+    within("{b: any}", src(40), "any", 4_000, "a fact about a path, a quarter of the source");
+    within("{b: any}", src(170), "any", 4_000, "a fact about a path");
   });
 
   test("a union grown by each || of is is not made again", () => {
     // Before: 5.2 s each for the check; each Unite made the union, its flat and its tag again.
     // After: 0.12 s; 0.15 s with --no-opt, 3 at once. CI took 3.8 s before the Join of the tags was shared.
-    const tests = (n: number) => ands(n, (i) => `v is {tag: "t${i}"}`, " || ");
-    within("{v: any}", `if (${tests(4_000)}) { 1 } else { 2 }`, "int", 3_000, "|| of is");
-    within("{v: any}", `if (${tests(4_000)}) { len(v.tag) } else { 0 }`, "int", 3_000, "|| of is, then a read");
+    // The chain of 4,000 is on 16 lines of 250 (01 13.3), each line's tags its own.
+    const tests = (j: number) => ands(250, (i) => `v is {tag: "t${j * 250 + i}"}`, " || ");
+    within("{v: any}", lines(16, (j) => `if (${tests(j)}) { 1 } else { 2 }`), "int", 3_000, "|| of is");
+    within("{v: any}", lines(16, (j) => `if (${tests(j)}) { len(v.tag) } else { 0 }`), "int", 3_000, "|| of is, then a read");
   });
 
-  test("a narrowed union of 2,000 tagged records shares the parts of the union it came from", () => {
-    // Before: 1.8 to 4.4 s each for the check; each arm made a union of the variants left, its flat and its tag
-    // again. After: 0.1 s; 0.26 s with --no-opt, 3 at once. CI took 3.1 s for `||` before the || on a tag
-    // was kept as one union of the tags tested.
-    const n = 2_000;
+  test("narrowed unions of 256 tagged records share the parts of the union they came from", () => {
+    // Before: 1.8 to 4.4 s each for the check of one union of 2,000 variants; each arm made a union of the
+    // variants left, its flat and its tag again. After: 0.1 s; 0.26 s with --no-opt, 3 at once. CI took 3.1 s for
+    // `||` before the || on a tag was kept as one union of the tags tested. A union has at most 256 variants
+    // (05 20.9) and a chain at most 256 links (01 13.3): 8 unions of 256, each read on a line of its own.
+    const each = (f: (j: number) => string, last = " r0") => ands(8, (j) => f(j), " ") + last;
     const cases: [string, string, string][] = [
-      [union(n) + "match u.k {" + ands(n, (i) => `"a${i}" => u.v`, ", ") + "}", "int", "match on a tag"],
-      ["type Un = " + ands(n, (i) => `{k: "a${i}", v${i}: int}`, " | ") + "; const u = x as Un; match u.k {" + ands(n, (i) => `"a${i}" => u.v${i}`, ", ") + "}", "int", "match on a tag, a field each"],
-      [union(n) + ands(n - 1, (i) => `if (u.k == "a${i}") { u.v } else `, "") + "{ u.v }", "int", "else if on a tag"],
-      [union(n) + "if (" + ands(n - 1, (i) => `u.k == "a${i}"`, " || ") + ") { u.v } else { u.v }", "int", "|| on a tag"],
-      [union(n) + ands(n - 1, (i) => `u.k != "a${i}"`, " && ") + " && u.v == 1", "bool", "!= and && on a tag"],
+      [each((j) => unionJ(j) + `const r${j} = match u${j}.k {` + ands(256, (i) => `"a${i}" => u${j}.v`, ", ") + "};"), "int", "match on a tag"],
+      [each((j) => unionJ(j, (i) => `v${i}: int`) + `const r${j} = match u${j}.k {` + ands(256, (i) => `"a${i}" => u${j}.v${i}`, ", ") + "};"), "int", "match on a tag, a field each"],
+      [each((j) => unionJ(j) + `const r${j} = ` + ands(255, (i) => `if (u${j}.k == "a${i}") { u${j}.v } else `, "") + `{ u${j}.v };`), "int", "else if on a tag"],
+      [each((j) => unionJ(j) + `const r${j} = if (` + ands(255, (i) => `u${j}.k == "a${i}"`, " || ") + `) { u${j}.v } else { u${j}.v };`), "int", "|| on a tag"],
+      [each((j) => unionJ(j) + `const r${j} = ` + ands(255, (i) => `u${j}.k != "a${i}"`, " && ") + ` && u${j}.v == 1;`), "bool", "!= and && on a tag"],
     ];
     for (const [src, want, what] of cases) within("{x: any}", src, want, 1_500, what);
+  });
+
+  test("unions of 256 variants of four shapes: each arm and test keeps the parts of the union", () => {
+    // Issue #767: a union whose key v has four types took out the variants of each arm, else if, || and is by the
+    // Join of all those left, and tested each `is` against every variant. Before: 1.6 s, 0.9 s, 0.6 s and 0.4 s.
+    // After: 130, 70, 90 and 100 ms.
+    const shapes = ["int", "string", "{w: int}", "int[]"];
+    const each = (f: (j: number) => string) => ands(16, (j) => unionJ(j, (i) => `v: ${shapes[i % 4]}`) + f(j), " ") + " r0";
+    const four = "int | string | int[] | {w: int}";
+    within("{x: any}", each((j) => `const r${j} = match u${j}.k {` + ands(256, (i) => `"a${i}" => u${j}.v`, ", ") + "};"), four, 2_000, "match on a tag");
+    within("{x: any}", each((j) => `const r${j} = ` + ands(255, (i) => `if (u${j}.k == "a${i}") { u${j}.v } else `, "") + `{ u${j}.v };`), four, 2_000, "else if on a tag");
+    // One union, read on 48 lines: the union of the tags tested is made once.
+    const or = unionJ(0, (i) => `v: ${shapes[i % 4]}`) + lines(48, () => "if (" + ands(256, (i) => `u0.k == "a${i}"`, " || ") + ") { 1 } else { 0 }");
+    within("{x: any}", or, "int", 2_000, "|| on a tag");
+    const [got, took] = checkTimed("{x: any}", each((j) => `const r${j} = ` + ands(256, (i) => `u${j} is {k: "a${i}"} ? ${i} : `, "") + "-1;"));
+    assert.match(got, /^always-falsy: u0 is \{k: "a0"\} is always false for a value of type /);
+    assert.ok(took < 2_000, `is chain took ${took} ms`);
+  });
+
+  test("a chain of is tests on a union of 4,001 literals shares the literals left", () => {
+    // Issue #767: each test left a new set of the literals not yet tested, so memory grew as the tests times the
+    // literals. Before: 1.3 s and 670 MB of heap for 32 lines; 160 lines ran out of memory. After: 80 ms and 40 MB.
+    const s = ands(4001, (i) => `"s${i}"`, " | ");
+    const src = lines(32, (j) => ands(255, (i) => `s is "s${(j * 255 + i) % 4001}" ? ${i} : `, "") + "-1");
+    const h0 = process.memoryUsage().heapUsed;
+    within(`{s: ${s}}`, src, "int", 2_000, "is chain on literals");
+    const grew = (process.memoryUsage().heapUsed - h0) / 2 ** 20;
+    assert.ok(grew < 300, `is chain on literals: the heap grew ${grew.toFixed(0)} MB`);
+  });
+
+  test("a union of more than 256 variants is refused before its work", () => {
+    // 05 20.9. Before the limit: a match on a union of 20,000 variants ran out of memory.
+    const src = "type Un = " + ands(20_000, (i) => `{k: "a${i}", v: int}`, " | ") + "; const u = x as Un; match u.k {" + ands(20_000, (i) => `"a${i}" => u.v`, ", ") + "}";
+    within("{x: any}", src, "check-limit: the union here has more than 256 variants", 2_000, "a union of 20,000 variants");
   });
 
   test("a map literal of many keys is fitted to an expected map in time for each key", () => {
@@ -725,9 +775,10 @@ describe("adversarial: the cost of a check", () => {
   });
 
   test("a map literal of spreads and keys is fitted, and merged, in time for each entry", () => {
-    // Before: 4.5 s, 9.2 s and 4.5 s; each key looked at every spread, and each Merge with any copied every field.
-    // After: 160 ms, 60 ms and 30 ms; 210, 110 and 45 ms with --no-opt, 3 at once.
-    const lit = (spread: string, value: string) => "{" + Array.from({ length: 16_000 }, (_, i) => `...${spread}, a${i}: ${value}`).join(", ") + "}";
+    // Before: 4.5 s, 9.2 s and 4.5 s, for 16,000 spreads each with a key; each key looked at every spread, and each
+    // Merge with any copied every field. After: 160 ms, 60 ms and 30 ms; 210, 110 and 45 ms with --no-opt, 3 at
+    // once. A map literal has at most 32 spreads and computed keys (05 7.5): 32 spreads, each with 500 keys.
+    const lit = (spread: string, value: string) => "{" + ands(32, (j) => `...${spread}, ` + ands(500, (i) => `a${j * 500 + i}: ${value}`, ", "), ", ") + "}";
     within("{m: {q: string}}", lit("m", '"x"'), 'result-mismatch: expected int, found "x"', 1_500, "spreads of a record, fitted to map<int>", "map<int>");
     within("{y: any}", lit("y", '"x"'), 'result-mismatch: expected int, found "x"', 1_500, "spreads of any, fitted to map<int>", "map<int>");
     within("{y: any}", `len(${lit("y", "1")})`, "int", 1_500, "spreads of any");

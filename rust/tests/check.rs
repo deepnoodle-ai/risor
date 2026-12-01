@@ -248,28 +248,39 @@ fn checker_declare_errors() {
 #[test]
 fn checker_limits() {
     let e = env(CC);
+    // The uses are the items of a list: a chain has at most 256 links
+    // (`01-language.md` 13.3), and a list has no limit of count.
     let mut src = String::from("const f = x => x;\n");
-    src.push_str(&vec!["f(1)"; 1001].join(" + "));
+    src.push_str(&format!("[{}]", vec!["f(1)"; 1001].join(", ")));
     let p = parse(&src).unwrap();
     let r = check(&e, &p, &Expected::None);
     let limits: Vec<_> = r.iter().filter(|d| d.code == "check-limit").collect();
     assert_eq!(limits.len(), 1, "the 1,001st use");
     let mut src = String::from("const f = x => x;\n");
-    src.push_str(&vec!["f(1)"; 1000].join(" + "));
+    src.push_str(&format!("[{}]", vec!["f(1)"; 1000].join(", ")));
     let r = check(&e, &parse(&src).unwrap(), &Expected::None);
     assert!(r.is_empty());
-    // 40,000 links, so that each form is within the size of a source text
-    // (`01-language.md` 2.1 item 4).
-    let n = 40_000;
+    // Each form at the limit of 256 links (`01-language.md` 13.3), on 150
+    // `const` lines: about 40,000 links in all.
+    let n = 256;
+    let lines = |line: &dyn Fn(usize) -> String| -> String {
+        let mut s: String = (0..150)
+            .map(|i| format!("const c{i} = {};\n", line(i)))
+            .collect();
+        s.push_str("c149");
+        s
+    };
     for src in [
-        vec!["gate.failed"; n].join(" + "),
-        format!("{}0", "false ? 1 : ".repeat(n)),
-        format!(
-            "if (false) {{ 0 }}{} else {{ 2 }}",
-            " else if (false) { 1 }".repeat(n)
-        ),
-        format!("input{}", ".tags"),
-        vec!["gate.failed > 0"; n].join(" && "),
+        lines(&|_| vec!["gate.failed"; n + 1].join(" + ")),
+        lines(&|_| format!("{}0", "false ? 1 : ".repeat(n))),
+        lines(&|_| {
+            format!(
+                "if (false) {{ 0 }}{} else {{ 2 }}",
+                " else if (false) { 1 }".repeat(n - 1)
+            )
+        }),
+        lines(&|_| format!("input{}", ".tags")),
+        lines(&|_| vec!["gate.failed > 0"; n + 1].join(" && ")),
     ] {
         let r = check(&e, &parse(&src).unwrap(), &Expected::None);
         assert!(r.is_empty(), "{}", &src[..40]);

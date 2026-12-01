@@ -106,12 +106,20 @@ func ParseTemplate(f *File) (*HostTemplate, *Error) {
 	}
 	flush(len(src))
 	f.deepest = 0
+	exprs := make([]Node, 0, len(parts))
 	for _, pt := range parts {
 		e, err := parsePart(pt, src, f)
 		if err != nil {
 			return nil, err
 		}
 		segs[pt.seg].Expr = e
+		exprs = append(exprs, e)
+	}
+	// The chains of 01-language.md 13.3 are counted once every part has
+	// parsed: of the parts, the link 257 whose span starts first.
+	if e := chainError(exprs...); e != nil {
+		e.keepCore()
+		return nil, e
 	}
 	t := &HostTemplate{Segments: segs, Single: len(segs) == 1 && segs[0].Expr != nil}
 	whole := base{span: Span{0, len(src)}}

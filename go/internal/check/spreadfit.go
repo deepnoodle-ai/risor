@@ -36,13 +36,6 @@ func (c *checker) givers(e *syntax.Map) []giver {
 	return gs
 }
 
-func (c *checker) tyOf(n syntax.Node) *types.Type {
-	if t, ok := c.ty[n]; ok {
-		return t
-	}
-	return types.Never
-}
-
 // gives is what an entry gives for key k; other asks for the other key.
 func (g *giver) gives(c *checker, k string, other bool) (surely, may bool, t *types.Type) {
 	if g.en != nil {

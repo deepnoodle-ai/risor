@@ -125,6 +125,9 @@ pub fn check_with_entries(
     // 20.8 item 3: the first test is at the start, so a deadline of zero
     // fails every check.
     let clock = clock::start(env.data().limits.check_deadline, cancel);
+    // The unions a check narrows keep what their narrowings share for as
+    // long as it runs (`ty::fold`).
+    let _unions = ty::scope();
     let r = if clock::read() {
         None
     } else {
@@ -440,6 +443,10 @@ fn takes_any(t: &Ty) -> bool {
 
 /// 20.3: the code points of lambda text a program may check.
 const TEXT_LIMIT: u64 = 4_194_304;
+
+/// 20.9: the entries of one map literal that are a spread or a computed key
+/// at most.
+const MERGE_LIMIT: usize = 32;
 
 fn whole(v: f64) -> bool {
     crate::value::is_whole(v)
@@ -2047,6 +2054,27 @@ impl<'a> Checker<'a> {
     }
 
     fn map(&mut self, id: NodeId, entries: &'a [NodeId]) -> Ty {
+        // 20.9: at most 32 entries that are a spread or a computed key, as
+        // written, counted before any entry is checked. Over the count the
+        // map has type `never` and nothing inside it is checked.
+        let merges = entries
+            .iter()
+            .filter(|&&e| {
+                matches!(
+                    self.kind(e),
+                    NodeKind::Spread { .. }
+                        | NodeKind::Entry {
+                            key: EntryKey::Computed(_),
+                            ..
+                        }
+                )
+            })
+            .count();
+        if merges > MERGE_LIMIT {
+            let s = self.span(id);
+            self.diag("check-limit", s, "merges", &[]);
+            return Ty::never();
+        }
         let mut rec = Rec {
             fields: Fields::new(),
             rest: Ty::never(),

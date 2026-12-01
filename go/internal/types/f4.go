@@ -1,5 +1,9 @@
 package types
 
+import (
+	"sync/atomic"
+)
+
 // This file is the helpers of package F4 6.2: surely fits, disjoint and
 // without.
 
@@ -45,7 +49,7 @@ func alts(m *Meter, t *Type, withVariants bool) []*Type {
 	case strAll:
 		out = append(out, String)
 	case strLits:
-		out = append(out, &Type{str: strLits, lits: t.lits})
+		out = append(out, &Type{str: strLits, lit0: t.lit0, less: t.less, litx: atomic.LoadInt32(&t.litx)})
 	}
 	if t.list != nil {
 		out = append(out, &Type{list: t.list})
@@ -130,7 +134,7 @@ func (m *Meter) WithoutType(x, t *Type) *Type {
 	var drop []int
 	byTag := false
 	if u := x.uni; u != nil && u.ordered && !plainOnly {
-		if ls, ok := tagLits(t, u.Tag); ok {
+		if ls, ok := tagLits(m, t, u.Tag); ok {
 			byTag = true
 			for _, i := range variantsOf(m, u, ls) {
 				if m.SurelyFitsFact(u.Variants[i].altType(), t) {
@@ -155,19 +159,9 @@ func (m *Meter) WithoutType(x, t *Type) *Type {
 			continue
 		}
 		if a.str == strLits && tu.str == strLits {
-			var left []string
-			kept := 0 // the text of the strings kept, saturated
-			for _, l := range a.lits {
-				m.Tick()
-				if !contains(tu.lits, l) {
-					left = append(left, l)
-					kept = sat(kept + StrSize(l))
-				}
-			}
-			if len(left) == 0 {
+			if a = withoutLits(m, a, tu.litsM(m)); a == nil {
 				continue
 			}
-			a = &Type{str: strLits, lits: left, litx: int32(kept) + 1}
 		}
 		out = m.Join(out, a)
 	}
@@ -203,7 +197,7 @@ func (m *Meter) WithoutType(x, t *Type) *Type {
 // t is not any, has no reference at the top, and each record of its map
 // alternative requires tag with a literal set: the strings of those sets,
 // sorted, or none when t has no map alternative. Otherwise false.
-func tagLits(t *Type, tag string) ([]string, bool) {
+func tagLits(m *Meter, t *Type, tag string) ([]string, bool) {
 	if t.any || len(t.refs) > 0 {
 		return nil, false
 	}
@@ -211,7 +205,7 @@ func tagLits(t *Type, tag string) ([]string, bool) {
 		return nil, true
 	}
 	if t.uni != nil && t.uni.Tag == tag {
-		return t.uni.tagType.lits, true
+		return t.uni.tagType.litsM(m), true
 	}
 	var ls []string
 	for _, r := range ownVariants(t) {
@@ -219,10 +213,10 @@ func tagLits(t *Type, tag string) ([]string, bool) {
 		if !ok || f.Optional || !litOnly(f.Type) {
 			return nil, false
 		}
-		ls = append(ls, f.Type.lits...)
+		ls = append(ls, f.Type.litsM(m)...)
 	}
 	if len(ownVariants(t)) > 1 {
-		ls = Lit(ls...).lits
+		ls = Lit(ls...).lits()
 	}
 	return ls, true
 }
@@ -241,7 +235,7 @@ func variantsOf(m *Meter, u *Union, ls []string) []int {
 		return out
 	}
 	for i, v := range u.Variants {
-		for _, s := range tagSet(v, u.Tag) {
+		for _, s := range tagSet(m, v, u.Tag) {
 			m.Tick()
 			if contains(ls, s) {
 				out = append(out, i)
@@ -342,11 +336,13 @@ func (c *rctx) disjointPlain(a, b *Type) bool {
 		if a.str == strAll || b.str == strAll {
 			return false
 		}
-		for _, l := range a.lits {
-			c.m.Tick()
-			if contains(b.lits, l) {
-				return false
-			}
+		// Each string of the smaller set is sought in the larger one.
+		small, large := a, b
+		if litLen(small) > litLen(large) {
+			small, large = large, small
+		}
+		if !eachLit(small, func(l string) bool { c.m.Tick(); return !hasLit(large, l) }) {
+			return false
 		}
 	}
 	if a.list != nil && b.list != nil {

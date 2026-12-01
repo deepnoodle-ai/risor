@@ -1,6 +1,7 @@
 // Package F2: templates, host texts with `${{ }}` parts (f02-templates-analysis.md 2).
 
 import type * as A from "./ast.ts";
+import { checkChains } from "./chains.ts";
 import { ParseError } from "./diagnostic.ts";
 import type { Diagnostic } from "./diagnostic.ts";
 import { lexPart } from "./lexer.ts";
@@ -89,6 +90,8 @@ function scan(source: Source): ParsedTemplateData {
       ? { kind: "text", value: fromCodePoints(r.cps), span: { start: r.start, end: r.end } }
       : { kind: "part", expr: parsePartTokens(r.tokens, source), span: { start: r.start, end: r.end } },
   );
+  // 01 13.3: the chains of every part are counted when the whole text has parsed.
+  checkChains(segments.flatMap((s) => (s.kind === "part" ? [s.expr] : [])));
   return { source, segments, single: segments.length === 1 && segments[0].kind === "part" };
 }
 

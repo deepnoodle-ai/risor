@@ -17,11 +17,13 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 mod fields;
+mod fold;
 mod lits;
 mod pairs;
 mod refs;
 
 pub use fields::Fields;
+pub use fold::scope;
 pub use lits::Lits;
 
 pub use pairs::{fits_looking, passed, watch};
@@ -90,6 +92,75 @@ pub struct Rec {
 /// The type size limit (`05-types.md` 20.7).
 pub const SIZE_LIMIT: u64 = 100_000;
 
+/// The variants of one tagged union at most (F5 2.6 item 3).
+pub const VARIANT_LIMIT: usize = 256;
+
+/// The message of `bad-type` for a union over [`VARIANT_LIMIT`].
+pub const VARIANTS_MESSAGE: &str = "a union in the type has more than 256 variants";
+
+/// Whether a union in the type, at any depth, has more than 256 variants
+/// (F5 2.6 items 3 and 4). Each union is counted alone. A reference is not
+/// followed: its definition is a type of its own, tested where it is
+/// declared. A list or a record shared at many places in the type is looked
+/// at once, so the work is in the parts of the type as held, not as
+/// written out. Past the check deadline (20.8 item 3) it says no; the check
+/// then ends, and nothing reads it.
+pub fn too_many_variants(t: &Ty) -> bool {
+    let mut seen: std::collections::HashSet<usize> = Default::default();
+    let mut stack: Vec<&Ty> = vec![t];
+    let mut recs: Vec<&Rec> = Vec::new();
+    loop {
+        while let Some(r) = recs.pop() {
+            if tick() {
+                return false;
+            }
+            for f in r.fields.values() {
+                if tick() {
+                    return false;
+                }
+                stack.push(&f.ty);
+            }
+            stack.push(&r.rest);
+            for (b, f) in r.fills.values() {
+                stack.push(b);
+                stack.push(f);
+            }
+        }
+        let Some(t) = stack.pop() else {
+            return false;
+        };
+        if tick() {
+            return false;
+        }
+        if t.any {
+            continue;
+        }
+        if let Some(e) = &t.list {
+            if seen.insert(Arc::as_ptr(e) as usize) {
+                stack.push(e);
+            }
+        }
+        match (&t.variants, &t.map) {
+            (Some(vs), _) => {
+                if vs.len() > VARIANT_LIMIT {
+                    return true;
+                }
+                for v in vs.iter() {
+                    if seen.insert(Arc::as_ptr(v) as usize) {
+                        recs.push(v);
+                    }
+                }
+            }
+            (None, Some(r)) => {
+                if seen.insert(Arc::as_ptr(r) as usize) {
+                    recs.push(r);
+                }
+            }
+            (None, None) => {}
+        }
+    }
+}
+
 /// A record's size (`05-types.md` 20.7), its depth (2.5), whether it is
 /// plain or scalar (`scalar_rec`) and its hash (`hash_of`), each kept with
 /// it once asked for, so that a record shared at many
@@ -102,6 +173,7 @@ pub struct Cache {
     plain: std::sync::OnceLock<bool>,
     hash: std::sync::OnceLock<u64>,
     scalar: std::sync::OnceLock<bool>,
+    simple: std::sync::OnceLock<bool>,
 }
 
 impl Clone for Cache {
@@ -288,39 +360,49 @@ pub fn find_tag(recs: &[&Rec]) -> Option<String> {
     if recs.len() < 2 {
         return None;
     }
-    'keys: for k in recs[0].fields.keys() {
-        let mut seen: std::collections::HashSet<&str> =
-            std::collections::HashSet::with_capacity(recs.len());
-        for r in recs {
-            // `05-types.md` 20.8 item 3: a test in each loop over parts.
+    for k in recs[0].fields.keys() {
+        match is_tag(recs, k) {
+            Some(true) => return Some(k.clone()),
+            Some(false) => {}
+            None => return None,
+        }
+    }
+    None
+}
+
+/// Whether `k` is a tag of two records or more (`find_tag`); `None` past
+/// the check deadline.
+fn is_tag(recs: &[&Rec], k: &str) -> Option<bool> {
+    let mut seen: std::collections::HashSet<&str> =
+        std::collections::HashSet::with_capacity(recs.len());
+    for r in recs {
+        // `05-types.md` 20.8 item 3: a test in each loop over parts.
+        if tick() {
+            return None;
+        }
+        let Some(f) = r.fields.get(k) else {
+            return Some(false);
+        };
+        if f.optional || r.fills.contains_key(k) || f.ty.any || f.ty.kinds() != 1 {
+            return Some(false);
+        }
+        let Some(Strs::Lits(set)) = &f.ty.str else {
+            return Some(false);
+        };
+        if set.is_empty() {
+            return Some(false);
+        }
+        for x in set {
+            // 20.8 item 3: the literals of a candidate are parts too.
             if tick() {
                 return None;
             }
-            let Some(f) = r.fields.get(k) else {
-                continue 'keys;
-            };
-            if f.optional || r.fills.contains_key(k) || f.ty.any || f.ty.kinds() != 1 {
-                continue 'keys;
-            }
-            let Some(Strs::Lits(set)) = &f.ty.str else {
-                continue 'keys;
-            };
-            if set.is_empty() {
-                continue 'keys;
-            }
-            for x in set {
-                // 20.8 item 3: the literals of a candidate are parts too.
-                if tick() {
-                    return None;
-                }
-                if !seen.insert(x) {
-                    continue 'keys;
-                }
+            if !seen.insert(x) {
+                return Some(false);
             }
         }
-        return Some(k.clone());
     }
-    None
+    Some(true)
 }
 
 /// The tag set of a variant under a tag.
@@ -335,8 +417,10 @@ fn tag_set<'a>(r: &'a Rec, tag: &str) -> &'a Lits {
 /// The map alternative a list of variants gives (F5 4.5 item 2).
 enum UnionOf {
     None,
-    /// The record, and the variants of a union (two or more) or none.
-    Map(Arc<Rec>, Option<Vec<Arc<Rec>>>),
+    /// The record, and the variants of a union (two or more) or none; with
+    /// what a narrowing of the union shares, when it was made by one
+    /// (`fold`).
+    Map(Arc<Rec>, Option<Vec<Arc<Rec>>>, Option<Arc<fold::Version>>),
     /// Two or more records that form no tagged union, given back.
     NoTag(Vec<Arc<Rec>>),
 }
@@ -363,8 +447,13 @@ fn union_of(recs: Vec<Arc<Rec>>) -> UnionOf {
 fn union_within(recs: Vec<Arc<Rec>>, of: Option<&Ty>) -> UnionOf {
     match recs.len() {
         0 => UnionOf::None,
-        1 => UnionOf::Map(recs.into_iter().next().expect("one record"), None),
+        1 => UnionOf::Map(recs.into_iter().next().expect("one record"), None, None),
         _ => {
+            // Some of the variants of a union of simple records: the flat
+            // of those kept is made from what the union shares (issue #767).
+            if let Some(u) = of.and_then(|x| fold::narrow(x, &recs)) {
+                return u;
+            }
             let refs: Vec<&Rec> = recs.iter().map(|r| &**r).collect();
             let Some(tag) = find_tag(&refs) else {
                 drop(refs);
@@ -384,7 +473,7 @@ fn union_within(recs: Vec<Arc<Rec>>, of: Option<&Ty>) -> UnionOf {
                 })
                 .flatten()
                 .unwrap_or_else(|| flat_of(&vs));
-            UnionOf::Map(Arc::new(flat), Some(vs))
+            UnionOf::Map(Arc::new(flat), Some(vs), None)
         }
     }
 }
@@ -396,7 +485,7 @@ impl Ty {
         match union_of(recs) {
             UnionOf::NoTag(_) => None,
             UnionOf::None => Some(Ty::never()),
-            UnionOf::Map(r, vs) => Some(Ty {
+            UnionOf::Map(r, vs, _) => Some(Ty {
                 map: Some(r),
                 variants: vs.map(Arc::new),
                 ..Ty::default()
@@ -443,9 +532,12 @@ impl Ty {
         t.variants = None;
         t.map = None;
         match union_within(recs, of) {
-            UnionOf::Map(r, vs) => {
+            UnionOf::Map(r, vs, version) => {
                 t.map = Some(r);
                 t.variants = vs.map(Arc::new);
+                if let (Some(vs), Some(v)) = (&t.variants, version) {
+                    fold::keep(vs, v);
+                }
             }
             UnionOf::None => {}
             UnionOf::NoTag(recs) => {
@@ -781,8 +873,15 @@ pub fn merge(r: &Rec, m: Option<&Rec>) -> Rec {
     // lacks is joined with `any`: `any`, with no description, its mark
     // kept. The left's fields loosened so share the fields already so.
     let loose = m.rest.any;
+    // With a right rest of `never` or `any` and more fields on the right,
+    // the right's required fields are as the right has them, so the left's
+    // fields are put in the right's map: a spread of a large record into a
+    // literal shares its fields, not copies them (issue #767).
+    let under = !onto && (m.rest.is_never() || loose) && m.fields.len() > r.fields.len();
     let mut fields = if onto {
         r.fields.clone()
+    } else if under {
+        m.fields.clone()
     } else if loose {
         r.fields.loosened()
     } else {
@@ -791,6 +890,9 @@ pub fn merge(r: &Rec, m: Option<&Rec>) -> Rec {
     for (k, fm) in &m.fields {
         if tick() {
             break;
+        }
+        if under && !fm.optional {
+            continue;
         }
         let f = if !fm.optional {
             fm.clone()
@@ -816,7 +918,7 @@ pub fn merge(r: &Rec, m: Option<&Rec>) -> Rec {
         fields.insert(k.clone(), f);
     }
     for (k, fr) in &r.fields {
-        if onto || loose || tick() {
+        if onto || (loose && !under) || tick() {
             break;
         }
         if !m.fields.contains_key(k) {
@@ -1110,23 +1212,38 @@ pub fn without(x: &Ty, t: &Ty) -> Ty {
         // string of T's set for it fits no more than the key does: it
         // stays, with no test (issue #752).
         let probe = lits_key(t);
-        let left: Vec<Arc<Rec>> = x
-            .variant_arcs()
-            .into_iter()
-            .filter(|v| {
-                // 20.8 item 3; past the deadline, the variants stay.
-                if tick() {
-                    return true;
-                }
-                probe.is_some_and(|(k, set)| {
-                    v.plain() && lits_of(v.fields.get(k)).is_some_and(|l| l.is_disjoint(set))
-                }) || !sure(Ty {
-                    map: Some(v.clone()),
-                    ..Ty::default()
-                })
+        let surely = |v: &Arc<Rec>| {
+            sure(Ty {
+                map: Some(v.clone()),
+                ..Ty::default()
             })
-            .collect();
-        if left.len() != x.variants().len() {
+        };
+        // A union of simple records finds the variants whose tag strings
+        // the probe's set holds by the strings, and tests those alone: the
+        // others stay with no test, as below (issue #767).
+        let left: Option<Vec<Arc<Rec>>> =
+            match probe.and_then(|(k, set)| fold::kept(x, k, set, surely)) {
+                // None goes: the union stays as it is.
+                Some(None) => None,
+                Some(Some(left)) => Some(left),
+                None => Some(
+                    x.variant_arcs()
+                        .into_iter()
+                        .filter(|v| {
+                            // 20.8 item 3; past the deadline, the variants stay.
+                            if tick() {
+                                return true;
+                            }
+                            probe.is_some_and(|(k, set)| {
+                                v.plain()
+                                    && lits_of(v.fields.get(k)).is_some_and(|l| l.is_disjoint(set))
+                            }) || !surely(v)
+                        })
+                        .collect(),
+                ),
+            };
+        let had = x.variants.as_ref().map_or(1, |vs| vs.len());
+        if let Some(left) = left.filter(|l| l.len() != had) {
             let w = pairs::watch();
             let narrowed = out.with_variants_within(left, Some(x));
             if w.passed() {
@@ -1232,18 +1349,34 @@ fn unite_steps(a: &Ty, b: &Ty, w: &pairs::Watch) -> Option<Ty> {
     // `tested[s]` lists, in order, the places of the kept variants that a
     // plain variant of side `s` is tested with: each of the other side, and
     // each with a reference. A variant with a reference is tested with all.
+    //
+    // A test of two plain variants enters no pair, so it cannot pass the
+    // bound, and two equal plain records have one hash (`hash_of`): of the
+    // places in `tested[s]`, a plain variant is tested only with those of
+    // its hash and those with a reference, in the same order. The tests
+    // left out each give false, so the outcome is the same, and a Unite of
+    // two unions of n variants each is not n squared tests (issue #767).
     let mut vs: Vec<Arc<Rec>> = Vec::new();
     let mut tested: [Vec<usize>; 2] = [Vec::new(), Vec::new()];
+    let mut deep_at: [Vec<usize>; 2] = [Vec::new(), Vec::new()];
+    let mut by_hash: [HashMap<u64, Vec<usize>>; 2] = [HashMap::new(), HashMap::new()];
+    let by_rule = unite_by_rule();
     let sides = x.variant_arcs().into_iter().map(|v| (true, v));
     for (side, v) in sides.chain(y.variant_arcs().into_iter().map(|v| (false, v))) {
         let deep = !v.plain();
+        let h = if deep || by_rule { 0 } else { v.hash_code() };
         let mut same = false;
         let all: Vec<usize>;
         let places: &[usize] = if deep {
             all = (0..vs.len()).collect();
             &all
-        } else {
+        } else if by_rule {
             &tested[side as usize]
+        } else {
+            let s = side as usize;
+            let alike = by_hash[s].get(&h).map_or(&[][..], |v| v.as_slice());
+            all = merge_places(alike, &deep_at[s]);
+            &all
         };
         for &i in places {
             // 20.8 item 3; past the deadline no union is made.
@@ -1264,7 +1397,13 @@ fn unite_steps(a: &Ty, b: &Ty, w: &pairs::Watch) -> Option<Ty> {
         if !same {
             for s in [false, true] {
                 if s != side || deep {
-                    tested[s as usize].push(vs.len());
+                    let s = s as usize;
+                    tested[s].push(vs.len());
+                    if deep {
+                        deep_at[s].push(vs.len());
+                    } else if !by_rule {
+                        by_hash[s].entry(h).or_default().push(vs.len());
+                    }
                 }
             }
             vs.push(v);
@@ -1274,6 +1413,14 @@ fn unite_steps(a: &Ty, b: &Ty, w: &pairs::Watch) -> Option<Ty> {
     // alternative; the flat is F5 2.3's, each Join of its fold a
     // computation of its own.
     if vs.len() >= 2 {
+        // F5 5.4 item 4: a union of more than 256 variants gives no fact,
+        // as a Unite past its bound does.
+        if vs.len() > VARIANT_LIMIT {
+            let refs: Vec<&Rec> = vs.iter().map(|v| &**v).collect();
+            if find_tag(&refs).is_some() {
+                return None;
+            }
+        }
         if let Some(t) = Ty::of_variants(vs) {
             if w.passed() {
                 return None;
@@ -1290,8 +1437,43 @@ fn unite_steps(a: &Ty, b: &Ty, w: &pairs::Watch) -> Option<Ty> {
     Some(j)
 }
 
-/// The last union that Unite made of records of scalar types
-/// (`scalar_rec`), by the identity of its variants and its flat, and its
+/// Two increasing lists of places as one increasing list.
+fn merge_places(a: &[usize], b: &[usize]) -> Vec<usize> {
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() || j < b.len() {
+        if j == b.len() || (i < a.len() && a[i] < b[j]) {
+            out.push(a[i]);
+            i += 1;
+        } else {
+            out.push(b[j]);
+            j += 1;
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For the tests: Unite tests every pair of step 3, as the rule says.
+    static UNITE_BY_RULE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether Unite tests every pair of step 3 (for the tests of its fast
+/// path).
+fn unite_by_rule() -> bool {
+    #[cfg(test)]
+    {
+        UNITE_BY_RULE.with(|c| c.get())
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
+/// The last union that Unite made of simple records (`simple_rec`), by the
+/// identity of its variants and its flat, and its
 /// tag. A Unite of it with one more record of the kind can add the record
 /// in place of making the union anew (`unite_onto`).
 struct United {
@@ -1329,6 +1511,47 @@ fn scalar_rec(r: &Rec) -> bool {
         let _ = r.cache.scalar.set(s);
     }
     s
+}
+
+/// Whether a record is simple: no fill, and each field type and the rest
+/// simple (`simple_ty`). Its fields may carry descriptions; the records
+/// inside them carry none. On simple records the Join is a semilattice:
+/// the same in any order and in any grouping, and a record joined twice is
+/// joined once. Each part of a type joins by a union of parts (`null`,
+/// `bool`, the numbers, the strings, opaque names, `any`), by the Join of
+/// what it holds (a list's element, a record's fields and rest), or as it
+/// is when one side alone has it; a mark is required when each record has
+/// the key required, and closable when one is and each is closable or
+/// exact. The descriptions the Join keeps are of what one side alone gives,
+/// and a field the Join makes has none, so with no description below the
+/// fields, the grouping keeps the same ones. A union inside, the one part
+/// whose Join keeps the left side's (F5 4.1), and a reference, are not
+/// simple. Kept with the record, as `scalar_rec` is.
+fn simple_rec(r: &Rec) -> bool {
+    if let Some(s) = r.cache.simple.get() {
+        return *s;
+    }
+    let s = r.fills.is_empty()
+        && simple_ty(&r.rest)
+        && r.fields.values().all(|f| !tick() && simple_ty(&f.ty));
+    // A stopped check (20.8) cut it short: not kept.
+    if !crate::check::clock::stopped() {
+        let _ = r.cache.simple.set(s);
+    }
+    s
+}
+
+/// Whether a type is simple (`simple_rec`): `any`, or no reference and no
+/// union, with a simple list element and a simple record whose fields carry
+/// no description.
+fn simple_ty(t: &Ty) -> bool {
+    t.any
+        || (t.refs.is_empty()
+            && t.variants.is_none()
+            && t.list.as_ref().is_none_or(|e| simple_ty(e))
+            && t.map.as_ref().is_none_or(|r| {
+                simple_rec(r) && r.fields.values().all(|f| !tick() && f.doc.0.is_none())
+            }))
 }
 
 /// The Join of scalar types (`scalar_ty`), all at once: the union of their
@@ -1493,15 +1716,15 @@ fn flat_scalar(recs: &[Arc<Rec>], given: Option<(&String, Field)>) -> Option<Rec
 }
 
 /// Keep a union that Unite made as the last (`United`), when its variants
-/// are of scalar types. `tag` is its tag when known, and then its variants
-/// are known to be of scalar types.
+/// are simple. `tag` is its tag when known, and then its variants are known
+/// to be simple.
 fn keep_united(t: &Ty, tag: Option<String>) {
     let (Some(vs), Some(m)) = (&t.variants, &t.map) else {
         return;
     };
     let kept = if crate::check::clock::stopped() {
         None
-    } else if tag.is_some() || vs.iter().all(|v| !tick() && scalar_rec(v)) {
+    } else if tag.is_some() || vs.iter().all(|v| !tick() && simple_rec(v)) {
         tag.or_else(|| t.tag()).map(|tag| United {
             variants: Arc::downgrade(vs),
             map: Arc::downgrade(m),
@@ -1515,12 +1738,14 @@ fn keep_united(t: &Ty, tag: Option<String>) {
 
 /// Unite(A, B) by adding B's record to the union A that Unite made last,
 /// when the outcome is surely that of steps 2 to 4 (issue #752): A's
-/// variants and B's record are of scalar types and B's record has A's tag,
+/// variants and B's record are simple (`simple_rec`, issue #767; of scalar
+/// types before) and B's record has A's tag,
 /// required, with a literal set that no variant of A has a string of. Then
 /// B's record is Equal to no variant of A, A's tag stays the tag (a key
 /// before it is no tag of A's variants, so none of theirs and B's), the
 /// variants in the order of their tags are A's with B's record put in its
-/// place, and their flat is J's map: the Join of A's flat and B's record.
+/// place, and their flat is J's map: the Join of A's flat and B's record,
+/// as the Join of simple records is the same in any order and grouping.
 /// The work is a copy of A's list of variants, not their Joins, so a chain
 /// of n `is` tests joined by `||` costs n squared copies of a pointer, not
 /// n squared Joins.
@@ -1535,7 +1760,9 @@ fn unite_onto(a: &Ty, b: &Ty, j: &Ty) -> Option<Ty> {
             && std::sync::Weak::as_ptr(&u.map) == Arc::as_ptr(flat))
         .then(|| u.tag.clone())
     })?;
-    if !scalar_rec(r) {
+    // One more variant may pass the limit of variants (F5 5.4 item 4): the
+    // whole rule decides.
+    if vs.len() >= VARIANT_LIMIT || !simple_rec(r) {
         return None;
     }
     let f = r.fields.get(&tag)?;
@@ -1577,6 +1804,11 @@ fn equal_rec(a: &Rec, b: &Rec) -> bool {
 /// hit(M, f, S) (F5 4.5): the variants in which the type of f is not
 /// disjoint from the literal set of S.
 pub fn hit(t: &Ty, f: &str, s: &BTreeSet<String>) -> Vec<Arc<Rec>> {
+    // A union of simple records finds the variants whose tag sets hold a
+    // string of the set by the strings (issue #767).
+    if let Some(found) = fold::with_strings(&t.view(), f, s) {
+        return found;
+    }
     let set: Lits = s.iter().collect();
     let lits = Ty {
         str: Some(Strs::Lits(set.clone())),
@@ -1599,6 +1831,15 @@ pub fn hit(t: &Ty, f: &str, s: &BTreeSet<String>) -> Vec<Arc<Rec>> {
 /// that surely fits the literal set of S.
 pub fn all_of(t: &Ty, f: &str, s: &BTreeSet<String>) -> Vec<Arc<Rec>> {
     let set: Lits = s.iter().collect();
+    // A union of simple records: a variant whose tag set is within the set
+    // has a string of it, so it is among those found by the strings (issue
+    // #767).
+    if let Some(found) = fold::with_strings(&t.view(), f, s) {
+        return found
+            .into_iter()
+            .filter(|v| lits_of(v.fields.get(f)).is_some_and(|l| l.is_subset(&set)))
+            .collect();
+    }
     let lits = Ty {
         str: Some(Strs::Lits(set.clone())),
         ..Ty::default()
@@ -2007,9 +2248,13 @@ pub fn from_text(
         return Err("comparing the types takes more than 4096 pairs of types".into());
     }
     drop(w);
-    // F4 3.5: depth (step 5) before size (step 6).
+    // F4 3.5: depth (step 5) before size (step 6); F5 2.6 item 4: the
+    // count of variants between them.
     if ty.depth() > 64 {
         return Err("the type is deeper than 64".into());
+    }
+    if too_many_variants(&ty) {
+        return Err(VARIANTS_MESSAGE.into());
     }
     if ty.too_big() {
         return Err(format!("the type is larger than {SIZE_LIMIT}"));
@@ -2381,6 +2626,9 @@ mod tests {
             assert_eq!(join_rec(&small, &big), join_rec_by_rule(&small, &big));
             assert_eq!(merge(&big, Some(&small)), merge_by_rule(&big, &small));
             assert_eq!(merge(&small, Some(&big)), merge_by_rule(&small, &big));
+            let mut loose = big.clone();
+            loose.rest = Ty::any();
+            assert_eq!(merge(&small, Some(&loose)), merge_by_rule(&small, &loose));
             // Merge with `any`, and with a map of rest `any`, which share
             // the fields already `any` (review of #766).
             let any = Rec::new(BTreeMap::new(), Ty::any());
@@ -2831,6 +3079,457 @@ mod tests {
             let whole: String = print(&t).chars().take(65).collect();
             assert_eq!(print_short(&t), whole);
         }
+    }
+
+    /// A record of `rand_rec` made richer for the tests of simple records:
+    /// `float`, `any` and `never` among the types of its own fields,
+    /// descriptions on some of them, and closable at times.
+    fn enrich(g: &mut Gen, mut r: Rec) -> Rec {
+        let keys: Vec<String> = r.fields.keys().cloned().collect();
+        for k in keys {
+            if k == "tag" {
+                continue;
+            }
+            let Some(f) = r.fields.get(&k) else {
+                continue;
+            };
+            let mut f = f.clone();
+            match g.next(8) {
+                0 => f.ty = Ty::float(),
+                1 => f.ty = Ty::any(),
+                2 => f.ty = Ty::never(),
+                3 => f.ty = join(&Ty::float(), &Ty::lit("x")),
+                _ => {}
+            }
+            if g.next(3) == 0 {
+                f.doc = Doc(Some(Arc::from("d")));
+            }
+            r.fields.insert(k, f);
+        }
+        r.closable = g.next(3) == 0;
+        r
+    }
+
+    /// A variant `i` of `n` for the tests of the unions of simple records:
+    /// an enriched `rand_rec` with the tag `t<i>`, and most often a key `a`
+    /// with a literal of its own or, at times, of another variant, so that
+    /// `a` is the tag of some sets of the variants and not of others.
+    fn simple_variant(g: &mut Gen, i: usize, n: usize) -> Rec {
+        let r = rand_rec(g, 1, Some(i));
+        let mut r = enrich(g, r);
+        if g.next(3) != 0 {
+            let lit = format!("a{}", if g.next(4) == 0 { g.next(n) } else { i });
+            r.fields.insert(
+                "a".into(),
+                Field {
+                    ty: Ty::lit(&lit),
+                    optional: g.next(6) == 0,
+                    doc: Default::default(),
+                },
+            );
+        }
+        r
+    }
+
+    /// The Join of simple records (`simple_rec`) is a semilattice: the fold
+    /// from the left is the same in any order, in any grouping, and with a
+    /// record twice. The flat of a union of them taken from a tree of Joins
+    /// rests on this (issue #767).
+    #[test]
+    fn join_is_a_semilattice_on_simple_records() {
+        let mut g = Gen(41);
+        let tree = |rs: &[Arc<Rec>]| -> Rec {
+            fn go(rs: &[Arc<Rec>]) -> Rec {
+                if rs.len() == 1 {
+                    return rs[0].as_ref().clone();
+                }
+                let m = rs.len() / 2;
+                join_rec(&go(&rs[..m]), &go(&rs[m..]))
+            }
+            go(rs)
+        };
+        for round in 0..4000 {
+            let n = 2 + g.next(7);
+            let recs: Vec<Arc<Rec>> = (0..n)
+                .map(|i| {
+                    let tag = if g.next(2) == 0 { Some(i) } else { None };
+                    let r = rand_rec(&mut g, 2, tag);
+                    Arc::new(enrich(&mut g, r))
+                })
+                .collect();
+            assert!(recs.iter().all(|r| simple_rec(r)));
+            let fold = flat_of(&recs);
+            let mut back = recs.clone();
+            back.reverse();
+            assert_eq!(flat_of(&back), fold, "reverse {round}");
+            let mut sh = recs.clone();
+            for i in (1..sh.len()).rev() {
+                let j = g.next(i + 1);
+                sh.swap(i, j);
+            }
+            assert_eq!(flat_of(&sh), fold, "shuffle {round}");
+            assert_eq!(tree(&recs), fold, "tree {round}");
+            let mut dup = recs.clone();
+            dup.push(recs[g.next(n)].clone());
+            assert_eq!(flat_of(&dup), fold, "idempotent {round}");
+            // A Join gives no field a description.
+            assert!(fold.fields.values().all(|f| f.doc.0.is_none()), "{round}");
+        }
+    }
+
+    /// The top-level descriptions of a type, by key.
+    fn docs_of(t: &Ty) -> Vec<(String, bool)> {
+        t.map
+            .iter()
+            .flat_map(|r| r.fields.iter().map(|(k, f)| (k.clone(), f.doc.0.is_some())))
+            .collect()
+    }
+
+    fn assert_same(a: &Ty, b: &Ty, what: &str) {
+        assert_eq!(a, b, "{what}");
+        assert_eq!(docs_of(a), docs_of(b), "descriptions: {what}");
+        assert_eq!(a.tag(), b.tag(), "tag: {what}");
+    }
+
+    /// A type of one record that gives `tag` the literal set `set`.
+    fn tag_probe(set: &BTreeSet<String>, optional: bool, open: bool) -> Ty {
+        let mut fields = BTreeMap::new();
+        fields.insert(
+            "tag".to_string(),
+            Field {
+                ty: Ty {
+                    str: Some(Strs::Lits(set.iter().collect())),
+                    ..Ty::default()
+                },
+                optional,
+                doc: Default::default(),
+            },
+        );
+        Ty::rec(Rec::new(fields, if open { Ty::any() } else { Ty::never() }))
+    }
+
+    /// The strings of the sets of `tag` among the variants of `u`, some of
+    /// them, and one no variant has.
+    fn some_tags(g: &mut Gen, u: &Ty) -> BTreeSet<String> {
+        let mut set: BTreeSet<String> = BTreeSet::new();
+        for v in u.variant_arcs() {
+            if let Some(l) = lits_of(v.fields.get("tag")) {
+                for s in l.iter() {
+                    if g.next(3) == 0 {
+                        set.insert(s.to_string());
+                    }
+                }
+            }
+        }
+        set.insert("zz".into());
+        set
+    }
+
+    /// The fast paths for unions of simple records (`fold`, issue #767) give
+    /// what the rules give, descriptions and tag included: a narrowing to
+    /// some of the variants, whose tag may change to a lesser key; hit and
+    /// all; the disjoint test; and without, along a chain of narrowings that
+    /// find the unions kept in the check's scope.
+    #[test]
+    fn union_fast_paths_keep_the_rules() {
+        let mut g = Gen(43);
+        let mut narrowed = 0;
+        let mut retagged = 0;
+        for round in 0..400 {
+            let _s = scope();
+            let n = 2 + g.next(12);
+            let recs: Vec<Arc<Rec>> = (0..n)
+                .map(|i| Arc::new(simple_variant(&mut g, i, n)))
+                .collect();
+            let Some(mut u) = Ty::of_variants(recs) else {
+                continue;
+            };
+            for step in 0..8 {
+                if u.variants.is_none() {
+                    break;
+                }
+                let what = format!("round {round} step {step}: {}", print(&u));
+                let vs = u.variant_arcs();
+                // A narrowing to some of the variants, in their order.
+                let kept: Vec<Arc<Rec>> = vs.iter().filter(|_| g.next(3) != 0).cloned().collect();
+                if kept.len() >= 2 {
+                    let fast = u.with_variants_within(kept.clone(), Some(&u));
+                    let rule = u.with_variants_within(kept, None);
+                    assert_same(&fast, &rule, &format!("narrow {what}"));
+                    narrowed += 1;
+                    retagged += usize::from(fast.tag() != u.tag());
+                }
+                // hit and all, of `tag` and of `a`.
+                let set = some_tags(&mut g, &u);
+                let lits = Ty {
+                    str: Some(Strs::Lits(set.iter().collect())),
+                    ..Ty::default()
+                };
+                for f in ["tag", "a"] {
+                    let rule: Vec<Arc<Rec>> = vs
+                        .iter()
+                        .filter(|v| !disjoint(&key_ty(v, f), &lits))
+                        .cloned()
+                        .collect();
+                    assert_eq!(hit(&u, f, &set), rule, "hit {f} {set:?} {what}");
+                    let rule: Vec<Arc<Rec>> = vs
+                        .iter()
+                        .filter(|v| {
+                            v.fields
+                                .get(f)
+                                .is_some_and(|x| !x.optional && fits(&x.ty, &lits) == Some(false))
+                        })
+                        .cloned()
+                        .collect();
+                    assert_eq!(all_of(&u, f, &set), rule, "all {f} {set:?} {what}");
+                }
+                // The disjoint test, both ways.
+                let probe = tag_probe(&set, g.next(3) == 0, g.next(2) == 0);
+                let rule = vs
+                    .iter()
+                    .all(|v| disjoint(&Ty::rec(v.as_ref().clone()), &probe));
+                assert_eq!(disjoint(&u, &probe), rule, "disjoint {set:?} {what}");
+                assert_eq!(disjoint(&probe, &u), rule, "disjoint {set:?} {what}");
+                // Without, from which the next step goes on.
+                let x = tag_probe(&set, false, g.next(3) != 0);
+                let kept: Vec<Arc<Rec>> = vs
+                    .iter()
+                    .filter(|v| {
+                        let t = Ty {
+                            map: Some(Arc::clone(v)),
+                            ..Ty::default()
+                        };
+                        fits(&t, &x) != Some(false)
+                    })
+                    .cloned()
+                    .collect();
+                let rule = if kept.len() == vs.len() {
+                    u.clone()
+                } else {
+                    u.with_variants_within(kept, None)
+                };
+                let w = without(&u, &x);
+                assert_same(&w, &rule, &format!("without {set:?} {what}"));
+                u = w;
+            }
+        }
+        // The cases the test is for came up.
+        assert!(narrowed > 1000, "{narrowed}");
+        assert!(retagged > 20, "{retagged}");
+    }
+
+    /// Unite of two unions of simple records, which tests a variant only
+    /// with those of its hash (issue #767), gives what Unite gives when it
+    /// tests every pair; and a union of simple records united one record at
+    /// a time is the union made at once.
+    #[test]
+    fn unite_of_simple_records_keeps_the_rule() {
+        let by_rule = |a: &Ty, b: &Ty| {
+            UNITE_BY_RULE.with(|c| c.set(true));
+            let r = unite(a, b);
+            UNITE_BY_RULE.with(|c| c.set(false));
+            r
+        };
+        let mut g = Gen(47);
+        for round in 0..400 {
+            let n = 2 + g.next(10);
+            let recs: Vec<Arc<Rec>> = (0..n)
+                .map(|i| Arc::new(simple_variant(&mut g, i, n)))
+                .collect();
+            // Two unions that share some variants, by identity or by value.
+            let mut pick = || -> Vec<Arc<Rec>> {
+                let mut out = Vec::new();
+                for r in &recs {
+                    match g.next(4) {
+                        0 => out.push(r.clone()),
+                        1 => out.push(Arc::new(r.as_ref().clone())),
+                        _ => {}
+                    }
+                }
+                out
+            };
+            let (xa, xb) = (pick(), pick());
+            let (Some(a), Some(b)) = (Ty::of_variants(xa), Ty::of_variants(xb)) else {
+                continue;
+            };
+            assert_eq!(
+                unite(&a, &b),
+                by_rule(&a, &b),
+                "{round}: {} {}",
+                print(&a),
+                print(&b)
+            );
+            assert_eq!(unite(&b, &a), by_rule(&b, &a), "{round}");
+            // One record at a time.
+            let ts: Vec<Ty> = recs.iter().map(|r| Ty::rec(r.as_ref().clone())).collect();
+            let mut acc = Some(ts[0].clone());
+            for (i, t) in ts.iter().enumerate().skip(1) {
+                let Some(x) = acc else {
+                    break;
+                };
+                let rule = by_rule(&x, t);
+                acc = unite(&x, t);
+                assert_eq!(acc, rule, "{round} one at a time {i}");
+            }
+        }
+    }
+
+    /// A stop in the middle of a fast path for unions leaves nothing that a
+    /// later check reads: no union kept once the check has ended, no answer
+    /// kept in a record that the stop cut short, and the same results after
+    /// it, at each place a stop can come.
+    #[test]
+    fn a_stop_in_a_union_fast_path_leaves_nothing() {
+        use crate::check::clock::stop_after;
+        let mut g = Gen(53);
+        let n = 64;
+        let recs: Vec<Arc<Rec>> = (0..n)
+            .map(|i| Arc::new(simple_variant(&mut g, i, n)))
+            .collect();
+        let u = Ty::of_variants(recs).unwrap();
+        let vs = u.variant_arcs();
+        let set = some_tags(&mut g, &u);
+        let x = tag_probe(&set, false, true);
+        let rule = {
+            let kept: Vec<Arc<Rec>> = vs
+                .iter()
+                .filter(|v| {
+                    let t = Ty {
+                        map: Some(Arc::clone(v)),
+                        ..Ty::default()
+                    };
+                    fits(&t, &x) != Some(false)
+                })
+                .cloned()
+                .collect();
+            u.with_variants_within(kept, None)
+        };
+        let half: Vec<Arc<Rec>> = vs.iter().step_by(2).cloned().collect();
+        let narrowed = u.with_variants_within(half.clone(), None);
+        for k in (1..400).step_by(7).chain([1000, 3000, 10_000]) {
+            {
+                let _s = scope();
+                let _c = stop_after(k);
+                let _ = without(&u, &x);
+                let _ = hit(&u, "tag", &set);
+                let _ = u.with_variants_within(half.clone(), Some(&u));
+                let _ = disjoint(&u, &x);
+            }
+            assert_eq!(fold::kept_count(), 0, "{k}");
+            for v in &vs {
+                if let Some(s) = v.cache.simple.get() {
+                    let fresh = Rec {
+                        cache: Default::default(),
+                        ..v.as_ref().clone()
+                    };
+                    assert_eq!(*s, simple_rec(&fresh), "{k}");
+                }
+            }
+            let _s = scope();
+            assert_same(&without(&u, &x), &rule, &format!("after a stop at {k}"));
+            let again = u.with_variants_within(half.clone(), Some(&u));
+            assert_same(&again, &narrowed, &format!("after a stop at {k}"));
+        }
+    }
+
+    /// The comparison of records that the trees of `fold` make, which tests
+    /// the check clock (20.8), says what `==` says: of records alike but
+    /// not shared, of records that differ in one part, and of records of
+    /// two shapes. A stop in a comparison of many fields ends it.
+    #[test]
+    fn the_metered_comparison_of_records_is_equality() {
+        use crate::check::clock::stop_after;
+        let make = |seed: u64| {
+            let mut g = Gen(seed);
+            let r = rand_rec(&mut g, 2, Some((seed % 5) as usize));
+            let mut r = enrich(&mut g, r);
+            if g.next(4) == 0 {
+                let vs = vec![
+                    Arc::new(simple_variant(&mut g, 0, 2)),
+                    Arc::new(simple_variant(&mut g, 1, 2)),
+                ];
+                let u = Ty::of_variants(vs).unwrap_or_else(Ty::int);
+                let optional = g.next(2) == 0;
+                r.fields.insert(
+                    "u".into(),
+                    Field {
+                        ty: u,
+                        optional,
+                        doc: Default::default(),
+                    },
+                );
+            }
+            r
+        };
+        let change = |g: &mut Gen, r: &Rec| {
+            let mut r = r.clone();
+            let keys: Vec<String> = r.fields.keys().cloned().collect();
+            let key = (!keys.is_empty()).then(|| keys[g.next(keys.len())].clone());
+            match (g.next(6), key) {
+                (0, _) => r.closable = !r.closable,
+                (1, Some(k)) => {
+                    let mut f = r.fields.get(&k).unwrap().clone();
+                    f.optional = !f.optional;
+                    r.fields.insert(k, f);
+                }
+                (2, Some(k)) => {
+                    let mut f = r.fields.get(&k).unwrap().clone();
+                    f.ty = rand_ty(g, 1);
+                    r.fields.insert(k, f);
+                }
+                (3, Some(k)) => {
+                    let mut f = r.fields.get(&k).unwrap().clone();
+                    f.doc = Doc(Some(Arc::from("another")));
+                    r.fields.insert(k, f);
+                }
+                (4, _) => r.rest = [Ty::never(), Ty::any(), Ty::int()][g.next(3)].clone(),
+                _ => {
+                    r.fields.insert(
+                        "zz".into(),
+                        Field {
+                            ty: Ty::int(),
+                            optional: false,
+                            doc: Default::default(),
+                        },
+                    );
+                }
+            }
+            r
+        };
+        let (mut equal, mut unequal) = (0, 0);
+        for seed in 0..800u64 {
+            let a = make(seed);
+            let b = make(seed);
+            let c = make(seed + 1000);
+            let d = change(&mut Gen(seed ^ 0x5eed), &a);
+            for (x, y) in [(&a, &b), (&a, &c), (&a, &d), (&d, &b), (&c, &d)] {
+                assert_eq!(fold::same_rec(x, y), Some(x == y), "seed {seed}");
+                assert_eq!(fold::same_rec(y, x), Some(x == y), "seed {seed}");
+                if x == y {
+                    equal += 1;
+                } else {
+                    unequal += 1;
+                }
+            }
+        }
+        assert!(equal > 800 && unequal > 1600, "{equal} {unequal}");
+        let wide = || {
+            let fields: BTreeMap<String, Field> = (0..2048)
+                .map(|i| {
+                    let f = Field {
+                        ty: Ty::lits(["x", "y"].into_iter()),
+                        optional: false,
+                        doc: Default::default(),
+                    };
+                    (format!("k{i}"), f)
+                })
+                .collect();
+            Rec::new(fields, Ty::never())
+        };
+        let (x, y) = (wide(), wide());
+        assert_eq!(fold::same_rec(&x, &y), Some(true));
+        let _c = stop_after(1000);
+        assert_eq!(fold::same_rec(&x, &y), None);
     }
 
     /// A stop in the last Join of `flat_scalar`, which has no test after

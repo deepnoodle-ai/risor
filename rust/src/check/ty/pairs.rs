@@ -750,7 +750,9 @@ impl Cx {
     /// type is itself, at no cost and with no pair. The work is then the
     /// fields of the smaller record, each put in a map that shares the
     /// rest, so a fold of n small records into one costs n log n, not n
-    /// squared (issue #752). `None` when the shortcut does not hold.
+    /// squared (issue #752), and the Join of two records of disjoint
+    /// optional fields, as in the flat of a union taken by halves, costs the
+    /// smaller (issue #767). `None` when the shortcut does not hold.
     fn join_onto(
         &mut self,
         a: &Rec,
@@ -762,7 +764,7 @@ impl Cx {
         } else {
             (b, a)
         };
-        if small.fields.len() * 2 > big.fields.len() || !small.rest.is_never() {
+        if !small.rest.is_never() {
             return Ok(None);
         }
         // 20.8 item 3: the scans that test the shortcut test the clock too.
@@ -995,12 +997,31 @@ impl Cx {
             }
         } else if a.map.is_some() && b.map.is_some() {
             // F5 4.5: they share a value unless every variant of A is
-            // disjoint from every variant of B.
-            let bv = b.variants();
-            for x in a.variants() {
-                for y in &bv {
+            // disjoint from every variant of B. A union of simple records
+            // and one record that gives its tag a literal set: only the
+            // variants whose tag sets meet the record's may share a value
+            // with it, found by the strings (issue #767).
+            if let Some(xs) = super::fold::meeting(a, b) {
+                let y = b.map.as_deref().expect("a record");
+                for x in &xs {
                     if tick() || !self.disjoint_rec(x, y)? {
                         return Ok(false);
+                    }
+                }
+            } else if let Some(ys) = super::fold::meeting(b, a) {
+                let x = a.map.as_deref().expect("a record");
+                for y in &ys {
+                    if tick() || !self.disjoint_rec(x, y)? {
+                        return Ok(false);
+                    }
+                }
+            } else {
+                let bv = b.variants();
+                for x in a.variants() {
+                    for y in &bv {
+                        if tick() || !self.disjoint_rec(x, y)? {
+                            return Ok(false);
+                        }
                     }
                 }
             }

@@ -9,7 +9,7 @@ import type { Diagnostic } from "../syntax/diagnostic.ts";
 import { isName, isReserved } from "../syntax/token.ts";
 import { parseEnvRecord, parseSignature, parseType } from "../types/typetext.ts";
 import type { SigNode, TypeNode } from "../types/typetext.ts";
-import { ANY, depth, fromNode, PairLimit, refsReached, refType, sameType, SIZE_LIMIT, soleRef, typeSize, TypeError as TypeRuleError } from "../types/type.ts";
+import { ANY, depth, fromNode, PairLimit, refsReached, refType, sameType, SIZE_LIMIT, soleRef, typeSize, TypeError as TypeRuleError, variantsOver } from "../types/type.ts";
 import type { Ref, Type } from "../types/type.ts";
 import { SchemaError, typeOfSchema, variableRootName } from "../types/schema.ts";
 import { resolveList } from "../types/list.ts";
@@ -155,7 +155,13 @@ function listMessage(d: TypeDiag): string {
       }
       return `${String(d.params.name)} is itself with no list, record or map between`;
     case "untagged-union": return "records that form no tagged union in one type";
-    case "check-limit": return d.template === "depth" ? "a type deeper than 64" : d.template === "size" ? "a type larger than 100,000" : "a comparison of types went past 4,096 pairs";
+    case "check-limit":
+      switch (d.template) {
+        case "depth": return "a type deeper than 64";
+        case "variants": return "a union of more than 256 variants";
+        case "size": return "a type larger than 100,000";
+      }
+      return "a comparison of types went past 4,096 pairs";
   }
   return String(d.params.message ?? d.code);
 }
@@ -264,6 +270,7 @@ export function declare(d: Declarations, library: ReadonlySet<string>): DeclareR
         t = typeOfSchema(nt.schema, nt.options ?? [], name);
       }
       if (depth(t, 70) > 64) throw new TypeRuleError("a type deeper than 64");
+      if (variantsOver(t)) throw new TypeRuleError("a union of more than 256 variants");
       if (typeSize(t) > SIZE_LIMIT) throw new TypeRuleError("a type larger than 100,000");
       items.push({ name, fixed: t });
     } catch (e) {
@@ -360,6 +367,7 @@ export function declare(d: Declarations, library: ReadonlySet<string>): DeclareR
     const bad = [...opaqueNamesIn(t)].find((n) => !env.opaque.has(n));
     if (bad !== undefined) errs.push(diag("bad-type", `the type of ${name}: ${bad} is not a declared opaque type`));
     else if (depth(t, 70) > 64) errs.push(diag("bad-type", `the type of ${name}: a type deeper than 64`));
+    else if (variantsOver(t)) errs.push(diag("bad-type", `the type of ${name}: a union of more than 256 variants`));
     else if (typeSize(t) > SIZE_LIMIT) errs.push(diag("bad-type", `the type of ${name}: a type larger than 100,000`));
     else env.variableTypes.set(name, t);
   }
@@ -452,6 +460,7 @@ export function declare(d: Declarations, library: ReadonlySet<string>): DeclareR
   const typeOf = (n: TypeNode, vars: boolean): Type => {
     const t = fromNode(n, { opaque: env.opaque, named: env.named, variable: vars ? () => ANY : undefined });
     if (depth(t, 70) > 64) throw new TypeRuleError("a type deeper than 64");
+    if (variantsOver(t)) throw new TypeRuleError("a union of more than 256 variants");
     if (typeSize(t) > SIZE_LIMIT) throw new TypeRuleError("a type larger than 100,000");
     return t;
   };

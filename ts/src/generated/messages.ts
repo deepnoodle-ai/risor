@@ -410,7 +410,8 @@ export const CATALOG: CatalogEntry[] = [
       "token": "token"
     },
     "templates": {
-      "default": "{token} opens a level past the limit of 100 levels of nesting"
+      "default": "{token} opens a level past the limit of 100 levels of nesting",
+      "chain": "this chain has more than the limit of 256 links"
     }
   },
   {
@@ -1195,6 +1196,8 @@ export const CATALOG: CatalogEntry[] = [
       "size": "the type here has more than 100000 parts",
       "deadline": "the check passed its deadline",
       "cancelled": "the host cancelled the check",
+      "merges": "this map literal has more than 32 spreads and computed keys",
+      "variants": "the union here has more than 256 variants",
       "pairs": "comparing the types here takes more than 4096 pairs of types"
     }
   },

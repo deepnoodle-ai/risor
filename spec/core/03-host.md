@@ -651,6 +651,7 @@ host sets the limits as a declaration of the environment.
 | Check deadline | Off | Give it as a duration of wall-clock time, measured from the start of a check, or turn it off (`05-types.md` 20.8) | `check-limit`, of phase `check` |
 | Depth | 200 | Set a whole number from 1 to 400. It cannot be turned off | `depth-exceeded` |
 | Source nesting | 100 levels | Nothing. It is fixed | `nesting-exceeded`, of phase `parse` |
+| Chain length | 256 links (`01-language.md` 13.3) | Nothing. It is fixed | `nesting-exceeded`, of phase `parse` |
 | Source size | 1,048,576 code points | Set a whole number from 0 to 1,048,576. It cannot be raised past the default or turned off | `source-too-large`, of phase `parse` |
 
 1. A host cancels a run through the cancellation signal it passed to the run.

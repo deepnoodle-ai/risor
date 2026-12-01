@@ -36,6 +36,9 @@ func (c *conv) check(t *Type) *Type {
 	if Depth(t) > MaxDepth {
 		c.fail("the type is deeper than %d", MaxDepth)
 	}
+	if OverVariants(t) { // F5 2.6 item 4: after the depth, before the size
+		c.fail("a union in the type has more than %d variants (F5 2.6)", MaxVariants)
+	}
 	if Size(t) > MaxSize {
 		c.fail("the type is larger than %d (05-types.md 20.7)", MaxSize)
 	}

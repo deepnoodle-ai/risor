@@ -270,11 +270,15 @@ func (e *Env) checkGiven(d *namedDecl, opaque map[string]bool) (*types.Type, str
 	if name, ok := undeclaredOpaque(d.ty, opaque); !ok {
 		return nil, name + " is not a declared opaque type"
 	}
-	if types.Size(d.ty) > types.MaxSize {
-		return nil, fmt.Sprintf("the type is larger than %d", types.MaxSize)
-	}
+	// The depth, the variants, then the size (F5 2.6 item 4).
 	if types.Depth(d.ty) > types.MaxDepth {
 		return nil, fmt.Sprintf("the type is deeper than %d", types.MaxDepth)
+	}
+	if types.OverVariants(d.ty) {
+		return nil, fmt.Sprintf("a union in the type has more than %d variants", types.MaxVariants)
+	}
+	if types.Size(d.ty) > types.MaxSize {
+		return nil, fmt.Sprintf("the type is larger than %d", types.MaxSize)
 	}
 	return d.ty, ""
 }

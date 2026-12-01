@@ -523,13 +523,16 @@ describe("01 13: nesting", () => {
     err(nest(101, "1 2"), "nesting-exceeded");
   });
   test("what opens no level costs no stack", () => {
-    const n = 10000;
-    ok(Array.from({ length: n }, (_, i) => String(i)).join(" + "));
+    // A chain at the limit of 256 links (01 13.3); a list has no limit.
+    const n = 256;
+    ok(Array.from({ length: n + 1 }, (_, i) => String(i)).join(" + "));
     ok("x" + ".f()".repeat(n));
     ok("a ? 1 : ".repeat(n) + "2");
-    ok("if (a) { 1 } " + "else if (b) { 2 } ".repeat(n) + "else { 3 }");
-    ok("const a = 1; ".repeat(1).concat(Array.from({ length: n }, (_, i) => `const a${i} = ${i};`).join(" "), " a"));
-    ok("[" + "1, ".repeat(n) + "]");
+    // 256 conditionals: an if and 255 `else if` parts.
+    ok("if (a) { 1 } " + "else if (b) { 2 } ".repeat(n - 1) + "else { 3 }");
+    const m = 10000;
+    ok("const a = 1; ".repeat(1).concat(Array.from({ length: m }, (_, i) => `const a${i} = ${i};`).join(" "), " a"));
+    ok("[" + "1, ".repeat(m) + "]");
   });
 });
 

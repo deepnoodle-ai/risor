@@ -83,6 +83,40 @@ func statsOK(t *Type) string {
 		if a.n != b.n || a.opt != b.opt || (b.same && !a.same) {
 			return fmt.Sprintf("stats of %s: %+v / %+v", r.Fields[i].Key, b, a)
 		}
+		// Classes left unset only make a flat again; classes set count
+		// each variant that has the key in exactly one of them (#767).
+		if b.cls != nil {
+			key, sum := r.Fields[i].Key, int32(0)
+			counts := make([]int32, len(b.cls))
+			for _, v := range u.Variants {
+				f, ok := v.field(key)
+				if !ok {
+					continue
+				}
+				in := -1
+				for k, cl := range b.cls {
+					if f.Type == cl.t || (!hasMarks(nil, f.Type) && identical(nil, f.Type, cl.t)) {
+						if in >= 0 {
+							return fmt.Sprintf("classes of %s: %s in classes %d and %d", key, f.Type, in, k)
+						}
+						in = k
+					}
+				}
+				if in < 0 {
+					return fmt.Sprintf("classes of %s: %s in no class", key, f.Type)
+				}
+				counts[in]++
+				sum++
+			}
+			for k, cl := range b.cls {
+				if counts[k] != cl.n {
+					return fmt.Sprintf("class %s of %s: %d variants, counted %d", cl.t, key, counts[k], cl.n)
+				}
+			}
+			if sum != b.n {
+				return fmt.Sprintf("classes of %s: %d variants, %d in the classes", key, b.n, sum)
+			}
+		}
 	}
 	return ""
 }
@@ -205,14 +239,14 @@ func (g *unionGen) fact(x *Type) *Type {
 		var ss []string
 		for _, v := range vs {
 			if g.rng.Intn(3) == 0 {
-				ss = append(ss, tagSet(v, "k")[0])
+				ss = append(ss, tagSet(nil, v, "k")[0])
 			}
 		}
 		if g.rng.Intn(3) == 0 {
 			ss = append(ss, "absent")
 		}
 		if len(ss) == 0 {
-			ss = []string{tagSet(vs[0], "k")[0]}
+			ss = []string{tagSet(nil, vs[0], "k")[0]}
 		}
 		return ss
 	}
@@ -293,7 +327,7 @@ func TestHitAllByTag(t *testing.T) {
 		x := g.union()
 		var ss []string
 		for _, v := range x.uni.Variants {
-			set := tagSet(v, "k")
+			set := tagSet(nil, v, "k")
 			if g.rng.Intn(3) == 0 {
 				ss = append(ss, set[g.rng.Intn(len(set))])
 			}
@@ -324,10 +358,10 @@ func TestUniteInsertMatchesUniteMap(t *testing.T) {
 			case 0:
 				tag = x.uni.tagType
 			case 1:
-				tag = Lit(tagSet(x.uni.Variants[g.rng.Intn(len(x.uni.Variants))], "k")[0])
+				tag = Lit(tagSet(nil, x.uni.Variants[g.rng.Intn(len(x.uni.Variants))], "k")[0])
 			case 2:
 				// Strings that fall among those of x's variants.
-				lo := tagSet(x.uni.Variants[g.rng.Intn(len(x.uni.Variants))], "k")[0] + "x"
+				lo := tagSet(nil, x.uni.Variants[g.rng.Intn(len(x.uni.Variants))], "k")[0] + "x"
 				tag = Lit(lo)
 				if g.rng.Intn(2) == 0 {
 					tag = Lit(lo, "t999")

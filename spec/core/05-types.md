@@ -561,6 +561,8 @@ Start with `{}`. Take the entries in order.
   of the same map literal is `duplicate-key`, a static rule (22.8). For the
   type, the later entry stands.
 - The depth limit applies (20.4).
+- A map literal has at most 32 entries that are a spread or a computed key
+  (20.9).
 
 ### 7.6 Merge in a map literal
 
@@ -1825,6 +1827,32 @@ deadline for that (`02-evaluation.md` 8.3). A check has one too.
    work in proportion to the source, and take no deadline.
 7. A host that checks text it did not write sets a check deadline. A
    service gives each request one (`15-build-rulings.md` R423).
+
+### 20.9 Counts
+
+Two counts are limited, because the work of the check on one construct grows
+with the count times the size of what stands beside it. The specification
+fixes both numbers, and a host cannot change them.
+
+| Count | Limit | Over the limit |
+| --- | --- | --- |
+| The entries of one map literal that are a spread or a computed key (7.5). The entries of a map literal nested in it are counted for that literal, not for this one | 32 | `check-limit`, template `merges`, on the `Map`. The count is tested before any entry is checked. The `Map` has type `never`, and its entries are not checked: inside it only the static rules (22) are reported, and no site is recorded |
+| The variants of one tagged union (package F5) | 256 | `spec/packages/f05-unions.md` 2.6 |
+
+1. Each spread and each computed key is a Merge (7.5), and a Merge with a
+   record that has a rest joins the rest into every field the literal holds
+   so far. A literal of 16,000 entries with a spread of a `map<int>` before
+   each took 8 to over 30 seconds to check (`ran`). With the limit, the
+   work on one literal is at most 32 times its fields.
+2. The count is of the entries as written. It does not read a type: a spread
+   of an exact record counts as a spread of a `map<int>` does.
+3. A list literal has no such limit: a spread in a list joins one element
+   type (7.4).
+4. Without a type checker the count is not tested: the static rules (22) have
+   no Merge.
+5. The flat forms of `01-language.md` 13.1 have a limit of their own, which
+   the parse applies: a chain of the tree has at most 256 links
+   (`01-language.md` 13.3).
 
 ## 21. Worked examples
 

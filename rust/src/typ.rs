@@ -97,13 +97,19 @@ fn invalid(m: impl Into<String>) -> Type {
     }
 }
 
-/// A type built: invalid when it passes the size or depth limit.
+/// A type built: invalid when it passes the depth limit, the count of a
+/// union's variants or the size limit, tested in that order (F5 2.6 item 4,
+/// F4 3.5).
 fn checked(t: Ty) -> Type {
-    if t.too_big() {
-        return invalid(format!("the type is larger than {}", cty::SIZE_LIMIT));
-    }
     if t.depth() > 64 {
         return invalid("the type is deeper than 64");
+    }
+    // F5 2.6 item 3.
+    if cty::too_many_variants(&t) {
+        return invalid(cty::VARIANTS_MESSAGE);
+    }
+    if t.too_big() {
+        return invalid(format!("the type is larger than {}", cty::SIZE_LIMIT));
     }
     of(t)
 }

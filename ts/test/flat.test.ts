@@ -1,6 +1,7 @@
 // 01 13.1, 13.2 rule 6, f04 2.8, f07 2.5: what opens no nesting level costs no
 // stack, in any pass. Each form of fixtures/flat-forms.ts is written with
-// 10,000 links and goes through every entry point of the binding: parse, the
+// 10,000 links, or a chain's limit of 256 links (01 13.3), and goes through
+// every entry point of the binding: parse, the
 // static rules and the checker, compile and run with and without the check,
 // the analysis, the formatter and its laws, completion, hover, the tokens, and
 // a template. The value, the steps and the allocation units of each run are
@@ -22,8 +23,9 @@ import { FORMS } from "./fixtures/flat-forms.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
 
-/** The links of each program. */
+/** The links of each program that is not a chain, and the most links of a chain (01 13.3). */
 const LINKS = 10000;
+const CHAIN = 256;
 
 /**
  * Run a script in a process of its own, with the stack of test/deep.test.ts:
@@ -45,28 +47,32 @@ async function part(name: string): Promise<void> {
 }
 
 describe("what opens no level costs no stack (01 13.2 rule 6)", { concurrency: Math.max(2, Math.min(8, availableParallelism() - 1)) }, () => {
-  for (const f of FORMS) test(`${f.name}: ${LINKS} links through every entry point`, () => part(f.name));
+  for (const f of FORMS) test(`${f.name}: ${f.max === undefined ? LINKS : "the most"} links through every entry point`, () => part(f.name));
   test("the text of the formatter for a long chain", () => part("formatted text"));
   test("a diagnostic at the end of a long flat program", () => part("diagnostics"));
   test("the runner of case files on long flat cases", () => part("runner"));
 
-  // The three programs of the report that this file answers, with the outcomes it gives for 10,000 links.
+  // The three programs of the report that this file answers, with the outcomes they give at the limit of 256
+  // links (01 13.3); a repeat of the projection is two links. One link more is `nesting-exceeded`.
   const REPORTED = [
-    { name: "as", source: "y" + " as any".repeat(LINKS), type: "any", value: "a", steps: 0, units: 0 },
-    { name: "projection", source: "[[y]]" + "[*].map(x => x)".repeat(LINKS), type: "string[][]", value: [["a"]], steps: 5 * LINKS, units: 4 * LINKS + 4 },
-    { name: "trim", source: "y" + ".trim()".repeat(LINKS), type: "string", value: "a", steps: LINKS, units: LINKS },
+    { name: "as", source: "y" + " as any".repeat(CHAIN), type: "any", value: "a", steps: 0, units: 0 },
+    { name: "projection", source: "[[y]]" + "[*].map(x => x)".repeat(CHAIN / 2), type: "string[][]", value: [["a"]], steps: (5 * CHAIN) / 2, units: (4 * CHAIN) / 2 + 4 },
+    { name: "trim", source: "y" + ".trim()".repeat(CHAIN), type: "string", value: "a", steps: CHAIN, units: CHAIN },
   ];
 
   test("the outcome command on long flat cases", async () => {
     const dir = mkdtempSync(join(tmpdir(), "risor-flat-"));
     const file = join(dir, "flat.json");
-    writeFileSync(file, JSON.stringify(REPORTED.map((c) => ({ name: c.name, source: c.source, env: "{y: string}", vars: { y: "a" } }))));
+    const over = { name: "trim, one link more", source: REPORTED[2].source + ".trim()", env: "{y: string}", vars: { y: "a" } };
+    writeFileSync(file, JSON.stringify([...REPORTED.map((c) => ({ name: c.name, source: c.source, env: "{y: string}", vars: { y: "a" } })), over]));
     const r = await node([join(here, "..", "scripts", "outcome.ts"), file]);
     assert.equal(r.status, 0, r.stderr.slice(0, 2000));
     const lines = r.stdout.trimEnd().split("\n").map((l) => JSON.parse(l));
+    const last = lines.pop();
     assert.deepEqual(
       lines.map((l) => ({ name: l.name, type: l.type, sites: l.sites, phase: l.phase, value: l.value, steps: l.steps, units: l.units })),
       REPORTED.map((c) => ({ name: c.name, type: c.type, sites: [], phase: null, value: c.value, steps: c.steps, units: c.units })),
     );
+    assert.deepEqual([last.phase, last.diagnostics.map((d: { code: string }) => d.code)], ["parse", ["nesting-exceeded"]]);
   });
 });

@@ -519,13 +519,16 @@ func TestNestingDepth(t *testing.T) {
 		fmt.Fprintf(&b, "const a%d = %d;\n", i, i)
 	}
 	b.WriteString("a0")
+	// A chain may have 256 links (13.3): 256 conditionals are an if with
+	// 255 else if parts. A list has no limit of count.
+	const l = MaxLinks
 	big := []string{
-		strings.Repeat("1 + ", n) + "1",
-		"x" + strings.Repeat(".f()", n),
-		strings.Repeat("c ? 1 : ", n) + "2",
-		"if (c) { 1 }" + strings.Repeat(" else if (c) { 1 }", n) + " else { 2 }",
+		strings.Repeat("1 + ", l) + "1",
+		"x" + strings.Repeat(".f()", l),
+		strings.Repeat("c ? 1 : ", l) + "2",
+		"if (c) { 1 }" + strings.Repeat(" else if (c) { 1 }", l-1) + " else { 2 }",
 		b.String(),
-		strings.Repeat("a ?? ", n) + "b",
+		strings.Repeat("a ?? ", l) + "b",
 		"[" + strings.Repeat("1, ", n) + "]",
 	}
 	for _, src := range big {

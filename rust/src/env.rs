@@ -1318,6 +1318,10 @@ fn named_list(items: &[(String, Item)], outside: &Names) -> Vec<Result<Ty, Strin
         if t.depth() > 64 {
             return Err("the type is deeper than 64".into());
         }
+        // F5 2.6 item 4: the count of variants after the depth.
+        if crate::check::ty::too_many_variants(t) {
+            return Err(crate::check::ty::VARIANTS_MESSAGE.into());
+        }
         if t.too_big() {
             return Err(format!(
                 "the type is larger than {}",

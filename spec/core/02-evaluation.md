@@ -546,6 +546,7 @@ one rounding, and must not compute in a wider format.
 | Deadline | Wall-clock time of one run, and the host's cancellation | None | `deadline-exceeded`; `cancelled` when the host cancels | No |
 | Depth | Calls in progress and the levels of a walk (8.4) | 200 | `depth-exceeded` | Yes |
 | Source nesting | Levels open at once in the program text | 100, fixed | `nesting-exceeded`, phase `parse` | Yes |
+| Chain length | Links of one chain in the program text (`01-language.md` 13.3) | 256, fixed | `nesting-exceeded`, phase `parse` | Yes |
 
 1. How a host sets, turns off or keeps each limit is in `03-host.md`. The source
    nesting limit cannot be set. `01-language.md` defines the levels and the

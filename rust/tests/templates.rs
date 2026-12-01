@@ -213,26 +213,74 @@ fn a_call_of_many_arguments() {
 }
 
 /// 3.1 item 5: what does not open a level costs no stack. A long chain and a
-/// long operator chain are analyzed on a small stack.
+/// long operator chain are analyzed on a small stack: each at the limit of
+/// 256 links (`01-language.md` 13.3), on many `const` lines.
 #[test]
 fn deep_chains_without_host_recursion() {
-    let chain = format!("a{}", ".b".repeat(50_000));
-    let sum = vec!["x"; 50_000].join(" + ");
-    let ors = format!("{} || q", vec!["p.c"; 20_000].join(" || "));
-    let idx = format!("m{}", "[\"k\"]".repeat(20_000));
+    let lines = |n: usize, line: &str, last: &str| {
+        let mut s: String = (0..n).map(|i| format!("const c{i} = {line};\n")).collect();
+        s.push_str(last);
+        s
+    };
+    let path = format!("a{}", ".b".repeat(256));
+    let chain = lines(200, &path, &path);
+    let sum = lines(200, &vec!["x"; 257].join(" + "), "1");
+    let or = format!("{} || q", vec!["p.c"; 256].join(" || "));
+    let ors = lines(80, &or, "1");
+    let index = format!("m{}", "[\"k\"]".repeat(256));
+    let idx = lines(80, &index, &index);
     let h = std::thread::Builder::new()
         .stack_size(256 * 1024)
         .spawn(move || {
-            let p = parse(&chain).unwrap();
-            let r = p.analyze();
-            assert_eq!(r.refs[0].path.len(), 50_000);
+            let r = parse(&chain).unwrap().analyze();
+            assert!(r.refs.iter().all(|r| r.path.len() == 256));
             let r = parse(&sum).unwrap().analyze();
-            assert_eq!(r.refs.len(), 50_000);
+            assert_eq!(r.refs.len(), 200 * 257);
             let r = parse(&ors).unwrap().analyze();
             assert_eq!(r.names, ["p", "q"]);
             let r = parse(&idx).unwrap().analyze();
-            assert_eq!(r.refs[0].path.len(), 20_000);
+            assert!(r.refs.iter().all(|r| r.path.len() == 256));
         })
         .unwrap();
     h.join().unwrap();
+}
+
+/// F2 2.3 item 3: the chains of a template's parts are counted when every
+/// part has parsed (`01-language.md` 13.3), so a parse diagnostic of a
+/// later part comes first, and of two chains that are too long the one
+/// reported is chosen by its place in the whole text.
+#[test]
+fn the_chains_of_the_parts_are_counted_when_every_part_has_parsed() {
+    let sum = vec!["1"; 258].join(" + ");
+    let path = format!("x{}", ".a".repeat(257));
+    let first = |text: &str| {
+        let Err(e) = parse_template(text) else {
+            panic!("a parse error for {text:?}");
+        };
+        let d = e.first();
+        (
+            d.code,
+            d.span
+                .map(|s| [s.start.line, s.start.column, s.end.line, s.end.column]),
+            d.message.clone(),
+        )
+    };
+    let (code, _, _) = first(&format!("a ${{{{ {sum} }}}} b ${{{{ 1 2 }}}}"));
+    assert_eq!(code, "unexpected-token");
+    // Each part starts at column 7, after `a ${{ `.
+    let text = format!("a ${{{{ {path} }}}} b ${{{{ {sum} }}}}");
+    let (code, span, message) = first(&text);
+    assert_eq!(code, "nesting-exceeded");
+    assert_eq!(span, Some([1, 7, 1, 7 + path.len() as u32]));
+    assert_eq!(message, "this chain has more than the limit of 256 links");
+    let text = format!("a ${{{{ {sum} }}}} b ${{{{ {path} }}}}");
+    let (_, span, _) = first(&text);
+    assert_eq!(span, Some([1, 7, 1, 7 + sum.len() as u32]));
+    // 256 links in each part parse.
+    let ok = format!(
+        "${{{{ {} }}}} ${{{{ x{} }}}}",
+        vec!["1"; 257].join(" + "),
+        ".a".repeat(256)
+    );
+    assert!(parse_template(&ok).is_ok());
 }

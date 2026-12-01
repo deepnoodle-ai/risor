@@ -243,10 +243,29 @@ fn innermost(toks: &[Token]) -> Option<Tok> {
     st.last().copied().flatten().map(Tok::Punct)
 }
 
+/// Why the repair gives no program (3.3).
+enum NoRepair {
+    /// The repair failed (3.3 items 2 and 3): completion gives the fallback
+    /// (3.5 item 1), hover nothing.
+    Failed,
+    /// The repaired program has a chain of more than 256 links
+    /// (`01-language.md` 13.3): it is not a program, and completion and
+    /// hover give their empty result, with no fallback.
+    Chain,
+}
+
 /// The repair (3.3): tokens inserted at the end until the program is
 /// complete. *post* is the closers of the interpolations the cut left open,
 /// from `lex_before`, and nothing else.
-fn repair(src: &Source, pre: &[Token], post: &[Token], at: usize) -> Option<Ast> {
+fn repair(src: &Source, pre: &[Token], post: &[Token], at: usize) -> Result<Ast, NoRepair> {
+    let a = repair_tree(src, pre, post, at).ok_or(NoRepair::Failed)?;
+    if crate::syntax::chains::too_long(&a, &[a.root]).is_some() {
+        return Err(NoRepair::Chain);
+    }
+    Ok(a)
+}
+
+fn repair_tree(src: &Source, pre: &[Token], post: &[Token], at: usize) -> Option<Ast> {
     debug_assert!(post.iter().all(|t| matches!(t.tok, Tok::TmplTail(_))));
     let limit = pre.len();
     let mut ins: Vec<Token> = Vec::new();
@@ -976,6 +995,7 @@ pub(crate) fn complete(
     // `05-types.md` 20.8 item 6: completion never fails. Past the check
     // deadline it gives its empty result: no items, at the position.
     let clock = crate::check::clock::start(env.data().limits.check_deadline, None);
+    let _unions = crate::check::ty::scope();
     let out =
         (!crate::check::clock::read()).then(|| complete_timed(env, text, expected, offset, opts));
     // A stop that came while the result was made, or after the last test,
@@ -1043,7 +1063,7 @@ fn complete_timed(
             hole.span = hole_span;
             hole.diag = hole_span;
             toks.push(hole);
-            let Some(ast) = repair(&cut_src, &toks, &post, offset) else {
+            let Ok(ast) = repair(&cut_src, &toks, &post, offset) else {
                 return empty(sspan);
             };
             let parsed = Expr {
@@ -1072,11 +1092,17 @@ fn complete_timed(
             hole.span = pspan;
             hole.diag = pspan;
             toks.push(hole);
-            let Some(ast) = repair(&cut_src, &toks, &post, offset) else {
-                return RawCompletion {
-                    span: pspan,
-                    items: filter(fallback(&pre), &prefix),
-                };
+            let ast = match repair(&cut_src, &toks, &post, offset) {
+                Ok(ast) => ast,
+                // 3.3: a repaired program with a chain too long gives the
+                // empty result, not the fallback.
+                Err(NoRepair::Chain) => return empty(pspan),
+                Err(NoRepair::Failed) => {
+                    return RawCompletion {
+                        span: pspan,
+                        items: filter(fallback(&pre), &prefix),
+                    }
+                }
             };
             let parsed = Expr {
                 source: cut_src.clone(),
@@ -1380,6 +1406,7 @@ pub(crate) fn hover(
     // `05-types.md` 20.8 item 6: hover never fails. Past the check deadline
     // it gives its empty result, no hover.
     let clock = crate::check::clock::start(env.data().limits.check_deadline, None);
+    let _unions = crate::check::ty::scope();
     if crate::check::clock::read() {
         return None;
     }
@@ -1432,7 +1459,7 @@ fn hover_timed(
                 return None;
             };
             let cut_src = Source::raw(&ch[..cut].iter().collect::<String>());
-            let ast = repair(&cut_src, &pre, &post, cut)?;
+            let ast = repair(&cut_src, &pre, &post, cut).ok()?;
             // F16 7.3 item 5 (R243): a type line whose type the repair
             // supplied, whole or in part, declares nothing, so its name has
             // no hover. The cut is at the end of the word, so when the word

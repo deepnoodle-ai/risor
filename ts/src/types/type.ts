@@ -1011,11 +1011,148 @@ export class LitSet implements ReadonlySet<string> {
   }
 }
 
+/** The strings taken out of one base set by LitMinus sets, each once, in the order they were taken. */
+class GoneLine {
+  readonly items: string[] = [];
+  readonly index = new Map<string, number>();
+  /** sizes[i]: the size of the first i items as a literal set (05 20.7). */
+  readonly sizes: number[] = [0];
+
+  push(x: string): void {
+    this.index.set(x, this.items.length);
+    this.items.push(x);
+    this.sizes.push(this.sizes[this.sizes.length - 1] + 1 + textSize(x));
+  }
+}
+
+/** Below this many strings, a literal set less some strings is a set of its own: a copy costs little. */
+const MINUS_MIN = 64;
+
+/**
+ * A literal set less some of its strings, sharing the strings of the set it
+ * was made from: its base, less the first `count` strings of a GoneLine. A
+ * set never changes; a `without` that takes strings out of the newest set of
+ * a line appends to the line in place. So a chain such as `s is "a0" ? 0 : s
+ * is "a1" ? 1 : ...` over a set of n strings holds the sets of its k links in
+ * space n + k, not n × k. Its order is the base's, less the strings taken out:
+ * the order of `new Set([...base].filter(...))`.
+ */
+export class LitMinus implements ReadonlySet<string> {
+  readonly base: ReadonlySet<string>;
+  readonly #gone: GoneLine;
+  readonly #count: number;
+  readonly size: number;
+
+  constructor(base: ReadonlySet<string>, gone: GoneLine, count: number) {
+    this.base = base;
+    this.#gone = gone;
+    this.#count = count;
+    this.size = base.size - count;
+  }
+
+  /** Whether x is one of the strings taken out. */
+  gone(x: string): boolean {
+    const i = this.#gone.index.get(x);
+    return i !== undefined && i < this.#count;
+  }
+
+  /** The number of strings taken out of the base. */
+  get count(): number {
+    return this.#count;
+  }
+
+  has(x: string): boolean {
+    return this.base.has(x) && !this.gone(x);
+  }
+
+  values(): SetIterator<string> {
+    const base = this.base;
+    const self = this;
+    // A string taken out is a turn of the loop that yields nothing: the deadline is tested there (05 20.8). The
+    // line may grow while the loop runs, by a host's code at that test, past this set's count only.
+    return (function* () {
+      for (const x of base) {
+        if (!self.gone(x)) yield x;
+        else tick();
+      }
+    })() as unknown as SetIterator<string>;
+  }
+
+  keys(): SetIterator<string> {
+    return this.values();
+  }
+
+  entries(): SetIterator<[string, string]> {
+    const it = this.values();
+    return (function* (): Generator<[string, string]> {
+      for (const x of it) yield [x, x];
+    })() as unknown as SetIterator<[string, string]>;
+  }
+
+  [Symbol.iterator](): SetIterator<string> {
+    return this.values();
+  }
+
+  forEach(cb: (value: string, value2: string, set: ReadonlySet<string>) => void, thisArg?: unknown): void {
+    for (const x of this.values()) cb.call(thisArg, x, x, this);
+  }
+
+  /** The line when this set is its newest: a `without` may append to it. */
+  tip(): GoneLine | null {
+    return this.#count === this.#gone.items.length ? this.#gone : null;
+  }
+
+  /** The strings taken out, in order. */
+  goneItems(): readonly string[] {
+    return this.#gone.items.slice(0, this.#count);
+  }
+
+  /** Its size as a literal set (05 20.7): the base's, less that of the strings taken out. */
+  typeSize(): number {
+    return litSetSize(this.base) - this.#gone.sizes[this.#count];
+  }
+}
+
+/**
+ * The literal set s less the strings of `out`, each of which s has, given in
+ * no particular order and each once. The order of what is left is s's. A
+ * large set is a LitMinus that shares s's strings; a small one, or one that
+ * loses most of its strings, a Set of its own.
+ */
+function litWithout(s: ReadonlySet<string>, out: readonly string[]): ReadonlySet<string> {
+  if (out.length === 0) return s;
+  // A LitMinus has no more strings taken out than left, so a loop over it costs at most twice its size.
+  const taken = s instanceof LitMinus ? s.count : 0;
+  if (s.size < MINUS_MIN || out.length * 2 > s.size || taken + out.length > s.size - out.length) {
+    const gone = new Set(out);
+    ticks(s.size);
+    const left: string[] = [];
+    for (const x of s) if (!gone.has(x)) left.push(x);
+    return new Set(left);
+  }
+  // A test of the check deadline can run a host's code (a signal's getter), which can append to the line s shares:
+  // so no test stands between the read of the tip below and the appends.
+  if (s instanceof LitMinus) {
+    // The test stands for the copy below, when there is one.
+    ticks(taken);
+    let line = s.tip();
+    if (line === null) {
+      line = new GoneLine();
+      for (const x of s.goneItems()) line.push(x);
+    }
+    for (const x of out) line.push(x);
+    return new LitMinus(s.base, line, line.items.length);
+  }
+  const line = new GoneLine();
+  for (const x of out) line.push(x);
+  return new LitMinus(s, line, out.length);
+}
+
 const litSizeMemo = new WeakMap<ReadonlySet<string>, number>();
 
 /** The size of a literal set (05 20.7): for each string, 1 plus the size of the string (02 4). */
 export function litSetSize(s: ReadonlySet<string>): number {
-  if (s instanceof LitSet || s instanceof TagSet) return s.typeSize();
+  if (s instanceof LitSet || s instanceof TagSet || s instanceof LitMinus) return s.typeSize();
   let n = litSizeMemo.get(s);
   if (n !== undefined) return n;
   n = s.size;
@@ -1483,7 +1620,7 @@ function fits0(s: Alts, t: Alts): Fit {
     // f05 4.2: each variant of S fits some variant of T; it uses any only when it fits none without.
     const tv = variantsOf(t);
     const sv0 = variantsOf(s);
-    const owners = t.union !== undefined && sv0.length > 2 && tv.length > 2 ? tagOwners(t.union) : null;
+    const owners = t.union !== undefined && sv0.length > 2 && tv.length > 2 ? ownersOf(t.union) : null;
     for (const sv of sv0) {
       let best: Fit = 0;
       const cands = owners === null ? tv : (tagCandidates(sv, t.union!.tag, owners) ?? tv);
@@ -1803,6 +1940,17 @@ export function withNull(t: Type): Type {
   return m;
 }
 
+/** Whether two literal sets share a string: the smaller is walked. */
+function litsMeet(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
+  const small = a.size <= b.size ? a : b;
+  const big = small === a ? b : a;
+  for (const x of small) {
+    tick();
+    if (big.has(x)) return true;
+  }
+  return false;
+}
+
 export function overlap(a0: Type, b0: Type): boolean {
   const a = unfold(a0);
   const b = unfold(b0);
@@ -1813,10 +1961,7 @@ export function overlap(a0: Type, b0: Type): boolean {
   if (a.num && b.num) return true;
   if (a.str && b.str) {
     if (a.str === "string" || b.str === "string") return true;
-    for (const x of a.str) {
-      tick();
-      if ((b.str as ReadonlySet<string>).has(x)) return true;
-    }
+    if (litsMeet(a.str, b.str as ReadonlySet<string>)) return true;
   }
   if (a.list && b.list) return true;
   if (a.map && b.map) return true;
@@ -1916,6 +2061,50 @@ function depth0(t: Alts, limit: number): number {
     d = Math.max(d, 1 + m);
   }
   return d;
+}
+
+/** The most variants of one tagged union (f05 2.6 item 3). */
+export const VARIANT_LIMIT = 256;
+
+const variantsOverMemo = new WeakMap<object, boolean>();
+
+/**
+ * Whether a tagged union in t, at any depth, has more than 256 variants
+ * (f05 2.6 item 3). Each union is counted alone. A reference is not followed:
+ * its definition is tested where it is declared. Tested after the depth, so
+ * the walk is at most 65 levels deep.
+ */
+export function variantsOver(t: Type): boolean {
+  if (isAny(t) || (t.list === undefined && t.map === undefined)) return false;
+  const m = variantsOverMemo.get(t);
+  if (m !== undefined) return m;
+  let out = false;
+  if (t.list !== undefined) out = variantsOver(t.list);
+  if (!out && t.union !== undefined) {
+    out = t.union.variants.length > VARIANT_LIMIT;
+    for (const v of t.union.variants) {
+      if (out) break;
+      tick();
+      out = recVariantsOver(v);
+    }
+  } else if (!out && t.map !== undefined) out = recVariantsOver(t.map);
+  variantsOverMemo.set(t, out);
+  return out;
+}
+
+function recVariantsOver(r: Rec): boolean {
+  const m = variantsOverMemo.get(r);
+  if (m !== undefined) return m;
+  let out = variantsOver(r.rest);
+  if (!out) for (const f of r.fields.values()) {
+    tick();
+    if (variantsOver(f.type)) {
+      out = true;
+      break;
+    }
+  }
+  variantsOverMemo.set(r, out);
+  return out;
 }
 
 /** The join of a record's field types and its rest. */
@@ -2669,20 +2858,54 @@ function disjoint0(a: Alts, b: Alts): boolean {
   if (a.opaque && b.opaque && [...a.opaque].some((n) => b.opaque!.has(n))) return false;
   if (a.str && b.str) {
     if (a.str === "string" || b.str === "string") return false;
-    const bs = b.str;
-    ticks(a.str.size);
-    if ([...a.str].some((x) => bs.has(x))) return false;
+    if (litsMeet(a.str, b.str)) return false;
   }
   if (a.list && b.list) return false;
   // f05 4.5: unless every variant of A is disjoint from every variant of B.
-  if (a.map && b.map) {
-    const bv = variantsOf(b);
-    if (!variantsOf(a).every((x) => bv.every((y) => {
-      tick();
-      return recordsDisjoint(x, y);
-    }))) return false;
-  }
+  if (a.map && b.map && !mapsDisjoint(a, b)) return false;
   return true;
+}
+
+/**
+ * Whether every variant of A is disjoint from every variant of B, with no
+ * reference in either. When A is a union of three variants or more, a variant
+ * y of B is tested only against the variants that own a string of the type of
+ * A's tag in y: each other variant x requires the tag with a literal set that
+ * shares no string with it, so the two are disjoint at the tag (recordsDisjoint
+ * finds a pair disjoint when the types of one key required in either are). So
+ * with B's variants and A's union the other way round.
+ */
+function mapsDisjoint(a: Alts, b: Alts): boolean {
+  const av = variantsOf(a);
+  const bv = variantsOf(b);
+  const ao = a.union !== undefined && av.length > 2 ? ownersOf(a.union) : null;
+  const bo = ao === null && b.union !== undefined && bv.length > 2 ? ownersOf(b.union) : null;
+  if (ao !== null || bo !== null) {
+    const [us, others, owners, tag] = ao !== null ? [av, bv, ao, a.union!.tag] : [bv, av, bo!, b.union!.tag];
+    for (const y of others) {
+      tick();
+      const tt = keyType(y, tag);
+      // x and y in the order of disjoint(A, B).
+      const apart = (x: Rec) => (ao !== null ? recordsDisjoint(x, y) : recordsDisjoint(y, x));
+      if (isAny(tt) || tt.str === "string" || (tt.str !== undefined && tt.str.size > us.length)) {
+        for (const x of us) {
+          tick();
+          if (!apart(x)) return false;
+        }
+        continue;
+      }
+      if (tt.str !== undefined) for (const x of tt.str) {
+        tick();
+        const v = owners.get(x);
+        if (v !== undefined && !apart(v)) return false;
+      }
+    }
+    return true;
+  }
+  return av.every((x) => bv.every((y) => {
+    tick();
+    return recordsDisjoint(x, y);
+  }));
 }
 
 /**
@@ -2758,9 +2981,7 @@ function* altsDisjointG(c: Comp, a: Alts, b: Alts): G<boolean> {
   if (a.num && b.num) return false;
   if (a.str && b.str) {
     if (a.str === "string" || b.str === "string") return false;
-    const bs = b.str;
-    ticks(a.str.size);
-    if ([...a.str].some((x) => bs.has(x))) return false;
+    if (litsMeet(a.str, b.str)) return false;
   }
   if (a.list && b.list) return false;
   if (a.map && b.map) {
@@ -2820,9 +3041,17 @@ export function without(x0: Type, t: Type, facts = false): Type {
     } else if (keep1({ str: x.str })) {
       const u = unfold(t);
       const ts = !isAny(u) && u.str !== undefined && u.str !== "string" ? u.str : null;
-      ticks(x.str.size);
-      const left = ts === null ? [...x.str] : [...x.str].filter((v) => !ts.has(v));
-      if (left.length > 0) out.str = new Set(left);
+      // The strings of x that T's set holds, found by a walk of the smaller set; what is left shares x's strings.
+      const xs = x.str;
+      const gone: string[] = [];
+      if (ts !== null) {
+        const small = ts.size <= xs.size ? ts : xs;
+        const big = small === ts ? xs : ts;
+        ticks(small.size);
+        for (const v of small) if (big.has(v)) gone.push(v);
+      }
+      const left = litWithout(xs, gone);
+      if (left.size > 0) out.str = left;
     }
   }
   if (x.list && keep1({ list: x.list })) out.list = x.list;
@@ -2922,6 +3151,37 @@ function tagOwners(u: Union): ReadonlyMap<string, Rec> | null {
   return out;
 }
 
+/** The variant of each tag string of a union, as tagOwners gives them. */
+interface Owners {
+  get(x: string): Rec | undefined;
+}
+
+const takenOwners = new WeakMap<Taken, Owners>();
+
+/**
+ * The owners of a union's tag strings: read from its Taken when it has one,
+ * with no work that grows with its variants; else tagOwners. A union of a
+ * Simple's root requires its tag with a literal set in each variant, and no
+ * string is in two of them.
+ */
+function ownersOf(u: Union): Owners | null {
+  const t = takenMemo.get(u);
+  if (t === undefined || t === null) return tagOwners(u);
+  let o = takenOwners.get(t);
+  if (o === undefined) {
+    const owner = t.s.owner;
+    const root = t.s.root.variants;
+    o = {
+      get: (x) => {
+        const i = owner.get(x);
+        return i !== undefined && isTaken(t, i) ? root[i] : undefined;
+      },
+    };
+    takenOwners.set(t, o);
+  }
+  return o;
+}
+
 /**
  * The variants of a union that a record may fit (fitsRec), found by its tag;
  * null when they are not found so. Each variant requires its tag with a
@@ -2929,7 +3189,7 @@ function tagOwners(u: Union): ReadonlyMap<string, Rec> | null {
  * a record whose tag is a literal set S fits only a variant whose set holds
  * all of S, which is the one variant that owns S's strings, if one does.
  */
-function tagCandidates(r: Rec, tag: string, owners: ReadonlyMap<string, Rec>): readonly Rec[] | null {
+function tagCandidates(r: Rec, tag: string, owners: Owners): readonly Rec[] | null {
   const f = r.fields.get(tag);
   if (f === undefined || f.optional) return [];
   const set = litSetOnly(f.type);
@@ -3082,9 +3342,16 @@ function joinRecsFold(recs: readonly Rec[]): Rec {
 }
 
 /** A type whose only alternative is a map alternative of these variants, or null when two or more form no union. */
+const recAlt = new WeakMap<Rec, Alts>();
+
 export function mapAlt(recs: readonly Rec[]): Alts | null {
   if (recs.length === 0) return NEVER;
-  if (recs.length === 1) return { map: recs[0] };
+  if (recs.length === 1) {
+    // One object for each record: what is kept of a type by the object (the Unites of a chain of tests) is found again.
+    let m = recAlt.get(recs[0]);
+    if (m === undefined) recAlt.set(recs[0], (m = { map: recs[0] }));
+    return m;
+  }
   const tag = findTag(recs);
   if (tag === null) return null;
   const u: Union = { variants: [...recs], tag };
@@ -3105,15 +3372,27 @@ export function tagSetOf(v: Rec, tag: string): ReadonlySet<string> {
 
 /**
  * A tagged union whose unions of fewer variants share its parts. Each variant
- * has no reference and no fill, its rest is never, and its tag is a literal
- * set of one string or more; each other key is in every variant, with one
- * scalar type and one optional flag, or in one variant only. Then flat(U) of
- * two or more of its variants is known key by key, whatever their order (f05
- * 2.3): the tag's type is the literal set of their tag strings; a key of
- * every variant has its field in flat(root), as the Join of equal scalar
- * types is that type; a key of one variant has its field in flat(root) when
- * that variant is taken, the field of that variant made optional; the rest is
- * never; and the flat is closable when a variant taken is (f01 3.6 item 8).
+ * has no reference, no fill and no description, no record marked closable
+ * inside a field, its rest is never, and its tag is a literal set of one string
+ * or more. Each other key is in every variant with one scalar type and one
+ * optional flag (shared), in one variant only (owned), or in two or more
+ * variants with fields of a few types (mixed). Then flat(U) of two or more of
+ * its variants is known key by key, whatever their order (f05 2.3): the tag's
+ * type is the literal set of their tag strings; a shared key has its field in
+ * flat(root), as the Join of equal scalar types is that type; an owned key has
+ * its field in flat(root) when that variant is taken, the field of that
+ * variant made optional; a mixed key is optional when a variant taken lacks it
+ * or has it optional, and its type is the Join of the types it has in the
+ * variants taken; the rest is never; and the flat is closable when a variant
+ * taken is (f01 3.6 item 8).
+ *
+ * The fields of a mixed key are held in groups, one for each type by
+ * structure (typeEqual) and optional flag. The fold of flat(U) joins a key's
+ * types in the order of the variants; Join is commutative, associative and
+ * gives a type the same by structure when it joins two types the same by
+ * structure (05 4.1), so the Join of one type of each group present, in the
+ * groups' order, is the fold's type by structure. `test/unions.test.ts`
+ * compares the two on random unions.
  */
 interface Simple {
   readonly root: Union;
@@ -3129,18 +3408,44 @@ interface Simple {
   readonly strSize: Float64Array;
   readonly closable: Uint8Array;
   readonly size: Float64Array;
+  /** The mixed keys, and the number of each. */
+  readonly mixed: readonly Mixed[];
+  readonly mixedIndex: ReadonlyMap<string, number>;
+  /** By variant: the groups it is in, one for each mixed key it has, as numbers over all mixed keys. */
+  readonly groupsOf: readonly Int32Array[];
+  /** The number of groups over all mixed keys, and the mixed key of each. */
+  readonly groups: number;
+  readonly groupKey: Int32Array;
 }
+
+/** A mixed key of a Simple: its groups, numbered from `first` over all mixed keys, in the order of their first variants. */
+interface Mixed {
+  readonly first: number;
+  /** By group: a type of the group and its optional flag. */
+  readonly types: readonly Type[];
+  readonly optional: readonly boolean[];
+  /** The fields made so far, by the groups present and whether optional (mixedField). */
+  readonly made: Map<number, Field>;
+}
+
+/** The most groups of one mixed key: the groups present are held as the bits of a number. */
+const GROUP_MAX = 30;
 
 /** The variants of a Simple's root that a union of them has, as bits, with its counts. */
 interface Taken {
   readonly s: Simple;
   readonly bits: Uint32Array;
+  /** The number of variants taken. */
+  readonly n: number;
   readonly strs: number;
   readonly strSize: number;
   readonly fields: number;
   readonly closables: number;
   /** The sum of the sizes of the variants (05 20.7), not saturated. */
   readonly size: number;
+  /** By group: the variants taken in it; by mixed key: the variants taken that have it. Null with no mixed key. */
+  readonly counts: Int32Array | null;
+  readonly keyCounts: Int32Array | null;
 }
 
 const takenMemo = new WeakMap<Union, Taken | null>();
@@ -3162,6 +3467,54 @@ function sameScalar(a: Type, b: Type): boolean {
   if (ao !== (b.opaque?.size ?? 0)) return false;
   if (ao > 0) for (const x of a.opaque!) if (!b.opaque!.has(x)) return false;
   return true;
+}
+
+const closableMemo = new WeakMap<object, boolean>();
+
+/** Whether a record marked closable stands anywhere in a type with no reference. */
+function hasClosable(t: Type): boolean {
+  if (isAny(t) || (t.list === undefined && t.map === undefined)) return false;
+  const m = closableMemo.get(t);
+  if (m !== undefined) return m;
+  let out = t.list !== undefined && hasClosable(t.list);
+  for (const r of out ? [] : variantsOf(t)) {
+    tick();
+    if (r.closable === true || hasClosable(r.rest)) out = true;
+    else for (const f of r.fields.values()) {
+      tick();
+      if (hasClosable(f.type)) {
+        out = true;
+        break;
+      }
+    }
+    if (out) break;
+  }
+  closableMemo.set(t, out);
+  return out;
+}
+
+const fillMemo = new WeakMap<object, boolean>();
+
+/** Whether a field that carries a fill (f01 4.4) stands anywhere in a type with no reference. */
+function hasFill(t: Type): boolean {
+  if (isAny(t) || (t.list === undefined && t.map === undefined)) return false;
+  const m = fillMemo.get(t);
+  if (m !== undefined) return m;
+  let out = t.list !== undefined && hasFill(t.list);
+  for (const r of out ? [] : variantsOf(t)) {
+    tick();
+    if (hasFill(r.rest)) out = true;
+    else for (const f of r.fields.values()) {
+      tick();
+      if (f.fill !== undefined || hasFill(f.type)) {
+        out = true;
+        break;
+      }
+    }
+    if (out) break;
+  }
+  fillMemo.set(t, out);
+  return out;
 }
 
 /** The Taken of a union, as the root of a Simple when it is one; null when it is none. */
@@ -3225,6 +3578,7 @@ function simpleRoot(u: Union): Taken | null {
     sum += size[i];
   }
   const keyOwner = new Map<string, number>();
+  const mixedKeys: string[] = [];
   let shared = 1;
   for (const [k, c] of keys) {
     tick();
@@ -3232,20 +3586,89 @@ function simpleRoot(u: Union): Taken | null {
       keyOwner.set(k, c.first);
       own[c.first]++;
     } else if (c.n === n && c.same) shared++;
-    else return null;
+    else mixedKeys.push(k);
   }
   // The flat's fields are fields of a Join: no description, no fill.
-  if (flat.fields.size !== shared + keyOwner.size) return null;
+  if (flat.fields.size !== shared + keyOwner.size + mixedKeys.length) return null;
   for (const f of flat.fields.values()) {
     tick();
     if (f.desc !== undefined || f.fill !== undefined) return null;
   }
-  const s: Simple = { root: u, flat, owner, keyOwner, early, own, strs, strSize, closable, size };
+  // The groups of each mixed key: the variants that have it, by the structure of the field's type and its flag.
+  const mixed: Mixed[] = [];
+  const mixedIndex = new Map<string, number>();
+  const lists: number[][] = vs.map(() => []);
+  const groupSize: number[] = [];
+  let groups = 0;
+  for (const k of mixedKeys) {
+    const types: Type[] = [];
+    const optional: boolean[] = [];
+    const byHash = new Map<number, number[]>();
+    for (let i = 0; i < n; i++) {
+      tick();
+      const f = vs[i].fields.get(k);
+      if (f === undefined) continue;
+      // A fill at any depth is left to the plain rule: Equal does not see it, and a Join of the group's first
+      // type in place of its members would lose another member's fill, and with it a field's flag (f01 4.4).
+      if (hasDesc(f.type) || hasClosable(f.type) || hasFill(f.type)) return null;
+      const h = mix(typeHash(f.type), f.optional ? 1 : 0);
+      const same = byHash.get(h);
+      let g = same?.find((j) => optional[j] === f.optional && typeEqual(types[j], f.type));
+      if (g === undefined) {
+        if (types.length === GROUP_MAX) return null;
+        g = types.length;
+        types.push(f.type);
+        optional.push(f.optional);
+        groupSize.push(0);
+        if (same === undefined) byHash.set(h, [g]);
+        else same.push(g);
+      }
+      lists[i].push(groups + g);
+      groupSize[groups + g]++;
+    }
+    mixedIndex.set(k, mixed.length);
+    mixed.push({ first: groups, types, optional, made: new Map() });
+    groups += types.length;
+  }
+  const groupsOf = lists.map((l) => Int32Array.from(l));
+  const groupKey = new Int32Array(groups);
+  for (let m = 0; m < mixed.length; m++) groupKey.fill(m, mixed[m].first, mixed[m].first + mixed[m].types.length);
+  const s: Simple = { root: u, flat, owner, keyOwner, early, own, strs, strSize, closable, size, mixed, mixedIndex, groupsOf, groups, groupKey };
   let all = 0;
   for (let i = 0; i < n; i++) all += strSize[i];
   const bits = new Uint32Array((n + 31) >>> 5);
   for (let i = 0; i < n; i++) bits[i >>> 5] |= 1 << (i & 31);
-  return { s, bits, strs: owner.size, strSize: all, fields: flat.fields.size, closables, size: sum };
+  let counts: Int32Array | null = null;
+  let keyCounts: Int32Array | null = null;
+  if (mixed.length > 0) {
+    counts = Int32Array.from(groupSize);
+    keyCounts = new Int32Array(mixed.length);
+    for (let m = 0; m < mixed.length; m++) for (let g = 0; g < mixed[m].types.length; g++) keyCounts[m] += counts[mixed[m].first + g];
+  }
+  return { s, bits, n, strs: owner.size, strSize: all, fields: flat.fields.size, closables, size: sum, counts, keyCounts };
+}
+
+/** The mixed key numbered m in the flat of a Taken's variants: undefined when no variant taken has it. */
+function mixedField(t: Taken, m: number): Field | undefined {
+  const k = t.keyCounts![m];
+  if (k === 0) return undefined;
+  const mx = t.s.mixed[m];
+  let mask = 0;
+  let optional = k < t.n;
+  for (let g = 0; g < mx.types.length; g++) {
+    if (t.counts![mx.first + g] === 0) continue;
+    mask |= 1 << g;
+    if (mx.optional[g]) optional = true;
+  }
+  const key = mask * 2 + (optional ? 1 : 0);
+  const known = mx.made.get(key);
+  if (known !== undefined) return known;
+  let type: Type | undefined;
+  for (let g = 0; g < mx.types.length; g++) if ((mask & (1 << g)) !== 0) type = type === undefined ? mx.types[g] : join(type, mx.types[g]);
+  // A field made again, by a host's code run at a test of the deadline in the Joins above, is the same by structure.
+  const f: Field = { type: type!, optional };
+  mx.made.set(key, f);
+  return f;
 }
 
 /**
@@ -3257,14 +3680,25 @@ function simpleRoot(u: Union): Taken | null {
 function takeOut(t: Taken, out: readonly number[]): Alts | null {
   const s = t.s;
   const bits = t.bits.slice();
-  let { strs, strSize, fields, closables, size } = t;
+  let { n, strs, strSize, fields, closables, size } = t;
+  const counts = t.counts === null ? null : t.counts.slice();
+  const keyCounts = t.keyCounts === null ? null : t.keyCounts.slice();
+  ticks(s.groups);
   for (const i of out) {
     bits[i >>> 5] &= ~(1 << (i & 31));
+    n--;
     strs -= s.strs[i];
     strSize -= s.strSize[i];
     fields -= s.own[i];
     closables -= s.closable[i];
     size -= s.size[i];
+    if (counts !== null) {
+      ticks(s.groupsOf[i].length);
+      for (const g of s.groupsOf[i]) {
+        counts[g]--;
+        if (--keyCounts![s.groupKey[g]] === 0) fields--;
+      }
+    }
   }
   const root = s.root.variants;
   ticks(root.length);
@@ -3278,7 +3712,7 @@ function takeOut(t: Taken, out: readonly number[]): Alts | null {
   if (vs.length === 0) return NEVER;
   if (vs.length === 1) return { map: vs[0] };
   if (s.early[first] === 1) return null;
-  const nt: Taken = { s, bits, strs, strSize, fields, closables, size };
+  const nt: Taken = { s, bits, n, strs, strSize, fields, closables, size, counts, keyCounts };
   const u: Union = { variants: vs, tag: s.root.tag };
   const tagField: Field = { type: { str: new TagSet(nt) }, optional: false };
   const flat: Rec = { fields: new TakenFields(nt, tagField), rest: s.flat.rest };
@@ -3405,7 +3839,9 @@ class TakenFields implements ReadonlyMap<string, Field> {
     const f = s.flat.fields.get(k);
     if (f === undefined) return undefined;
     const o = s.keyOwner.get(k);
-    return o === undefined || isTaken(this.#t, o) ? f : undefined;
+    if (o !== undefined) return isTaken(this.#t, o) ? f : undefined;
+    const m = s.mixedIndex.get(k);
+    return m === undefined ? f : mixedField(this.#t, m);
   }
 
   has(k: string): boolean {
@@ -3423,7 +3859,17 @@ class TakenFields implements ReadonlyMap<string, Field> {
           continue;
         }
         const o = s.keyOwner.get(k);
-        if (o === undefined || isTaken(t, o)) yield [k, f];
+        if (o !== undefined) {
+          if (isTaken(t, o)) yield [k, f];
+          continue;
+        }
+        const m = s.mixedIndex.get(k);
+        if (m === undefined) {
+          yield [k, f];
+          continue;
+        }
+        const mf = mixedField(t, m);
+        if (mf !== undefined) yield [k, mf];
       }
     })() as unknown as MapIterator<[string, Field]>;
   }
@@ -3461,6 +3907,22 @@ class TakenFields implements ReadonlyMap<string, Field> {
  * flat made by flatOf.
  */
 export function unite(a: Type, b: Type): Type {
+  if (isAny(a) || isAny(b)) return ANY;
+  if (a.refs !== undefined || b.refs !== undefined || hasRefDeep(a) || hasRefDeep(b)) return unite0(a, b);
+  // With no reference, the Unite of two types is kept, as their Join is: a chain of tests made again on another
+  // line Unites the same types and finds each union it made (05 20.7).
+  let m = uniteMemo.get(a);
+  const hit = m?.get(b);
+  if (hit !== undefined) return hit;
+  const out = unite0(a, b);
+  if (m === undefined) uniteMemo.set(a, (m = new WeakMap()));
+  m.set(b, out);
+  return out;
+}
+
+const uniteMemo = new WeakMap<object, WeakMap<object, Type>>();
+
+function unite0(a: Type, b: Type): Type {
   if (isAny(a) || isAny(b)) return ANY;
   let va: Alts = a;
   let vb: Alts = b;

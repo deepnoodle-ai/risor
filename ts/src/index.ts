@@ -66,8 +66,10 @@
 // rules, the checker, the compiler, the analysis, the formatter with its
 // document and its layout, completion and hover each walk such a form in a
 // loop with a stack of its own, and call themselves only where the text opens
-// a level. test/flat.test.ts runs each form of test/fixtures/flat-forms.ts
-// with 10,000 links through each of them.
+// a level. A chain of the tree has at most 256 links (01 13.3): the parse
+// counts them, in a loop too, when the text has parsed (src/syntax/chains.ts).
+// test/flat.test.ts runs each form of test/fixtures/flat-forms.ts through
+// each of these passes: a chain at that limit, and a list with 10,000 items.
 //
 // MEMORY (02 8.5 item 2). On 64-bit V8 (pointer-compressed JS values), the heap
 // memory a run creates as values of the language is bounded by 256 bytes per

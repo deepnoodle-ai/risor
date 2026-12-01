@@ -33,7 +33,7 @@ func Alternatives(t *Type) []*Type {
 	case strAll:
 		out = append(out, String)
 	case strLits:
-		out = append(out, &Type{str: strLits, lits: t.lits})
+		out = append(out, &Type{str: strLits, lit0: t.lit0, less: t.less})
 	}
 	if t.list != nil {
 		out = append(out, List(t.list))
@@ -68,6 +68,9 @@ func UnionOf(ts []*Type) (*Type, error) {
 func Limit(t *Type) error {
 	if Depth(t) > MaxDepth {
 		return fmt.Errorf("the type is deeper than %d", MaxDepth)
+	}
+	if OverVariants(t) {
+		return fmt.Errorf("a union in the type has more than %d variants", MaxVariants)
 	}
 	if Size(t) > MaxSize {
 		return fmt.Errorf("the type is larger than %d", MaxSize)

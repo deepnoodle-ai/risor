@@ -21,7 +21,7 @@ import {
   ANY, BOOL, FLOAT, INT, NEVER, NULL, STRING, alternatives, depth, falsyPart, finiteValues, fits, fromNode, hasNull,
   hasOpaque, isAny, isNever, join, joinAll, kindCount, lit, listOf, merge, mergeInto, nonnull, overlap, record, recordValues, recordValuesWithin,
   truthyPart, withNull, mapOf, opaque, hasAny, typeSize, SIZE_LIMIT, TypeAcc, surelyFits, disjoint, without, printType, unite, hitVariants, allVariants, variantsType, tagSetOf,
-  unfold, PairLimit, refType, pastBound, printCut, PrintKeys,
+  unfold, PairLimit, refType, pastBound, printCut, PrintKeys, VARIANT_LIMIT,
 } from "./type.ts";
 import type { Alts, Field, Fit, Rec, Type, Union } from "./type.ts";
 import { CATALOG } from "../generated/messages.ts";
@@ -165,24 +165,27 @@ class KeySet implements Iterable<string> {
     for (const k of list) {
       tick();
       if ((set !== null ? set.has(k) : fresh !== null && fresh.includes(k)) || this.has(k)) continue;
-      if (fresh === null) fresh = [];
-      fresh.push(k);
+      if (fresh === null) fresh = [k];
+      else fresh.push(k);
       // A long list of new keys is searched by a set from here on.
       if (set !== null) set.add(k);
       else if (fresh.length === SMALL) set = new Set(fresh);
     }
     if (fresh === null) return this;
+    // The sets of a long chain of tests are all kept: each array is made at its length, as a copy is, with no room
+    // to grow (an array that grew by push keeps room for more).
+    if (fresh.length > 1) fresh = fresh.slice();
     // The layers' sizes keep falling by powers of two from the oldest: at most log2(n) + 1 of them, each key
     // copied at most once for each power of two it climbs.
-    const layers: Layer[] = [...this.layers, { keys: fresh, set }];
+    const layers: Layer[] = this.layers.concat([{ keys: fresh, set }]);
     while (layers.length >= 2 && Math.clz32(layers[layers.length - 1].keys.length) <= Math.clz32(layers[layers.length - 2].keys.length)) {
       const b = layers.pop()!;
       const a = layers.pop()!;
-      const ks = [...a.keys, ...b.keys];
+      const ks = a.keys.concat(b.keys);
       ticks(ks.length);
       layers.push({ keys: ks, set: ks.length < SMALL ? null : new Set(ks) });
     }
-    return new KeySet(layers, this.size + fresh.length, this, fresh);
+    return new KeySet(layers.slice(), this.size + fresh.length, this, fresh);
   }
 
   /** The keys of this set that are in b, in this set's order: this set itself when all are. */
@@ -314,6 +317,9 @@ interface Mark {
 
 /** The most code points of lambda text a program checks (05 20.3, "Lambda text"). */
 export const TEXT_LIMIT = 4_194_304;
+
+/** The most entries of one map literal that are a spread or a computed key (05 20.9). */
+export const MERGE_LIMIT = 32;
 
 /** The lambda text of 05 20.3 passed its limit, at a span: the check ends there. */
 class TextLimit extends Error {
@@ -908,10 +914,12 @@ class Checker {
         const other = cb.get(tf.path);
         if (as.length === 1 && other !== undefined && other.length === 1) {
           // f05 5.4 item 1: Unite, not Join. f17 12.5 item 10: a Unite past the bound of pairs, in any of its
-          // computations, gives no conforms fact about the path, as when a side has none.
+          // computations, gives no conforms fact about the path, as when a side has none. f05 5.4 item 4: so
+          // does a Unite whose union has more than 256 variants. Only the union the Unite makes can be over:
+          // the variants it takes are those of A and B, and Join makes no union (f05 2.6 item 5).
           const o = this.factTypes.get(other[0])!;
           const u = pastBound<Type | null>(() => unite(tf.type, o.type), () => null);
-          if (u !== null) out.push(this.typeFact("=", tf.path, u, tf.field || o.field));
+          if (u !== null && (isAny(u) || u.union === undefined || u.union.variants.length <= VARIANT_LIMIT)) out.push(this.typeFact("=", tf.path, u, tf.field || o.field));
         }
         continue;
       }
@@ -930,6 +938,16 @@ class Checker {
     if (this.factTypes.size === 0) return t;
     for (const layer of f.layers) {
       tick();
+      if (layer.keys.length < SMALL) {
+        // A small layer keeps no index and no memo: its keys are read in order, and stepMemo keeps each fact's step.
+        for (const k of layer.keys) {
+          tick();
+          if (!k.startsWith(TYPE_FACT)) continue;
+          const tf = this.factTypes.get(k);
+          if (tf !== undefined && tf.path === path) t = this.applyFact(t, k);
+        }
+        continue;
+      }
       const ks = this.layerFacts(layer).get(path);
       if (ks === undefined) continue;
       if (layer.memoEpoch !== this.factEpoch) {
@@ -973,13 +991,15 @@ class Checker {
     return by;
   }
 
-  /** What one fact of `is` makes of a type, kept by the type and the fact. */
-  private stepMemo = new WeakMap<object, Map<string, Type>>();
+  /** What one fact of `is` makes of a type, kept by the type and the fact: one fact, or a map of several. */
+  private stepMemo = new WeakMap<object, { k: string; t: Type } | Map<string, Type>>();
 
   private applyFact(t0: Type, k: string): Type {
-    let m = this.stepMemo.get(t0);
-    const hit = m?.get(k);
-    if (hit !== undefined) return hit;
+    const m = this.stepMemo.get(t0);
+    if (m instanceof Map) {
+      const hit = m.get(k);
+      if (hit !== undefined) return hit;
+    } else if (m !== undefined && m.k === k) return m.t;
     const tf = this.factTypes.get(k)!;
     let t = t0;
     // f17 12.5 item 10: past the bound of pairs, p does not surely fit T and has the type T; in without, a test
@@ -991,8 +1011,9 @@ class Checker {
       if (t === t0 || this.narrowedByField.has(t) === false) t = { ...t };
       this.narrowedByField.add(t);
     }
-    if (m === undefined) this.stepMemo.set(t0, (m = new Map()));
-    m.set(k, t);
+    if (m === undefined) this.stepMemo.set(t0, { k, t });
+    else if (m instanceof Map) m.set(k, t);
+    else this.stepMemo.set(t0, new Map([[m.k, m.t], [k, t]]));
     return t;
   }
 
@@ -1370,6 +1391,15 @@ class Checker {
   }
 
   private map(e: A.MapLit, f: Facts): Type {
+    // 05 20.9: at most 32 entries that are a spread or a computed key, counted as written before any entry is
+    // checked. Over it, the literal has type never and nothing inside it is checked.
+    let merges = 0;
+    for (const en of e.entries) if (en.kind === "Spread" || en.key.kind === "expr") merges++;
+    ticks(e.entries.length);
+    if (merges > MERGE_LIMIT) {
+      this.say("check-limit", e.span, "merges");
+      return NEVER;
+    }
     let r: Rec = { fields: new Map(), rest: NEVER };
     // The fields of *r* are a map made here, which no other type holds: an entry is written into
     // it. Without this each entry copies the fields before it, and the work is the square of the count.

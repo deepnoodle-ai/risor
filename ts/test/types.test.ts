@@ -150,12 +150,18 @@ describe("05 section 20: the checker's limits", () => {
     assert.ok(!c.ok && c.diagnostics.some((d) => d.code === "check-limit"));
   });
   test("20.6: long flat programs are checked by loops", () => {
-    const n = 10000;
-    assert.deepEqual(codes(Array.from({ length: n }, () => "x").join(" + ")), []);
-    assert.deepEqual(codes("x > 0" + " && x > 0".repeat(n)), []);
-    assert.deepEqual(codes("x > 0 ? 1 : ".repeat(n) + "2"), []);
-    assert.deepEqual(codes("if (x > 0) { 1 } " + "else if (x > 1) { 2 } ".repeat(n) + "else { 3 }"), []);
-    assert.deepEqual(codes(Array.from({ length: n }, (_, i) => `const a${i} = ${i};`).join(" ") + " a0"), []);
+    // A chain has at most 256 links (01 13.3): each kind at the limit, then 40 of them on const lines. An if of
+    // 255 `else if` parts is 256 conditionals.
+    const n = 256;
+    const chains = [
+      Array.from({ length: n + 1 }, () => "x").join(" + "),
+      "x > 0" + " && x > 0".repeat(n),
+      "x > 0 ? 1 : ".repeat(n) + "2",
+      "if (x > 0) { 1 } " + "else if (x > 1) { 2 } ".repeat(n - 1) + "else { 3 }",
+    ];
+    for (const c of chains) assert.deepEqual(codes(c), []);
+    assert.deepEqual(codes(Array.from({ length: 40 }, (_, i) => `const c${i} = ${chains[i % 4]};`).join(" ") + " c0"), []);
+    assert.deepEqual(codes(Array.from({ length: 10000 }, (_, i) => `const a${i} = ${i};`).join(" ") + " a0"), []);
     assert.deepEqual(codes("{a: {a: 1}}" + ".a".repeat(2)), []);
   });
   test("100 levels of nesting are checked without the host's stack", () => {
@@ -275,6 +281,92 @@ describe("a test of the check deadline inside a shared structure (05 20.8)", () 
       assert.deepEqual([...got], want, `the getter's union at read ${k}`);
       assert.equal(got.size, want.length);
       assert.equal(got.has(`z${k}`), false);
+    }
+  });
+
+  test("a literal set less some strings, by a signal's getter in the middle of another, does not leak into it", async () => {
+    const { lit, without, printType } = await import("../src/types/type.ts");
+    const { withCheckBudget } = await import("../src/types/budget.ts");
+    const strs = (from: number, n: number) => Array.from({ length: n }, (_, i) => `s${from + i}`);
+    // a1 is a set of 20,000 strings less 8,000, the newest of its line (src/types/type.ts LitMinus): a without
+    // that takes more out appends to the line in place. A loop over a1 tests the deadline at each string taken out.
+    const a1Of = () => without(without(lit(...strs(0, 20000)), lit(...strs(0, 7999)), false), lit("s7999"), false);
+    const out = lit("s9000", "s9001");
+    const want = printType(without(a1Of(), out, false));
+    const wantA1 = printType(a1Of());
+    for (let k = 1; k <= 24; k++) {
+      const a1 = a1Of();
+      let reads = 0;
+      const signal = {
+        get aborted() {
+          if (++reads === k) without(a1, lit(`s${10000 + k}`), false);
+          return false;
+        },
+      } as unknown as AbortSignal;
+      const got = withCheckBudget(null, signal, () => {
+        const x = without(a1, out, false);
+        return [printType(x), printType(a1)];
+      });
+      assert.deepEqual(got, [want, wantA1], `the getter's without at read ${k}`);
+    }
+  });
+
+  test("a union of variants of several shapes, narrowed by a signal's getter in the middle of another, or stopped", async () => {
+    const { record, lit, listOf, unite, without, variantsOf, variantsType, printType, INT, STRING } = await import("../src/types/type.ts");
+    const { withCheckBudget, CheckStop } = await import("../src/types/budget.ts");
+    const shapes = [INT, STRING, record([["w", { type: INT, optional: false }]]), listOf(INT)];
+    // A union of 256 variants whose key v has four types (a Simple with a mixed key, src/types/type.ts).
+    const uOf = () => {
+      let u: Type = record([["k", { type: lit("a0"), optional: false }], ["v", { type: shapes[0], optional: false }]]);
+      for (let i = 1; i < 256; i++) u = unite(u, record([["k", { type: lit(`a${i}`), optional: false }], ["v", { type: shapes[i % 4], optional: i % 7 === 0 }]]));
+      return u;
+    };
+    const pick = (u: Type, f: (i: number) => boolean) => variantsType(variantsOf(u as never).filter((_, i) => f(i)));
+    const narrow = (u: Type) => {
+      const x = without(u, pick(u, (i) => i % 3 === 0), true);
+      const y = without(x, pick(u, (i) => i % 4 === 1 || i % 4 === 2), true);
+      return [printType(x), printType(y)];
+    };
+    const want = narrow(uOf());
+    // The reads of the signal in a whole narrowing of a new union: a stop at any of them must end it.
+    let total = 0;
+    const counted = uOf();
+    const count = {
+      get aborted() {
+        total++;
+        return false;
+      },
+    } as unknown as AbortSignal;
+    withCheckBudget(null, count, () => narrow(counted));
+    assert.ok(total >= 12, `${total} reads of the signal`);
+    for (let k = 1; k <= 12; k++) {
+      // A getter that narrows the same union another way at the kth read.
+      const u = uOf();
+      let reads = 0;
+      const signal = {
+        get aborted() {
+          if (++reads === k) printType(without(u, pick(u, (i) => i % 5 === 0 || i % 4 === 3), true));
+          return false;
+        },
+      } as unknown as AbortSignal;
+      assert.deepEqual(withCheckBudget(null, signal, () => narrow(u)), want, `the getter's narrowing at read ${k}`);
+      // A stop at the kth read keeps nothing half made: the same narrowing after it gives the same types.
+      const v = uOf();
+      let stops = 0;
+      const stop = {
+        get aborted() {
+          return ++stops >= k;
+        },
+      } as unknown as AbortSignal;
+      let threw = false;
+      try {
+        withCheckBudget(null, stop, () => narrow(v));
+      } catch (e) {
+        assert.ok(e instanceof CheckStop, String(e));
+        threw = true;
+      }
+      assert.ok(threw, `a stop at read ${k} of ${total} ends the narrowing`);
+      assert.deepEqual(narrow(v), want, `stopped at read ${k}`);
     }
   });
 

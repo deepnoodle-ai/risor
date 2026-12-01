@@ -270,8 +270,12 @@ These rows join the table of `01-language.md` 13.1.
    100th `[` is `nesting-exceeded`.
 4. The left operand of `as` or `is` is not inside its level, as for every
    binary operator. So `x as any as any` is flat, and the rule of
-   `01-language.md` 13.2 item 6 holds for it: a chain of 10,000 `as` parses,
-   is checked and runs, and its length costs an implementation no stack.
+   `01-language.md` 13.2 item 6 holds for it: its length costs an
+   implementation no stack. An `As` node is a link of a chain of operators of
+   level 6 (`01-language.md` 13.3): its `x` continues the chain when it is an
+   `As` or a `Binary` of level 6. So `x as any as any ...` may hold 256 of
+   them, with or without parentheses around a left operand, and the `As`
+   that is link 257 is `nesting-exceeded`.
 
 ## 3. Named types
 
@@ -591,7 +595,7 @@ is tested here: the type is resolved in every compile.
 | --- | --- | --- |
 | A `Name` in a program type that is not a type name of the environment | `undefined-name` | The name |
 | Two or more record alternatives in one `PType`, after names are replaced (3.5 step 4) | `untagged-union` | That `PType`, from its first token to its last: the innermost `PType` whose own alternatives, with parentheses removed, hold the records |
-| A program type whose resolved type is deeper than 64 (3.5 step 5), or whose size is over 100,000 (3.5 step 6) | `check-limit` | The program type |
+| A program type whose resolved type is deeper than 64 (3.5 step 5), or whose size is over 100,000 (3.5 step 6). Package F5 adds a union of more than 256 variants (F5 2.6) | `check-limit` | The program type |
 
 1. `05-types.md` 22.2 gains a row: the rules read the names of the opaque
    types and the named types of the environment, and the named types' types.

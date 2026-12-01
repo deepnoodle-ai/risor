@@ -97,6 +97,11 @@ func Map(root any, o Options, rootName string) (t *types.Type, err error) {
 		}
 	}
 	t = types.Close(t)
+	// F5 2.6 item 4: a union over the count is the error of a type over the
+	// size limit (F1 3.10), tested before the size.
+	if types.OverVariants(t) {
+		m.fail("a union in the type has more than %d variants", types.MaxVariants)
+	}
 	if types.Size(t) > types.MaxSize {
 		m.fail("the type is larger than %d", types.MaxSize)
 	}
@@ -122,6 +127,9 @@ func (m *mapper) setDefs() {
 		m.fault(n, f)
 	}
 	for _, n := range ns {
+		if types.OverVariants(n.Def()) {
+			m.fail("a union in the type of %s has more than %d variants", n.Name, types.MaxVariants)
+		}
 		if types.Size(n.Def()) > types.MaxSize {
 			m.fail("the type of %s is larger than %d", n.Name, types.MaxSize)
 		}
@@ -285,6 +293,11 @@ func (m *mapper) schemaAt(s any, root bool) result {
 	}
 	if res.depth > MaxDepth {
 		m.fail("the schema is deeper than %d", MaxDepth)
+	}
+	// F5 2.6 item 4: a union over the count is reported as a type over the
+	// size limit, and tested before it.
+	if types.OverVariants(res.t) {
+		m.fail("a union in the type has more than %d variants", types.MaxVariants)
 	}
 	// 05-types.md 20.7: a type over the size limit is bad-type.
 	// Each part is tested as it is mapped, so no operation on it (Pick,

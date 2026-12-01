@@ -65,8 +65,10 @@ var repairTokens = []Token{
 // there, else the first token of the list that it accepts, and goes on
 // until the program is complete. A ( whose matching ) is not among the
 // tokens before the end begins a parenthesized expression (3.3 item 7).
-// It returns nil when the repair fails.
-func Repair(toks []Token, end int, src []rune) *Program {
+// It returns nil when the repair fails, and long when it fails because the
+// repaired program has a chain of more than 256 links (01-language.md
+// 13.3), for which completion and hover give their empty result.
+func Repair(toks []Token, end int, src []rune) (prog *Program, long bool) {
 	return repair(toks, end, src)
 }
 
@@ -94,15 +96,15 @@ func innermostCloser(toks []Token) (Token, bool) {
 	return Token{Kind: stack[len(stack)-1]}, true
 }
 
-func repair(toks []Token, end int, src []rune) *Program {
+func repair(toks []Token, end int, src []rune) (*Program, bool) {
 	cur := append([]Token(nil), toks...)
 	for iter := 0; iter < 10000; iter++ {
-		prog, at := parseTokens(cur, end, src)
-		if prog != nil {
-			return prog
+		prog, at, long := parseTokens(cur, end, src)
+		if prog != nil || long {
+			return prog, long
 		}
 		if at < end {
-			return nil
+			return nil, false
 		}
 		accepted := false
 		cands := repairTokens
@@ -114,9 +116,11 @@ func repair(toks []Token, end int, src []rune) *Program {
 			c.ErrStart, c.ErrEnd = c.Start, c.End
 			next := make([]Token, 0, len(cur)+1)
 			next = append(append(append(next, cur[:at]...), c), cur[at:]...)
-			p2, at2 := parseTokens(next, end, src)
-			if p2 != nil {
-				return p2
+			// A token after which the text parses is accepted: the
+			// program so repaired is the repair's, or its chain is too long.
+			p2, at2, long := parseTokens(next, end, src)
+			if p2 != nil || long {
+				return p2, long
 			}
 			if at2 > at {
 				cur, accepted = next, true
@@ -124,15 +128,17 @@ func repair(toks []Token, end int, src []rune) *Program {
 			}
 		}
 		if !accepted {
-			return nil
+			return nil, false
 		}
 	}
-	return nil
+	return nil, false
 }
 
 // parseTokens parses a program from tokens. It returns the program, or nil
-// and the index of the token where the parser reported a diagnostic.
-func parseTokens(toks []Token, end int, src []rune) (prog *Program, at int) {
+// and the index of the token where the parser reported a diagnostic, or
+// nil and long when the tokens parse but the tree has a chain of more than
+// 256 links (01-language.md 13.3).
+func parseTokens(toks []Token, end int, src []rune) (prog *Program, at int, long bool) {
 	p := &parser{toks: toks, tok: toks[0], src: src, zone: end + 1}
 	defer func() {
 		if r := recover(); r != nil {
@@ -140,20 +146,24 @@ func parseTokens(toks []Token, end int, src []rune) (prog *Program, at int) {
 			if !ok {
 				panic(r)
 			}
-			prog, at = nil, -1
+			prog, at, long = nil, -1, false
 			if b.err.Code != diag.CodeTextBlockOpen && b.err.Code != diag.CodeTextBlockClose && b.err.Code != diag.CodeTextBlockIndent {
 				at = b.err.at
 			}
 		}
 	}()
 	p.reach()
-	return p.program(), 0
+	prog = p.program()
+	if chainError(prog) != nil { // 01-language.md 13.3: it does not parse
+		return nil, -1, true
+	}
+	return prog, 0, false
 }
 
 // ParseTokens parses a program from the tokens of a whole text, as Parse
 // does, without the targeting of F8. It returns nil when it does not
 // parse.
 func ParseTokens(toks []Token, src []rune) *Program {
-	p, _ := parseTokens(toks, len(toks), src)
+	p, _, _ := parseTokens(toks, len(toks), src)
 	return p
 }

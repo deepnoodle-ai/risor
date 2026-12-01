@@ -146,8 +146,9 @@ fn canon_holds_annotations() {
 /// Long chains that open no level are formatted without deep recursion.
 #[test]
 fn long_chains() {
-    let n = 5_000;
-    let sum = vec!["a"; n].join(" + ");
+    // The longest chains that `01-language.md` 13.3 allows.
+    let n = 256;
+    let sum = vec!["a"; n + 1].join(" + ");
     let f = format(&sum).unwrap();
     assert!(f.starts_with("a +\n  a +\n"));
     let cond = format!("{}0", "a ? 1 : ".repeat(n));
