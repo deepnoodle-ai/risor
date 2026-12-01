@@ -156,7 +156,9 @@ func opWord(op string) string {
 
 func params(ps ...messages.Param) []messages.Param { return ps }
 
-func ty(name string, t *types.Type) messages.Param { return messages.Word(name, t.String()) }
+// ty is a parameter of kind type. The message cuts it at 64 code points, so
+// only the start of a large type is printed (types.CutText).
+func ty(name string, t *types.Type) messages.Param { return messages.Word(name, types.CutText(t)) }
 func word(name, w string) messages.Param           { return messages.Word(name, w) }
 func keyP(k string) messages.Param                 { return messages.Val("key", k) }
 func num(name string, n int) messages.Param        { return messages.Word(name, strconv.Itoa(n)) }
@@ -217,19 +219,6 @@ func (p path) equal(q path) bool {
 	return true
 }
 
-// hasPrefix reports whether q starts with p.
-func (q path) hasPrefix(p path) bool {
-	if p.root != q.root || len(p.keys) > len(q.keys) {
-		return false
-	}
-	for i := range p.keys {
-		if p.keys[i] != q.keys[i] {
-			return false
-		}
-	}
-	return true
-}
-
 // factKind is the kind of a fact: not null (10.4), or the two of package F4
 // 6.4.
 type factKind uint8
@@ -246,9 +235,45 @@ const (
 type fact struct {
 	p    path
 	kind factKind
-	t    *types.Type // for the two facts of F4
+	t    *types.Type // for the two facts of F4; see typ
+	// unite is set, and t nil, for a conforms fact of T(d || e) whose type
+	// is the Unite of two types with no reference (F4 6.4 item 4): made
+	// when a rule first reads it, so a long chain of || that no read
+	// narrows by unites nothing.
+	unite *lazyUnite
 	// field is set for a fact of a test of a field (F5 5.2, 5.3).
 	field bool
+}
+
+// typ is the type of a fact of F4.
+func (f fact) typ() *types.Type {
+	if f.unite != nil {
+		return f.unite.force()
+	}
+	return f.t
+}
+
+// lazyUnite is the Unite of the types of two facts, made once, when first
+// read. Both types have no reference at any depth, so the Unite enters no
+// pair (F17 12.5) and cannot pass its bound: the fact is there whether or
+// not its type is made, and the type is the same whenever it is made.
+type lazyUnite struct {
+	a, b fact
+	t    *types.Type
+}
+
+func (u *lazyUnite) force() *types.Type {
+	if u.t == nil {
+		u.t = types.Unite(u.a.typ(), u.b.typ())
+		u.a, u.b = fact{}, fact{}
+	}
+	return u.t
+}
+
+// plainType reports whether a fact's type has no reference at any depth: a
+// Unite of the type, made later, is the same as one made now.
+func (f fact) plainType() bool {
+	return f.unite != nil || !types.HasDeepRefs(f.t)
 }
 
 func nn(p path) fact { return fact{p: p} }
@@ -256,107 +281,7 @@ func nn(p path) fact { return fact{p: p} }
 // same reports whether two facts are one fact, for the ∩ of 10.5: about one
 // type by F17 12.5 item 10, which makes no computation of pairs.
 func (a fact) same(b fact) bool {
-	return a.kind == b.kind && a.p.equal(b.p) && (a.kind == factNonnull || a.kind == factNull || types.OneFactType(a.t, b.t))
-}
-
-// facts are the facts in force (10.4), in the order of their tests.
-type facts []fact
-
-func (f facts) with(more facts) facts {
-	if len(more) == 0 {
-		return f
-	}
-	out := make(facts, 0, len(f)+len(more))
-	return append(append(out, f...), more...)
-}
-
-// covers reports whether some fact's path starts with p: then p is not
-// null, and every field on the way to it is present.
-func (f facts) covers(p path) bool {
-	for _, q := range f {
-		if q.kind == factNonnull && q.p.hasPrefix(p) {
-			return true
-		}
-	}
-	return false
-}
-
-// apply gives the type of an expression that is the path p, under the
-// facts of F4 6.4, in the order of their tests. A test that passes the
-// bound of pairs ends nothing (F17 12.5 item 10): a type does not surely
-// fit, and in without an alternative or a variant stays.
-func (f facts) apply(t *types.Type, p path) *types.Type {
-	for _, q := range f {
-		if q.kind == factNonnull || q.kind == factNull || !q.p.equal(p) {
-			continue
-		}
-		if q.kind == factConforms {
-			if !types.SurelyFitsFact(t, q.t) {
-				t = q.t
-			}
-		} else {
-			t = types.WithoutType(t, q.t)
-		}
-		if q.field {
-			t = types.MarkTested(t)
-		}
-	}
-	return t
-}
-
-func union(a, b facts) facts { return a.with(b) }
-
-func intersect(a, b facts) facts {
-	var out facts
-	for _, p := range a {
-		for _, q := range b {
-			if p.same(q) {
-				out = append(out, p)
-				break
-			}
-		}
-	}
-	return out
-}
-
-// orFacts is T(d || e): the facts both sides have, and, for a path about
-// which each side has exactly one conforms fact, one fact of their Unite,
-// where the left one stood (F4 6.4 item 4, F5 5.4). A Unite that passes the
-// bound of pairs gives no conforms fact about the path, and ends nothing
-// (F17 12.5 item 10).
-func orFacts(a, b facts) facts {
-	one := func(fs facts, p path) (fact, bool) {
-		var got fact
-		n := 0
-		for _, q := range fs {
-			if q.kind == factConforms && q.p.equal(p) {
-				got = q
-				n++
-			}
-		}
-		return got, n == 1
-	}
-	var out facts
-	for _, p := range a {
-		if p.kind == factConforms {
-			if _, ok := one(a, p.p); ok {
-				if q, ok := one(b, p.p); ok {
-					var u *types.Type
-					if !types.Guard(func() { u = types.Unite(p.t, q.t) }) {
-						out = append(out, fact{p: p.p, kind: factConforms, t: u, field: p.field || q.field}) // F5 5.4
-					}
-					continue
-				}
-			}
-		}
-		for _, q := range b {
-			if p.same(q) {
-				out = append(out, p)
-				break
-			}
-		}
-	}
-	return out
+	return a.kind == b.kind && a.p.equal(b.p) && (a.kind == factNonnull || a.kind == factNull || types.OneFactType(a.typ(), b.typ()))
 }
 
 // lamInfo is where a const-bound lambda was written. once marks a lambda
@@ -372,6 +297,9 @@ type lamInfo struct {
 }
 
 type checker struct {
+	// factSizes are the numbers of distinct members of the host facts, for
+	// someNotNull; made when first read.
+	factSizes []int
 	// inPattern is set while a field of a map pattern with no default is
 	// read (F19 2).
 	inPattern  bool

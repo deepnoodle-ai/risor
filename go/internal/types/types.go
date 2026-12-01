@@ -59,8 +59,9 @@ type Type struct {
 	size, depth int32
 	// deep caches hasDeepRefs: 0 not yet known, 1 no, 2 yes.
 	deep int32
-	// docs caches hasDocs the same way.
+	// docs caches hasDocs the same way, and odd caches oddNames.
 	docs int32
+	odd  int32
 }
 
 // Field is one field of a record.
@@ -468,7 +469,19 @@ func (c *rctx) join(a, b *Type) *Type {
 	if len(a.refs) > 0 || len(b.refs) > 0 {
 		return c.joinRefs(a, b)
 	}
-	return c.joinPlain(a, b)
+	if !memoOK(a, b) {
+		return c.joinPlain(a, b)
+	}
+	k := pairT{a, b}
+	if r, ok := c.joinMemo[k]; ok {
+		return r
+	}
+	r := c.joinPlain(a, b)
+	if c.joinMemo == nil {
+		c.joinMemo = map[pairT]*Type{}
+	}
+	c.joinMemo[k] = r
+	return r
 }
 
 // joinPlain is the Join of Core by kind, for types with no reference at the
@@ -629,6 +642,9 @@ func (f *fitter) fits(s, t *Type) bool {
 		return true
 	}
 	if len(s.refs) == 0 && len(t.refs) == 0 {
+		if memoOK(s, t) {
+			return f.memoPlain(s, t)
+		}
 		return f.plain(s, t)
 	}
 	// F17 12.4: a reference that both sides hold fits at once; otherwise the
@@ -656,6 +672,24 @@ func (f *fitter) fits(s, t *Type) bool {
 	if !ok {
 		f.c.fitFail = append(f.c.fitFail, pairT{s2, t})
 	}
+	return ok
+}
+
+// memoPlain is plain through the memo of the computation: the fit and
+// whether it used any are kept for the pair.
+func (f *fitter) memoPlain(s, t *Type) bool {
+	k := pairT{s, t}
+	if r, ok := f.c.fitMemo[k]; ok {
+		f.used = f.used || r.used
+		return r.ok
+	}
+	sub := &fitter{c: f.c}
+	ok := sub.plain(s, t)
+	if f.c.fitMemo == nil {
+		f.c.fitMemo = map[pairT]fitRes{}
+	}
+	f.c.fitMemo[k] = fitRes{ok, sub.used}
+	f.used = f.used || sub.used
 	return ok
 }
 
@@ -831,6 +865,49 @@ func SetField(r *Record, k string, t *Type) *Record {
 	return &Record{Fields: fs, Rest: r.Rest}
 }
 
+// SetFields sets each field of set in turn, required, at its type and with
+// its description, in time n log n: the record r with the fields of set
+// over its own, the last of set for each key. A map literal's fields are set
+// this way, so the record is not copied and sorted once for each field. A
+// field of set made by SetField's caller has no description, so a run of
+// SetField calls is one SetFields; so is a run of Merge calls whose right
+// operands are exact records with required fields only, given their fields.
+func SetFields(r *Record, set []Field) *Record {
+	last := make(map[string]int, len(set))
+	for i, f := range set {
+		last[f.Key] = i
+	}
+	fs := make([]Field, 0, len(r.Fields)+len(last))
+	for _, f := range r.Fields {
+		if _, ok := last[f.Key]; !ok {
+			fs = append(fs, f)
+		}
+	}
+	for i, f := range set {
+		if last[f.Key] == i {
+			fs = append(fs, Field{Key: f.Key, Type: f.Type, Doc: f.Doc})
+		}
+	}
+	sort.Slice(fs, func(i, j int) bool { return fs[i].Key < fs[j].Key })
+	return &Record{Fields: fs, Rest: r.Rest}
+}
+
+// SetsFields reports whether Merge(r, t) for a map of record type t is
+// SetFields with t's fields: t's record is exact and its fields are all
+// required, so each is set over r's and r's rest is kept.
+func SetsFields(t *Type) bool {
+	m := t.u()
+	if m.any || m.rec == nil || !m.rec.Rest.IsNever() {
+		return false
+	}
+	for _, f := range m.rec.Fields {
+		if f.Optional {
+			return false
+		}
+	}
+	return true
+}
+
 // Without returns the record without the fields of the given keys.
 func Without(r *Record, keys map[string]bool) *Record {
 	var fs []Field
@@ -959,18 +1036,47 @@ func Overlap(a, b *Type) bool {
 }
 
 // HasOpaque is has-opaque(t) of 4.5. A definition is looked at once.
-func HasOpaque(t *Type) bool { return hasOpaque(t, visited{}) }
+func HasOpaque(t *Type) bool { return hasOpaque(t, &walkSeen{names: visited{}}) }
 
-func hasOpaque(t *Type, seen visited) bool {
+// walkSeen is what a walk that looks for a part has looked at: the names
+// whose definitions it entered, and the lists and records it walked to the
+// end. A part met again is not walked again: it held nothing the first time,
+// or the walk would have stopped. So a part shared at many places is walked
+// once.
+type walkSeen struct {
+	names visited
+	types map[*Type]bool
+}
+
+// enter reports whether t is to be walked: false for a list or a record
+// walked before.
+func (w *walkSeen) enter(t *Type) bool {
+	if t.list == nil && t.rec == nil {
+		return true
+	}
+	if w.types[t] {
+		return false
+	}
+	if w.types == nil {
+		w.types = map[*Type]bool{}
+	}
+	w.types[t] = true
+	return true
+}
+
+func hasOpaque(t *Type, seen *walkSeen) bool {
 	if t.any {
 		return false
 	}
 	if len(t.opaque) > 0 {
 		return true
 	}
+	if !seen.enter(t) {
+		return false
+	}
 	for _, n := range t.refs {
-		if !seen[n] {
-			seen[n] = true
+		if !seen.names[n] {
+			seen.names[n] = true
 			if hasOpaque(n.def, seen) {
 				return true
 			}
@@ -994,15 +1100,18 @@ func hasOpaque(t *Type, seen visited) bool {
 
 // HasAny is has-any(t) of 05-types.md 4.5: t is any, or an element, field or
 // rest type of t has any, at any depth. A definition is looked at once.
-func HasAny(t *Type) bool { return hasAny(t, visited{}) }
+func HasAny(t *Type) bool { return hasAny(t, &walkSeen{names: visited{}}) }
 
-func hasAny(t *Type, seen visited) bool {
+func hasAny(t *Type, seen *walkSeen) bool {
 	if t.any {
 		return true
 	}
+	if !seen.enter(t) {
+		return false
+	}
 	for _, n := range t.refs {
-		if !seen[n] {
-			seen[n] = true
+		if !seen.names[n] {
+			seen.names[n] = true
 			if hasAny(n.def, seen) {
 				return true
 			}
@@ -1230,55 +1339,210 @@ func VarsIn(t *Type, into map[string]bool) {
 
 // String prints a type by 3.9.
 func (t *Type) String() string {
-	if t.any {
-		return "any"
+	w := &textBuf{limit: -1}
+	t.writeText(w)
+	return string(w.b)
+}
+
+// CutLimit is the bytes of printed text that CutText keeps. A message cuts
+// a parameter at 64 code points (03-host.md 3.8.3); any 272 bytes or more
+// of the start of a text hold more than 64 code points and decide the cut
+// as the whole text does, a code point being at most 4 bytes.
+const CutLimit = 512
+
+// CutText is the start of the printed text of t: all of it when it is at
+// most CutLimit bytes, else its first CutLimit bytes, which may end inside
+// a code point. A message's cut of it is the cut of the whole text, and the
+// type is never written out whole, however large its text.
+func CutText(t *Type) string {
+	w := &textBuf{limit: CutLimit}
+	t.writeText(w)
+	return string(w.b)
+}
+
+// textBuf collects printed type text. With a limit of 0 or more it keeps
+// that many bytes at most, and the printer stops once it is full.
+type textBuf struct {
+	b     []byte
+	limit int
+}
+
+func (w *textBuf) full() bool { return w.limit >= 0 && len(w.b) >= w.limit }
+
+func (w *textBuf) str(s string) {
+	if w.full() {
+		return
 	}
-	var parts []string
-	if t.boolean {
-		parts = append(parts, "bool")
+	if w.limit >= 0 && len(w.b)+len(s) > w.limit {
+		s = s[:w.limit-len(w.b)]
+	}
+	w.b = append(w.b, s...)
+}
+
+func (w *textBuf) byte(c byte) {
+	if !w.full() {
+		w.b = append(w.b, c)
+	}
+}
+
+// writeText prints t by 3.9: its parts in order, joined by " | ".
+func (t *Type) writeText(w *textBuf) {
+	if t.any {
+		w.str("any")
+		return
+	}
+	n := 0
+	sep := func() bool {
+		if n > 0 {
+			w.str(" | ")
+		}
+		n++
+		return !w.full()
+	}
+	if t.boolean && sep() {
+		w.str("bool")
 	}
 	switch t.num {
 	case numInt:
-		parts = append(parts, "int")
+		if sep() {
+			w.str("int")
+		}
 	case numFloat:
-		parts = append(parts, "float")
+		if sep() {
+			w.str("float")
+		}
 	}
 	switch t.str {
 	case strAll:
-		parts = append(parts, "string")
+		if sep() {
+			w.str("string")
+		}
 	case strLits:
 		for _, l := range t.lits {
-			parts = append(parts, quote(l))
+			if !sep() {
+				return
+			}
+			quoteTo(w, l)
 		}
 	}
-	if t.list != nil {
-		e := t.list.String()
-		if strings.Contains(topLevel(e), " | ") {
-			e = "(" + e + ")"
+	if t.list != nil && sep() {
+		paren := t.list.listParen()
+		if paren {
+			w.byte('(')
 		}
-		parts = append(parts, e+"[]")
+		t.list.writeText(w)
+		if paren {
+			w.byte(')')
+		}
+		w.str("[]")
 	}
 	switch {
 	case t.uni != nil: // F5 2.4: the variants, by the least string of each tag set
 		for _, v := range t.uni.Variants {
-			parts = append(parts, v.String())
+			if !sep() {
+				return
+			}
+			v.writeText(w)
 		}
 	case t.rec != nil:
-		parts = append(parts, t.rec.String())
+		if sep() {
+			t.rec.writeText(w)
+		}
 	}
-	parts = append(parts, t.opaque...)
+	for _, o := range t.opaque {
+		if sep() {
+			w.str(o)
+		}
+	}
 	// F17 12.7: a reference prints by its name, after the opaque names.
-	for _, n := range t.refs {
-		parts = append(parts, n.Name)
+	for _, r := range t.refs {
+		if sep() {
+			w.str(r.Name)
+		}
 	}
-	parts = append(parts, t.vars...)
-	if t.null {
-		parts = append(parts, "null")
+	for _, v := range t.vars {
+		if sep() {
+			w.str(v)
+		}
 	}
-	if len(parts) == 0 {
-		return "never"
+	if t.null && sep() {
+		w.str("null")
 	}
-	return strings.Join(parts, " | ")
+	if n == 0 {
+		w.str("never")
+	}
+}
+
+// listParen reports whether t, printed as a list's element, is put in
+// parentheses: when its text has " | " outside brackets and strings. When
+// every name printed in t is a plain word, as the rules for names make it
+// (03-host.md 3.3.3 item 4, type text), that is when t has two parts or
+// more, each part's own text having brackets that match; otherwise the text
+// itself is looked at.
+func (t *Type) listParen() bool {
+	if oddNames(t) {
+		return strings.Contains(topLevel(t.String()), " | ")
+	}
+	if t.any {
+		return false
+	}
+	k := len(t.opaque) + len(t.refs) + len(t.vars)
+	for _, b := range []bool{t.null, t.boolean, t.num != numNone, t.str == strAll, t.list != nil, t.rec != nil && t.uni == nil} {
+		if b {
+			k++
+		}
+	}
+	if t.str == strLits {
+		k += len(t.lits)
+	}
+	if t.uni != nil {
+		k += len(t.uni.Variants)
+	}
+	return k >= 2
+}
+
+// oddNames reports whether a name printed bare in t, at any depth, has a
+// character that topLevel reads: a quote, a bracket, a bar, a backslash or
+// a space. It is cached, as hasDeepRefs is.
+func oddNames(t *Type) bool {
+	switch atomic.LoadInt32(&t.odd) {
+	case 1:
+		return false
+	case 2:
+		return true
+	}
+	odd := func(s string) bool { return strings.ContainsAny(s, "\"(){}<>[]|\\ ") }
+	has := false
+	for _, s := range t.opaque {
+		has = has || odd(s)
+	}
+	for _, s := range t.vars {
+		has = has || odd(s)
+	}
+	for _, r := range t.refs {
+		has = has || odd(r.Name)
+	}
+	if !has && t.list != nil {
+		has = oddNames(t.list)
+	}
+	recs := ownVariants(t)
+	if t.rec != nil {
+		recs = append(recs[:len(recs):len(recs)], t.rec)
+	}
+	for _, r := range recs {
+		for _, f := range r.Fields {
+			has = has || oddNames(f.Type)
+		}
+		if r.Rest != nil {
+			has = has || oddNames(r.Rest)
+		}
+	}
+	v := int32(1)
+	if has {
+		v = 2
+	}
+	atomic.StoreInt32(&t.odd, v)
+	return has
 }
 
 // topLevel blanks out the bracketed parts of printed text, so that a " | "
@@ -1323,30 +1587,49 @@ func topLevel(s string) string {
 
 // String prints a record by 3.9.
 func (r *Record) String() string {
+	w := &textBuf{limit: -1}
+	r.writeText(w)
+	return string(w.b)
+}
+
+func (r *Record) writeText(w *textBuf) {
 	if len(r.Fields) == 0 {
 		if r.Rest.IsNever() {
-			return "{}"
+			w.str("{}")
+			return
 		}
-		return "map<" + r.Rest.String() + ">"
+		w.str("map<")
+		r.Rest.writeText(w)
+		w.byte('>')
+		return
 	}
-	var parts []string
-	for _, f := range r.Fields {
-		k := f.Key
-		if !isWord(k) {
-			k = quote(k)
+	w.byte('{')
+	for i, f := range r.Fields {
+		if w.full() {
+			return
+		}
+		if i > 0 {
+			w.str(", ")
+		}
+		if isWord(f.Key) {
+			w.str(f.Key)
+		} else {
+			quoteTo(w, f.Key)
 		}
 		if f.Optional {
-			k += "?"
+			w.byte('?')
 		}
-		parts = append(parts, k+": "+f.Type.String())
+		w.str(": ")
+		f.Type.writeText(w)
 	}
 	switch {
 	case r.Rest.any:
-		parts = append(parts, "...")
+		w.str(", ...")
 	case !r.Rest.IsNever():
-		parts = append(parts, "..."+r.Rest.String())
+		w.str(", ...")
+		r.Rest.writeText(w)
 	}
-	return "{" + strings.Join(parts, ", ") + "}"
+	w.byte('}')
 }
 
 func isWord(s string) bool {
@@ -1365,38 +1648,46 @@ func isWord(s string) bool {
 
 // quote is the JSON form of a string (01-language.md 12).
 func quote(s string) string {
-	var b strings.Builder
-	b.WriteByte('"')
+	w := &textBuf{limit: -1}
+	quoteTo(w, s)
+	return string(w.b)
+}
+
+// quoteTo writes the JSON form of a string, and stops once w is full.
+func quoteTo(w *textBuf, s string) {
+	w.byte('"')
 	const hex = "0123456789abcdef"
 	for i := 0; i < len(s); i++ {
+		if w.full() {
+			return
+		}
 		c := s[i]
 		switch c {
 		case '"':
-			b.WriteString(`\"`)
+			w.str(`\"`)
 		case '\\':
-			b.WriteString(`\\`)
+			w.str(`\\`)
 		case '\b':
-			b.WriteString(`\b`)
+			w.str(`\b`)
 		case '\f':
-			b.WriteString(`\f`)
+			w.str(`\f`)
 		case '\n':
-			b.WriteString(`\n`)
+			w.str(`\n`)
 		case '\r':
-			b.WriteString(`\r`)
+			w.str(`\r`)
 		case '\t':
-			b.WriteString(`\t`)
+			w.str(`\t`)
 		default:
 			if c < 0x20 {
-				b.WriteString(`\u00`)
-				b.WriteByte(hex[c>>4])
-				b.WriteByte(hex[c&15])
+				w.str(`\u00`)
+				w.byte(hex[c>>4])
+				w.byte(hex[c&15])
 			} else {
-				b.WriteByte(c)
+				w.byte(c)
 			}
 		}
 	}
-	b.WriteByte('"')
-	return b.String()
+	w.byte('"')
 }
 
 // Close makes the rest of each closable record of t never and drops its

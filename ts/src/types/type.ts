@@ -9,7 +9,7 @@
 // deep native stack; a type with no reference anywhere takes the Core path.
 
 import type { TypeNode } from "./typetext.ts";
-import { compareText, jsonString } from "../value/value.ts";
+import { compareText, cpLength, cutText, jsonString, PARAM_LIMIT } from "../value/value.ts";
 
 export interface Field {
   /** The field's type: Join(base, fill) when it carries a fill. */
@@ -553,7 +553,114 @@ function joinStr(a: "string" | ReadonlySet<string> | undefined, b: "string" | Re
   if (a === undefined) return b;
   if (b === undefined) return a;
   if (a === "string" || b === "string") return "string";
-  return new Set([...a, ...b]);
+  return unionLits(a, b);
+}
+
+/** The strings of a literal set held by LitSets: each string once, with its place. */
+class Lineage {
+  readonly items: string[] = [];
+  readonly index = new Map<string, number>();
+  /** The least strings of the first `size` items, as leastLits keeps them: the last asked for. */
+  least: { size: number; items: readonly string[] } | null = null;
+
+  push(x: string): void {
+    if (this.index.has(x)) return;
+    this.index.set(x, this.items.length);
+    this.items.push(x);
+  }
+}
+
+/**
+ * A literal set that shares its strings with the set it was made from. A
+ * set is a prefix of a lineage and never changes; the union that extends the
+ * newest set of a lineage appends to the lineage in place, so a chain such as
+ * `x ?? "a0" ?? "a1" ...` holds the n literal sets of its n nodes in space
+ * and time n, not n² (05 20.7: no work grows with the expansion of a type).
+ * Its order is the order of `new Set([...a, ...b])`.
+ */
+export class LitSet implements ReadonlySet<string> {
+  readonly #line: Lineage;
+  readonly size: number;
+
+  constructor(line: Lineage, size: number) {
+    this.#line = line;
+    this.size = size;
+  }
+
+  has(x: string): boolean {
+    const i = this.#line.index.get(x);
+    return i !== undefined && i < this.size;
+  }
+
+  values(): SetIterator<string> {
+    const items = this.#line.items;
+    const n = this.size;
+    return (function* () {
+      for (let i = 0; i < n; i++) yield items[i];
+    })() as unknown as SetIterator<string>;
+  }
+
+  keys(): SetIterator<string> {
+    return this.values();
+  }
+
+  entries(): SetIterator<[string, string]> {
+    const items = this.#line.items;
+    const n = this.size;
+    return (function* (): Generator<[string, string]> {
+      for (let i = 0; i < n; i++) yield [items[i], items[i]];
+    })() as unknown as SetIterator<[string, string]>;
+  }
+
+  [Symbol.iterator](): SetIterator<string> {
+    return this.values();
+  }
+
+  forEach(cb: (value: string, value2: string, set: ReadonlySet<string>) => void, thisArg?: unknown): void {
+    const items = this.#line.items;
+    for (let i = 0; i < this.size; i++) cb.call(thisArg, items[i], items[i], this);
+  }
+
+  /**
+   * The `keep` least strings of this set in order (leastLits). The lineage
+   * keeps the last answer, and a larger set of it starts from that, so the
+   * sets of a chain printed in turn cost the strings each one adds.
+   */
+  least(keep: number): readonly string[] {
+    const line = this.#line;
+    const c = line.least;
+    const from = c !== null && c.size <= this.size ? c : { size: 0, items: [] };
+    if (from.size === this.size) return from.items;
+    const out = from.items.slice();
+    for (let i = from.size; i < this.size; i++) keepLeast(out, line.items[i], keep);
+    line.least = { size: this.size, items: out };
+    return out;
+  }
+
+  /** The lineage when this set is its newest: a union may append to it. */
+  tip(): Lineage | null {
+    return this.size === this.#line.items.length ? this.#line : null;
+  }
+}
+
+/** The union of two literal sets: the strings of a, then those of b not in a. */
+export function unionLits(a: ReadonlySet<string>, b: ReadonlySet<string>): ReadonlySet<string> {
+  let line = a instanceof LitSet ? a.tip() : null;
+  if (line === null) {
+    // b adds nothing: the set is a's strings, in a's order.
+    let all = true;
+    for (const x of b) if (!a.has(x)) {
+      all = false;
+      break;
+    }
+    if (all) return a;
+    line = new Lineage();
+    for (const x of a) line.push(x);
+  }
+  const before = line.items.length;
+  for (const x of b) line.push(x);
+  if (line.items.length === before && a instanceof LitSet) return a;
+  return new LitSet(line, line.items.length);
 }
 
 function closableJoin(a: Rec, b: Rec, out: Rec): void {
@@ -1114,6 +1221,32 @@ export function merge(r: Rec, m: Rec | AnyType): Rec {
   return { fields, rest: join(r.rest, mm.rest) };
 }
 
+/**
+ * merge(r, m) for a record m with a rest of never, written into `fields`,
+ * the fields of r in a map that no other type holds. It gives the rest of
+ * the result. The fields, their order and their types are merge's: a field
+ * of m is deleted and set again, so it stands after the fields of r that m
+ * does not give. The work is the count of m's fields, so a map literal of
+ * many spreads does not copy its fields at each one.
+ */
+export function mergeInto(fields: Map<string, Field>, rest: Type, mm: Rec): Type {
+  for (const [k, mf] of mm.fields) {
+    let f: Field;
+    if (!mf.optional) {
+      f = { type: mf.type, optional: false };
+      if (mf.desc !== undefined) f.desc = mf.desc;
+    } else {
+      const rf = fields.get(k);
+      const rt = rf !== undefined ? rf.type : rest;
+      f = { type: join(mf.type, rt), optional: !(rf !== undefined && !rf.optional) };
+      if (rf === undefined && isNever(rest) && mf.desc !== undefined) f.desc = mf.desc;
+    }
+    fields.delete(k);
+    fields.set(k, f);
+  }
+  return join(rest, mm.rest);
+}
+
 // ---- Truthy and Falsy (4.4) -----------------------------------------------------
 
 /** f17 12.5 item 8: a definition that Truthy leaves as it is: no null, no "", no never[], no record that can be empty. */
@@ -1142,6 +1275,7 @@ export function truthyPart(t0: Type): Type {
   if (t.num) out.num = t.num;
   if (t.str) {
     if (t.str === "string") out.str = "string";
+    else if (!t.str.has("")) out.str = t.str;
     else {
       const s = new Set([...t.str].filter((x) => x !== ""));
       if (s.size > 0) out.str = s;
@@ -1173,9 +1307,24 @@ export function falsyPart(t0: Type): Type {
 
 // ---- Helpers (4.5) ----------------------------------------------------------------
 
-/** The type without null. f17 12.5 item 8: a reference whose definition has null is unfolded. */
+const nonnullMemo = new WeakMap<object, Type>();
+const withNullMemo = new WeakMap<object, Type>();
+
+/**
+ * The type without null. f17 12.5 item 8: a reference whose definition has
+ * null is unfolded. Kept for a type with no reference among its
+ * alternatives, so that a type read twice is one object (a narrowed read is
+ * kept by the object it starts from).
+ */
 export function nonnull(t0: Type): Type {
   if (isAny(t0)) return t0;
+  if (t0.refs !== undefined) return nonnull0(t0);
+  let m = nonnullMemo.get(t0);
+  if (m === undefined) nonnullMemo.set(t0, (m = nonnull0(t0)));
+  return m;
+}
+
+function nonnull0(t0: Alts): Type {
   let t: Type = t0;
   if (t0.refs !== undefined && t0.refs.some((r) => r.def !== undefined && !isAny(r.def) && r.def.null === true)) {
     t = unfoldSome(t0, (r) => r.def !== undefined && !isAny(r.def) && r.def.null === true);
@@ -1189,7 +1338,9 @@ export function nonnull(t0: Type): Type {
 /** The type with null added, as written (f17 12.2 item 5). */
 export function withNull(t: Type): Type {
   if (isAny(t)) return t;
-  return { ...t, null: true };
+  let m = withNullMemo.get(t);
+  if (m === undefined) withNullMemo.set(t, (m = { ...t, null: true }));
+  return m;
 }
 
 export function overlap(a0: Type, b0: Type): boolean {
@@ -1330,6 +1481,67 @@ export function typeEqual(a: Type, b: Type): boolean {
   if ((a.map === undefined) !== (b.map === undefined)) return false;
   if (a.map) return sameMapAltBy(a, b, typeEqual);
   return true;
+}
+
+const hashMemo = new WeakMap<object, number>();
+
+function strHash(s: string): number {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 0x01000193);
+  return h | 0;
+}
+
+function mix(h: number, x: number): number {
+  return Math.imul((h ^ x) | 0, 0x9e3779b1) ^ (h >>> 15);
+}
+
+/** A hash of a set of strings, whatever its order. */
+function setHash(s: ReadonlySet<string>): number {
+  const m = hashMemo.get(s);
+  if (m !== undefined) return m;
+  let h = 0;
+  for (const x of s) h = (h + mix(0x51, strHash(x))) | 0;
+  hashMemo.set(s, h);
+  return h;
+}
+
+/**
+ * A hash of a type: two types that typeEqual finds the same have one hash.
+ * Parts are hashed once each, by object, so a type with shared parts costs
+ * its parts, not its expansion.
+ */
+function typeHash(t: Type): number {
+  if (isAny(t)) return 1;
+  const m = hashMemo.get(t);
+  if (m !== undefined) return m;
+  let h = (t.null ? 2 : 0) | (t.bool ? 4 : 0) | (t.num === "int" ? 8 : t.num === "float" ? 16 : 0);
+  if (t.str !== undefined) h = mix(h, t.str === "string" ? 32 : setHash(t.str));
+  if (t.list !== undefined) h = mix(h ^ 64, typeHash(t.list));
+  if (t.opaque !== undefined && t.opaque.size > 0) h = mix(h ^ 128, setHash(t.opaque));
+  if (t.refs !== undefined) {
+    let r = 0;
+    for (const x of t.refs) r = (r + mix(0x52, x.id)) | 0;
+    h = mix(h ^ 256, r);
+  }
+  if (t.map !== undefined) {
+    let v = 0;
+    for (const x of variantsOf(t)) v = (v + mix(0x53, recHash(x))) | 0;
+    h = mix(h ^ 512, v);
+  }
+  hashMemo.set(t, h);
+  return h;
+}
+
+/** A hash of a record: two records that recEqualBy(typeEqual) finds the same have one hash. */
+function recHash(r: Rec): number {
+  const m = hashMemo.get(r);
+  if (m !== undefined) return m;
+  let h = mix(r.fields.size, typeHash(r.rest));
+  let fs = 0;
+  for (const [k, f] of r.fields) fs = (fs + mix(mix(strHash(k), f.optional ? 1 : 0), typeHash(f.type))) | 0;
+  h = mix(h, fs);
+  hashMemo.set(r, h);
+  return h;
 }
 
 function recEqualBy(x: Rec, y: Rec, eq: (a: Type, b: Type) => boolean): boolean {
@@ -1506,6 +1718,215 @@ export function printType(t: Type): string {
   if (isAny(t)) return "any";
   const parts = altTexts(t);
   return parts.length === 0 ? "never" : parts.join(" | ");
+}
+
+// ---- Printing a message parameter (03 3.8.3 item 1) ---------------------------------
+
+/** The writer of printCut has more than PARAM_LIMIT code points: the rest is not written. */
+const FULL: unique symbol = Symbol("full");
+
+/** A piece longer than this many code units has more than PARAM_LIMIT + 1 code points: only its start is written. */
+const PIECE = 2 * (PARAM_LIMIT + 2);
+
+class CutWriter {
+  out = "";
+  private n = 0;
+
+  w(s: string): void {
+    this.out += s;
+    this.n += cpLength(s);
+    if (this.n > PARAM_LIMIT) throw FULL;
+  }
+
+  /** A string that may be long: no more of it than can stand before the cut. */
+  long(s: string, write: (s: string) => string): void {
+    this.w(s.length > PIECE ? write(s.slice(0, PIECE)) : write(s));
+  }
+}
+
+/**
+ * The printed text of a type (3.9) as a message parameter renders it: cut by
+ * 03 3.8.3 item 1, the same as cutText(printType(t)). Only the text before
+ * the cut is written, so a type whose expansion is large costs no more than
+ * the few parts it prints (05 20.7).
+ */
+export function printCut(t: Type): string {
+  const w = new CutWriter();
+  try {
+    cutType(w, t);
+  } catch (e) {
+    if (e !== FULL) throw e;
+  }
+  return cutText(w.out);
+}
+
+/** The literals that can stand before the cut, in printing order: each prints at least `""` and ` | `. */
+function leastLits(s: ReadonlySet<string>): readonly string[] {
+  const keep = PARAM_LIMIT;
+  if (s.size <= keep) return [...s].sort(compareText);
+  if (s instanceof LitSet) return s.least(keep);
+  const out: string[] = [];
+  for (const x of s) keepLeast(out, x, keep);
+  return out;
+}
+
+/** Put x in its place in `out`, the least strings seen in order, and keep no more than `keep` of them. */
+function keepLeast(out: string[], x: string, keep: number): void {
+  if (out.length === keep && compareText(x, out[keep - 1]) >= 0) return;
+  let lo = 0;
+  let hi = out.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (compareText(out[mid], x) <= 0) lo = mid + 1;
+    else hi = mid;
+  }
+  out.splice(lo, 0, x);
+  if (out.length > keep) out.pop();
+}
+
+function cutType(w: CutWriter, t: Type): void {
+  if (isAny(t)) return w.w("any");
+  let first = true;
+  const alt = () => {
+    if (!first) w.w(" | ");
+    first = false;
+  };
+  if (t.bool) {
+    alt();
+    w.w("bool");
+  }
+  if (t.num) {
+    alt();
+    w.w(t.num);
+  }
+  if (t.str) {
+    if (t.str === "string") {
+      alt();
+      w.w("string");
+    } else for (const x of leastLits(t.str)) {
+      alt();
+      w.long(x, jsonString);
+    }
+  }
+  if (t.list) {
+    alt();
+    const paren = topLevelUnion(t.list);
+    if (paren) w.w("(");
+    cutType(w, t.list);
+    w.w(paren ? ")[]" : "[]");
+  }
+  if (t.union) for (const v of variantsPrinted(t)) {
+    alt();
+    cutRecord(w, v);
+  }
+  else if (t.map) {
+    alt();
+    cutRecord(w, t.map);
+  }
+  if (t.opaque) for (const n of [...t.opaque].sort(compareText)) {
+    alt();
+    w.long(n.charCodeAt(0) === 0xffff ? n.slice(1) : n, (s) => s);
+  }
+  if (t.refs) for (const r of t.refs) {
+    alt();
+    w.long(r.name, (s) => s);
+  }
+  if (t.null) {
+    alt();
+    w.w("null");
+  }
+  if (first) w.w("never");
+}
+
+function cutRecord(w: CutWriter, r: Rec): void {
+  if (r.fields.size === 0) {
+    if (isNever(r.rest)) return w.w("{}");
+    w.w("map<");
+    cutType(w, r.rest);
+    return w.w(">");
+  }
+  w.w("{");
+  let i = 0;
+  for (const k of sortedKeys(r)) {
+    if (i++ > 0) w.w(", ");
+    const f = r.fields.get(k)!;
+    w.long(k, WORD.test(k) ? (s) => s : jsonString);
+    w.w(f.optional ? "?: " : ": ");
+    cutType(w, f.type);
+  }
+  if (isAny(r.rest)) w.w(", ...");
+  else if (!isNever(r.rest)) {
+    w.w(", ...");
+    cutType(w, r.rest);
+  }
+  w.w("}");
+}
+
+// ---- Print keys -------------------------------------------------------------------------
+
+/**
+ * A number for the printed text of a type (3.9): two types have one number
+ * when their texts are the same. The key of a type is its text with each part
+ * that is a type replaced by that part's number, so a part is keyed once,
+ * however often it is shared, and no text is written whole.
+ */
+export class PrintKeys {
+  private readonly ids = new WeakMap<object, number>();
+  private readonly table = new Map<string, number>();
+
+  private intern(k: string): number {
+    let n = this.table.get(k);
+    if (n === undefined) this.table.set(k, (n = this.table.size + 1));
+    return n;
+  }
+
+  of(t: Type): number {
+    if (isAny(t)) return this.intern("any");
+    const m = this.ids.get(t);
+    if (m !== undefined) return m;
+    const parts: string[] = [];
+    if (t.bool) parts.push("bool");
+    if (t.num) parts.push(t.num);
+    if (t.str) parts.push(t.str === "string" ? "string" : "#" + this.lits(t.str));
+    if (t.list) parts.push("#" + this.of(t.list) + "[]");
+    if (t.union) for (const v of variantsPrinted(t)) parts.push("#" + this.rec(v));
+    else if (t.map) parts.push("#" + this.rec(t.map));
+    if (t.opaque) for (const n of [...t.opaque].sort(compareText)) parts.push(n.charCodeAt(0) === 0xffff ? n.slice(1) : n);
+    if (t.refs) for (const r of t.refs) parts.push(r.name);
+    if (t.null) parts.push("null");
+    const n = this.intern(parts.length === 0 ? "never" : parts.join("\u0000"));
+    this.ids.set(t, n);
+    return n;
+  }
+
+  /** A literal set: its strings in printing order. */
+  private lits(s: ReadonlySet<string>): number {
+    const m = this.ids.get(s);
+    if (m !== undefined) return m;
+    const n = this.intern("\u0001" + [...s].sort(compareText).map(jsonString).join("\u0000"));
+    this.ids.set(s, n);
+    return n;
+  }
+
+  private rec(r: Rec): number {
+    const m = this.ids.get(r);
+    if (m !== undefined) return m;
+    let k: string;
+    if (r.fields.size === 0) k = isNever(r.rest) ? "{}" : "map<#" + this.of(r.rest) + ">";
+    else {
+      k = "{";
+      for (const key of sortedKeys(r)) {
+        const f = r.fields.get(key)!;
+        k += (WORD.test(key) ? key : jsonString(key)) + (f.optional ? "?" : "") + "\u0000#" + this.of(f.type) + "\u0000";
+      }
+      if (isAny(r.rest)) k += "...";
+      else if (!isNever(r.rest)) k += "...#" + this.of(r.rest);
+      k += "}";
+    }
+    const n = this.intern(k);
+    this.ids.set(r, n);
+    return n;
+  }
 }
 
 /** A recursive type printed by its unfolding, in which its own name stands for itself (f17 12.4, 12.8). */
@@ -1882,7 +2303,51 @@ function flatOf(u: Union): Rec {
  * count the pairs of each apart (f17 12.5 item 7, R417).
  */
 function joinRecs(recs: readonly Rec[]): Rec {
+  if (recs.length > 2 && recs.every((r) => !recHasRef(r) && noFill(r))) return joinRecsFold(recs);
   return recs.reduce((x, y) => (recHasRef(x) || recHasRef(y) ? compute((c) => joinRecG(c, x, y)) : joinRec(x, y)));
+}
+
+function noFill(r: Rec): boolean {
+  for (const f of r.fields.values()) if (f.fill !== undefined) return false;
+  return true;
+}
+
+/**
+ * The left fold of joinRec over records with no reference and no fill, made
+ * key by key: each key's type is the same sequence of Joins the fold makes,
+ * with the same operands in the same order, and its other fields are known
+ * from counts. The fold copies every key of the record so far at each step,
+ * which is the square of the count for variants with keys of their own.
+ */
+function joinRecsFold(recs: readonly Rec[]): Rec {
+  type Acc = { type: Type; optional: boolean; first: number; seen: number };
+  const accs = new Map<string, Acc>();
+  const r0 = recs[0];
+  for (const [k, f] of r0.fields) accs.set(k, { type: f.type, optional: f.optional, first: 0, seen: 1 });
+  let rest = r0.rest;
+  let closable = r0.closable === true;
+  for (let j = 1; j < recs.length; j++) {
+    const r = recs[j];
+    for (const [k, f] of r.fields) {
+      const a = accs.get(k);
+      // joinField of the record so far and r; oneSide of r's field and the rest so far.
+      if (a !== undefined) {
+        a.type = join(a.type, f.type);
+        a.optional = a.optional || f.optional;
+        a.seen++;
+      } else accs.set(k, { type: isNever(rest) ? f.type : join(f.type, rest), optional: true, first: j, seen: 1 });
+    }
+    // oneSide of a key of the record so far that r lacks, with r's rest.
+    if (!isNever(r.rest)) for (const [k, a] of accs) if (a.first < j && !r.fields.has(k)) a.type = join(a.type, r.rest);
+    closable = (closable && (r.closable === true || isNever(r.rest))) || (r.closable === true && isNever(rest));
+    rest = join(rest, r.rest);
+  }
+  const fields = new Map<string, Field>();
+  // A key that some record after its first lacks is optional (oneSide).
+  for (const [k, a] of accs) fields.set(k, { type: a.type, optional: a.optional || a.seen < recs.length - a.first });
+  const out: Rec = { fields, rest };
+  if (closable) out.closable = true;
+  return out;
 }
 
 /** A type whose only alternative is a map alternative of these variants, or null when two or more form no union. */
@@ -1928,7 +2393,25 @@ export function unite(a: Type, b: Type): Type {
   } else j = join(a, b);
   if (isAny(j) || !j.map) return j;
   const recs: Rec[] = [];
-  for (const v of [...variantsOf(va), ...variantsOf(vb)]) if (!recs.some((w) => sameRecord(v, w))) recs.push(v);
+  // Two records with no reference are the same by structure only when their hashes are: the test of each
+  // other pair is false and is no computation. With a reference in either, each test is an Equal, in order.
+  const byHash = new Map<number, Rec[]>();
+  let refs = false;
+  for (const v of [...variantsOf(va), ...variantsOf(vb)]) {
+    const vr = recHasRef(v);
+    if (refs || vr) {
+      if (recs.some((w) => sameRecord(v, w))) continue;
+      refs = true;
+      recs.push(v);
+      continue;
+    }
+    const h = recHash(v);
+    const same = byHash.get(h);
+    if (same !== undefined && same.some((w) => sameRecord(v, w))) continue;
+    if (same === undefined) byHash.set(h, [v]);
+    else same.push(v);
+    recs.push(v);
+  }
   if (recs.length < 2) return j;
   const m = mapAlt(recs);
   if (m === null) return j;

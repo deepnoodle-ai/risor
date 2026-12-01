@@ -324,7 +324,15 @@ impl Type {
         let t = self.unfolded();
         match t.as_ref().and_then(|t| t.variants.as_deref()) {
             None => Vec::new(),
-            Some(vs) => vs.iter().map(|r| strong(Ty::rec(r.clone()))).collect(),
+            Some(vs) => vs
+                .iter()
+                .map(|r| {
+                    strong(Ty {
+                        map: Some(r.clone()),
+                        ..Ty::default()
+                    })
+                })
+                .collect(),
         }
     }
 
@@ -332,7 +340,7 @@ impl Type {
     /// alternative is every string, or it has none.
     pub fn literals(&self) -> Vec<String> {
         match self.unfolded().and_then(|t| t.str) {
-            Some(Strs::Lits(l)) => l.into_iter().collect(),
+            Some(Strs::Lits(l)) => l.iter().map(String::from).collect(),
             _ => Vec::new(),
         }
     }
@@ -517,8 +525,8 @@ pub fn tagged_union_type(records: &[Type]) -> Type {
         if r.kind() != TypeKind::Record {
             return invalid(format!("{r} is not one record"));
         }
-        match r.ty.view().map.as_deref() {
-            Some(m) => recs.push(m.clone()),
+        match r.ty.view().map.clone() {
+            Some(m) => recs.push(m),
             None => return invalid(format!("{r} is not one record")),
         }
     }

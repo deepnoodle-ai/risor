@@ -233,6 +233,16 @@ export function size(s: string): number {
   return div64(s.length);
 }
 
+/** The most code points of a rendered message parameter (03 3.8.3 item 1). */
+export const PARAM_LIMIT = 64;
+
+/** A rendering cut as a message parameter is (03 3.8.3 item 1): one longer than 64 code points is its first 61 and `...`. */
+export function cutText(s: string): string {
+  if (s.length <= PARAM_LIMIT || cpLength(s) <= PARAM_LIMIT) return s;
+  const cps = Array.from(s);
+  return cps.slice(0, PARAM_LIMIT - 3).join("") + "...";
+}
+
 /** The number of code points of a well-formed string. */
 export function cpLength(s: string): number {
   let n = s.length;

@@ -757,7 +757,7 @@ impl<'a> Mapper<'a> {
                 fields,
                 rest,
                 closable,
-                size: Default::default(),
+                cache: Default::default(),
                 fills,
             },
             depth,
@@ -945,10 +945,7 @@ fn try_pick(ts: &[Ty]) -> Option<Ty> {
 /// when they form a tagged union, are that union, beside the Join of the
 /// other alternatives; otherwise the Join of the branches.
 fn branches_part(ts: &[Ty]) -> Ty {
-    let recs: Vec<Rec> = ts
-        .iter()
-        .flat_map(|t| t.variants().into_iter().cloned())
-        .collect();
+    let recs: Vec<Arc<Rec>> = ts.iter().flat_map(|t| t.variant_arcs()).collect();
     if recs.len() >= 2 {
         if let Some(u) = Ty::of_variants(recs) {
             let mut acc = Ty::never();
@@ -982,14 +979,16 @@ fn meet_ty(a: &Ty, b: &Ty) -> Option<Option<Ty>> {
         (Some(_), Some(_)) => None,
         (None, Some(vs)) => match a.map.as_deref() {
             Some(r) => {
-                let ms: Option<Vec<Rec>> = vs.iter().map(|v| try_meet(r, v)).collect();
+                let ms: Option<Vec<Arc<Rec>>> =
+                    vs.iter().map(|v| try_meet(r, v).map(Arc::new)).collect();
                 Ty::of_variants(ms?).filter(|t| t.variants.is_some())
             }
             None => None,
         },
         (Some(vs), None) => match b.map.as_deref() {
             Some(r) => {
-                let ms: Option<Vec<Rec>> = vs.iter().map(|v| try_meet(v, r)).collect();
+                let ms: Option<Vec<Arc<Rec>>> =
+                    vs.iter().map(|v| try_meet(v, r).map(Arc::new)).collect();
                 Ty::of_variants(ms?).filter(|t| t.variants.is_some())
             }
             None => None,
@@ -1046,7 +1045,7 @@ fn try_meet(a: &Rec, b: &Rec) -> Option<Rec> {
         fields,
         rest: try_pick(&[a.rest.clone(), b.rest.clone()])?,
         closable: a.closable && b.closable,
-        size: Default::default(),
+        cache: Default::default(),
         fills,
     })
 }
@@ -1123,7 +1122,7 @@ impl Closer {
         }
         // F5 8.2: Close closes each variant of a union; flat is made again.
         if let Some(vs) = &t.variants {
-            let closed: Vec<Rec> = vs.iter().map(|v| self.rec(v)).collect();
+            let closed: Vec<Arc<Rec>> = vs.iter().map(|v| Arc::new(self.rec(v))).collect();
             let u = Ty::of_variants(closed.clone())
                 .unwrap_or_else(|| Ty::never().with_variants(closed));
             out.map = u.map;
@@ -1295,11 +1294,11 @@ impl SchemaWriter {
         match &t.str {
             Some(Strs::All) => alts.push(obj(vec![type_is("string")])),
             Some(Strs::Lits(l)) if l.len() == 1 => {
-                let s = l.iter().next().cloned().unwrap_or_default();
+                let s = l.first().map(String::from).unwrap_or_default();
                 alts.push(obj(vec![("const", Json::Str(s)), type_is("string")]));
             }
             Some(Strs::Lits(l)) if !l.is_empty() => {
-                let e = Json::Arr(l.iter().map(|s| Json::Str(s.clone())).collect());
+                let e = Json::Arr(l.iter().map(|s| Json::Str(s.to_string())).collect());
                 alts.push(obj(vec![("enum", e), type_is("string")]));
             }
             _ => {}
@@ -1459,7 +1458,7 @@ mod tests {
                 fields,
                 rest: Ty::any(),
                 closable,
-                size: Default::default(),
+                cache: Default::default(),
                 fills: Default::default(),
             }
         };
@@ -1480,7 +1479,7 @@ mod tests {
             .into(),
             rest: Ty::any(),
             closable: true,
-            size: Default::default(),
+            cache: Default::default(),
             fills: Default::default(),
         }));
         assert_eq!(print(&close(&nested)), "{p: {a?: int, b?: int}}[]");

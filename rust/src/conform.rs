@@ -10,7 +10,7 @@
 //! run's walk charges, against a step limit of its own (7.3), so host data
 //! that holds one list at many places cannot make it run long.
 
-use crate::check::ty::{print, Num, Strs, Ty};
+use crate::check::ty::{print_short, Num, Strs, Ty};
 use crate::diag::{Diagnostic, PathStep, Phase};
 use crate::messages::json_string;
 use crate::value::{is_whole, size, weight, Kind, Value, ValueInner};
@@ -201,7 +201,7 @@ fn wrong(path: &[PathStep], t: &Ty, v: &Value<'_>) -> Failure {
     Failure {
         path: path.to_vec(),
         template: "wrong",
-        params: vec![("expected", print(t)), ("found", found)],
+        params: vec![("expected", print_short(t)), ("found", found)],
     }
 }
 
@@ -331,7 +331,8 @@ impl<M: WalkMeter> Walk<'_, M> {
             return Ok(r);
         }
         let s = x.as_str().unwrap_or_default();
-        let vs: &[crate::check::ty::Rec] = t.variants.as_deref().map_or(&[], |v| v.as_slice());
+        let vs: &[std::sync::Arc<crate::check::ty::Rec>] =
+            t.variants.as_deref().map_or(&[], |v| v.as_slice());
         let Some(var) = vs.iter().find(|r| {
             matches!(r.fields.get(&tag).and_then(|f| f.ty.str.as_ref()), Some(Strs::Lits(l)) if l.contains(s))
         }) else {
@@ -619,7 +620,8 @@ impl All {
         if matches!(x, Value(ValueInner::Str(_))) && !self.charge(size(s)) {
             return;
         }
-        let vs: &[crate::check::ty::Rec] = t.variants.as_deref().map_or(&[], |v| v.as_slice());
+        let vs: &[std::sync::Arc<crate::check::ty::Rec>] =
+            t.variants.as_deref().map_or(&[], |v| v.as_slice());
         let var = match &x {
             Value(ValueInner::Str(_)) => vs.iter().find(|r| {
                 matches!(r.fields.get(&tag).and_then(|f| f.ty.str.as_ref()), Some(Strs::Lits(l)) if l.contains(s))

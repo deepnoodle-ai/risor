@@ -385,6 +385,33 @@ type Arm struct {
 	Result Node
 }
 
+// LitKey is the key of a literal of an arm: two literals are the same
+// literal when their keys are equal, so a set of them finds a duplicate in
+// constant work. Numbers compare by value.
+type LitKey struct {
+	kind byte
+	s    string
+	f    float64
+}
+
+// LitKeyOf is the key of a literal of an arm, or false for another node.
+func LitKeyOf(n Node) (LitKey, bool) {
+	switch l := n.(type) {
+	case *Number:
+		return LitKey{kind: 'n', f: l.Value}, true
+	case *String:
+		return LitKey{kind: 's', s: l.Value}, true
+	case *Bool:
+		if l.Value {
+			return LitKey{kind: 't'}, true
+		}
+		return LitKey{kind: 'f'}, true
+	case *Null:
+		return LitKey{kind: 'z'}, true
+	}
+	return LitKey{}, false
+}
+
 // Try is "try { e } catch (name) { d }" or "try { e } catch { d }".
 type Try struct {
 	base
