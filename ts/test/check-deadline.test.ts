@@ -35,14 +35,17 @@ function abortedAtRead(n: number): { signal: AbortSignal; reads: () => number } 
   return { signal, reads: () => reads };
 }
 
-// Programs whose check takes seconds with no deadline (the shapes of the corpus of #752).
-// A tagged union of n variants, read under n facts about its tag. At 2,000
-// variants these now take under half a second; at these sizes, 2 to 6 s.
-const union = (n: number) => "type Un = " + Array.from({ length: n }, (_, i) => `{k: "a${i}", v: int}`).join(" | ") + "; const u = x as Un; ";
+// Programs whose check takes a long time with no deadline (the shapes of the corpus of #752 and #767). A union
+// has at most 256 variants and a chain at most 256 links (05 20.9, 01 13.3), so each program repeats a tagged
+// union of 256 variants, read under 256 facts about its tag, over many const lines of one line of text. Each
+// took 2 to 6 s before #767 at one union of 8,000 to 12,000 variants; at these sizes, 0.2 to 0.5 s.
+const ands = (n: number, f: (i: number) => string, op: string) => Array.from({ length: n }, (_, i) => f(i)).join(op);
+const unionJ = (j: number) => `type Un${j} = ` + ands(256, (i) => `{k: "a${i}", v: int}`, " | ") + `; const u${j} = x as Un${j}; `;
 const SLOW: Record<string, string> = {
-  or_tag: union(8000) + "if (" + Array.from({ length: 7999 }, (_, i) => `u.k == "a${i}"`).join(" || ") + ") { u.v } else { u.v }",
-  match_tag: union(12000) + "match u.k {" + Array.from({ length: 12000 }, (_, i) => `"a${i}" => u.v`).join(", ") + "}",
-  elseif_tag: union(12000) + 'if (u.k == "a0") { u.v }' + Array.from({ length: 11998 }, (_, i) => ` else if (u.k == "a${i + 1}") { u.v }`).join("") + " else { u.v }",
+  or_tag: ands(48, (j) => unionJ(j) + `const r${j} = if (` + ands(255, (i) => `u${j}.k == "a${i}"`, " || ") + `) { u${j}.v } else { u${j}.v };`, " ") +
+    " const u = u0; if (" + ands(255, (i) => `u.k == "a${i}"`, " || ") + ") { u.v } else { u.v }",
+  match_tag: ands(64, (j) => unionJ(j) + `const r${j} = match u${j}.k {` + ands(256, (i) => `"a${i}" => u${j}.v`, ", ") + "};", " ") + " r0",
+  elseif_tag: ands(64, (j) => unionJ(j) + `const r${j} = if (u${j}.k == "a0") { u${j}.v }` + ands(254, (i) => ` else if (u${j}.k == "a${i + 1}") { u${j}.v }`, "") + ` else { u${j}.v };`, " ") + " r0",
 };
 
 /** Check x in env; the time it took and its diagnostics. */
@@ -144,7 +147,7 @@ describe("the check deadline (05 20.8)", () => {
     const slow = env.with({ limits: { checkDeadlineMs: 50 } });
     const src = SLOW.or_tag;
     const t0 = performance.now();
-    // The position of `v` in the last `u.v`: with no deadline, a field of u, after seconds.
+    // The position of `v` in the last `u.v`: with no deadline, a field of u, after a long check.
     const at = { line: 1, column: src.length - 2 };
     assert.deepEqual(slow.complete(src, at), { span: { start: at, end: at }, items: [] });
     assert.equal(slow.hover(src, at), null);

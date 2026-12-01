@@ -6,7 +6,9 @@
 //
 // test/flat.test.ts runs each form at 10,000 links through every entry point.
 // A form that writes more than one link for each repeat says how many (`per`),
-// and is repeated until it has 10,000 of them.
+// and is repeated until it has 10,000 of them. A chain has at most 256 links
+// (01 13.3): a form that is a chain says the most repeats that keep each of
+// its chains within the limit (`max`), and runs at that many.
 
 /** A map whose field `a` is the map itself, and whose field `l` is a list of it. */
 function cyclicMap(): Record<string, unknown> {
@@ -33,6 +35,8 @@ export interface FlatForm {
   source: (n: number) => string;
   /** The links of one repeat, when it is more than one. */
   per?: number;
+  /** The most repeats that keep each chain of the form within 256 links (01 13.3), for a form that is a chain. */
+  max?: number;
   /** Whether `value` is the result of a run on `vars`. */
   gives: (value: unknown, vars: Record<string, unknown>, n: number) => boolean;
   /** The type the checker gives the program. */
@@ -68,6 +72,7 @@ export const FORMS: FlatForm[] = [
   // ---- chains of one kind of link -------------------------------------------------
   {
     name: "as",
+    max: 256,
     env: "{y: string}",
     vars: () => ({ y: "a" }),
     source: (n) => "y" + rep(" as any", n),
@@ -80,6 +85,7 @@ export const FORMS: FlatForm[] = [
   {
     // `is` gives a bool, and `bool is T` is a constant condition, so `is` chains through `as any`.
     name: "is",
+    max: 128,
     env: "{y: string}",
     vars: () => ({ y: "a" }),
     source: (n) => "y" + rep(" as any is bool", n),
@@ -92,6 +98,7 @@ export const FORMS: FlatForm[] = [
   },
   {
     name: "projection and method call",
+    max: 128,
     env: "{y: string}",
     vars: () => ({ y: "a" }),
     source: (n) => "[[y]]" + rep("[*].map(x => x)", n),
@@ -104,6 +111,7 @@ export const FORMS: FlatForm[] = [
   },
   {
     name: "method call",
+    max: 256,
     env: "{y: string}",
     vars: () => ({ y: "a" }),
     source: (n) => "y" + rep(".trim()", n),
@@ -116,6 +124,7 @@ export const FORMS: FlatForm[] = [
   },
   {
     name: "optional method call",
+    max: 256,
     env: "{y: string | null}",
     vars: () => ({ y: "a" }),
     source: (n) => "y" + rep("?.trim()", n),
@@ -127,6 +136,7 @@ export const FORMS: FlatForm[] = [
   },
   {
     name: "member",
+    max: 256,
     env: "{m: any}",
     vars: () => ({ m: cyclicMap() }),
     source: (n) => "m" + rep(".a", n),
@@ -138,6 +148,7 @@ export const FORMS: FlatForm[] = [
   },
   {
     name: "optional member",
+    max: 256,
     env: "{m: any}",
     vars: () => ({ m: cyclicMap() }),
     source: (n) => "m" + rep("?.a", n),
@@ -149,6 +160,7 @@ export const FORMS: FlatForm[] = [
   },
   {
     name: "index",
+    max: 256,
     env: "{xs: any}",
     vars: () => ({ xs: cyclicList() }),
     source: (n) => "xs" + rep("[0]", n),
@@ -160,6 +172,7 @@ export const FORMS: FlatForm[] = [
   },
   {
     name: "optional index",
+    max: 256,
     env: "{xs: any}",
     vars: () => ({ xs: cyclicList() }),
     source: (n) => "xs" + rep("?.[0]", n),
@@ -171,6 +184,7 @@ export const FORMS: FlatForm[] = [
   },
   {
     name: "index by a string",
+    max: 256,
     env: "{m: any}",
     vars: () => ({ m: cyclicMap() }),
     source: (n) => "m" + rep(`["a"]`, n),
@@ -182,6 +196,7 @@ export const FORMS: FlatForm[] = [
   },
   {
     name: "reads of one projection",
+    max: 254,
     env: "{m: any}",
     vars: () => ({ m: cyclicMap() }),
     source: (n) => "m.l[*]" + rep(".a", n),
@@ -194,6 +209,7 @@ export const FORMS: FlatForm[] = [
   // ---- every kind of link in one chain --------------------------------------------
   {
     name: "every step",
+    max: 18,
     env: "{m: any}",
     vars: () => ({ m: cyclicMap() }),
     source: (n) => "m" + rep(ROUND, n),
@@ -207,6 +223,7 @@ export const FORMS: FlatForm[] = [
   {
     // `in` and `as` have one level (01 3.3, f04 2.3), so each is the left operand of the next.
     name: "as and a binary operator",
+    max: 128,
     env: "{c: bool}",
     vars: () => ({ c: true }),
     source: (n) => "c" + rep(" as any in [true]", n),
@@ -219,6 +236,7 @@ export const FORMS: FlatForm[] = [
   },
   {
     name: "every step, as, is and operators",
+    max: 18,
     env: "{m: any, c: bool}",
     vars: () => ({ m: cyclicMap(), c: true }),
     source: (n) => "m" + rep(ROUND, n) + rep(" as any in [true] as any is bool", n) + rep(" && c", n),
@@ -232,6 +250,7 @@ export const FORMS: FlatForm[] = [
   // ---- the forms 01 13.2 item 6 names -----------------------------------------------
   {
     name: "sum",
+    max: 256,
     env: "{}",
     vars: () => ({}),
     source: (n) => "1" + rep(" + 1", n),
@@ -243,6 +262,7 @@ export const FORMS: FlatForm[] = [
   },
   {
     name: "and",
+    max: 256,
     env: "{c: bool}",
     vars: () => ({ c: true }),
     source: (n) => "c" + rep(" && c", n),
@@ -254,6 +274,7 @@ export const FORMS: FlatForm[] = [
   },
   {
     name: "coalesce",
+    max: 255,
     env: "{z: int | null}",
     vars: () => ({ z: null }),
     source: (n) => "z" + rep(" ?? z", n) + " ?? 1",
@@ -265,6 +286,7 @@ export const FORMS: FlatForm[] = [
   },
   {
     name: "product and quotient",
+    max: 128,
     env: "{}",
     vars: () => ({}),
     source: (n) => "1" + rep(" * 2 / 2", n),
@@ -277,6 +299,7 @@ export const FORMS: FlatForm[] = [
   },
   {
     name: "else branches of ? :",
+    max: 256,
     env: "{c: bool}",
     vars: () => ({ c: false }),
     source: (n) => rep("c ? 1 : ", n) + "2",
@@ -287,7 +310,9 @@ export const FORMS: FlatForm[] = [
     format: "text",
   },
   {
+    // The if and its `else if` parts are conditionals of one chain: 255 parts (01 13.3).
     name: "else if",
+    max: 255,
     env: "{c: bool}",
     vars: () => ({ c: false }),
     source: (n) => "if (c) { 1 } " + rep("else if (c) { 2 } ", n) + "else { 3 }",

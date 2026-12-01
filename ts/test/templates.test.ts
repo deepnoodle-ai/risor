@@ -78,13 +78,18 @@ describe("f02 3: analysis", () => {
     assert.deepEqual(parseTemplate("x ${{ a.b }}").analyze("string").refs.map((r) => r.path), [["b"]]);
   });
   test("long flat programs and many parts need no host stack (3.1 item 5)", () => {
-    const n = 10_000;
-    const sum = parse(Array.from({ length: n }, (_, i) => `v${i % 10}`).join(" + ")).analyze();
+    // A chain at the limit of 256 links (01 13.3), and 40 of them on const lines. An if of 255 `else if` parts is
+    // 256 conditionals.
+    const n = 256;
+    const terms = Array.from({ length: n + 1 }, (_, i) => `v${i % 10}`).join(" + ");
+    const sum = parse(terms).analyze();
     assert.equal(sum.names.length, 10);
-    assert.equal(sum.refs.length, n);
+    assert.equal(sum.refs.length, n + 1);
+    const lines = parse(Array.from({ length: 40 }, (_, i) => `const s${i} = ${terms};`).join(" ") + " s0").analyze();
+    assert.equal(lines.refs.length, 40 * (n + 1));
     assert.equal(parse("m" + ".a".repeat(n)).analyze().refs[0].path.length, n);
     assert.equal(parse("c ? 1 : ".repeat(n) + "2").analyze().refs.length, n);
-    assert.equal(parse("if (c) { 1 } " + "else if (c) { 2 } ".repeat(n) + "else { 3 }").analyze().names[0], "c");
+    assert.equal(parse("if (c) { 1 } " + "else if (c) { 2 } ".repeat(n - 1) + "else { 3 }").analyze().names[0], "c");
     const many = parseTemplate("${{ x }} ".repeat(10_000));
     assert.equal(many.analyze("string").refs.length, 10_000);
   });

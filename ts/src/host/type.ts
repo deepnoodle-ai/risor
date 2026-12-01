@@ -147,6 +147,7 @@ export class Type<out T = unknown> implements StandardSchemaV1<T, T> {
   static {
     wrap = (t, cls = DEFAULT_CLASSIFIER) => {
       if (T.depth(t, 70) > 64) return new Type(null, "a type deeper than 64", cls);
+      if (T.variantsOver(t)) return new Type(null, "a union of more than 256 variants", cls);
       if (T.typeSize(t) > T.SIZE_LIMIT) return new Type(null, "a type larger than 100,000", cls);
       return new Type(t, null, cls);
     };

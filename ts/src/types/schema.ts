@@ -10,7 +10,7 @@
 
 import {
   ANY, BOOL, FLOAT, INT, NEVER, NULL, STRING, SIZE_LIMIT, TypeAcc, fits, isAny, isNever, join, lit, listOf, nonnull, record, typeSize,
-  mapAlt, variantsOf, withoutMap, IncompleteRef, PairLimit, kindsOf, mergeKinds, newRef, refType, withoutRefs, unfold,
+  mapAlt, variantsOf, variantsOver, withoutMap, IncompleteRef, PairLimit, kindsOf, mergeKinds, newRef, refType, withoutRefs, unfold,
 } from "./type.ts";
 import { compareText } from "../value/value.ts";
 import type { Alts, Field, Rec, Ref, Type } from "./type.ts";
@@ -234,6 +234,7 @@ class Mapper {
       for (const { ref } of this.recursive.values()) ref.def = close(ref.def!, memo);
     }
     if (typeDepth(t) > MAX_DEPTH) fail("the type is deeper than 64");
+    if (variantsOver(t)) fail("a union of more than 256 variants");
     // f17 12.4 item 5: 12.2 item 9, a definition that is any (R413).
     for (const { ref } of this.recursive.values()) {
       if (isAny(ref.def!)) fail(`the type ${ref.name} refers to itself, but its type is any`);
@@ -251,6 +252,7 @@ class Mapper {
       const beside = besideRef(ref.def!);
       if (beside !== null) fail(besideMessage(beside));
       if (typeDepth(ref.def!) > MAX_DEPTH) fail(`the type ${ref.name} is deeper than 64`);
+      if (variantsOver(ref.def!)) fail(`the type ${ref.name} has a union of more than 256 variants`);
       if (typeSize(ref.def!) > SIZE_LIMIT) fail(`the type ${ref.name} is larger than 100,000`);
     }
     return t;
@@ -332,6 +334,8 @@ class Mapper {
     this.progress.set(place, { guards: this.guards });
     try {
       const m = this.map0(s, place, isRoot, level);
+      // f05 2.6 item 4: the count of variants is tested where the size is, and reported as the size is.
+      if (variantsOver(m.type)) fail("a union of more than 256 variants");
       if (typeSize(m.type) > SIZE_LIMIT) fail("the type is larger than 100,000");
       const out = this.recursive.has(place) ? { type: this.done(place, m.type), depth: m.depth } : m;
       this.targets.set(place, out);

@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { caseFiles } from "../src/suite/runner.ts";
 import { formatProgram, treeEqual } from "../src/tools/format.ts";
 import { deepestLevel, parse } from "../src/syntax/parser.ts";
-import { createEnv } from "../src/host/api.ts";
+import { createEnv, format, formatTemplate, parse as apiParse, parseTemplate, RisorError } from "../src/host/api.ts";
 
 const SUITE = join(import.meta.dirname, "..", "..", "suite");
 
@@ -55,6 +55,29 @@ describe("the binding's calls (f12 1.2)", () => {
   test("a position in no line gives nothing", () => {
     assert.deepEqual(env.complete("user", { line: 3, column: 1 }).items, []);
     assert.equal(env.hover("user", { line: 1, column: 9 }), null);
+  });
+  test("a chain of 257 links in each part that parses a program (01 13.3)", () => {
+    const over = "user" + ".name.trim()".repeat(128) + ".trim()";
+    const code = (f: () => unknown): string => {
+      try {
+        f();
+      } catch (e) {
+        if (e instanceof RisorError) return e.diagnostics[0].code;
+        throw e;
+      }
+      return "none";
+    };
+    const p = parse(over);
+    assert.ok(!p.ok && p.diagnostics[0].code === "nesting-exceeded");
+    assert.equal(code(() => apiParse(over)), "nesting-exceeded");
+    assert.equal(code(() => format(over)), "nesting-exceeded");
+    assert.equal(code(() => parseTemplate("${{ " + over + " }}")), "nesting-exceeded");
+    assert.equal(code(() => formatTemplate("a ${{ " + over + " }}")), "nesting-exceeded");
+    // Completion and hover read the text as far as it parses: no error, and the tools stay usable.
+    assert.equal(typeof env.complete(over, { line: 1, column: over.length + 1 }).items.length, "number");
+    env.hover(over, { line: 1, column: 1 });
+    // One link fewer is a program.
+    assert.equal(code(() => apiParse(over.slice(0, -".trim()".length))), "none");
   });
 });
 

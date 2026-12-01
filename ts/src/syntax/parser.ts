@@ -5,9 +5,12 @@
 // only where the text opens a nesting level (01 13.1), so its stack depth is
 // bounded by the limit of 100 levels. What opens no level is read by a loop:
 // the operands of a left-associative chain of operators, the steps of a chain,
-// the `else` branch of `? :`, an `else if` chain and the `const` lines.
+// the `else` branch of `? :`, an `else if` chain and the `const` lines. When
+// the text has parsed, each chain of the tree is held to 256 links
+// (01 13.3, chains.ts).
 
 import type * as A from "./ast.ts";
+import { checkChains } from "./chains.ts";
 import { ParseError } from "./diagnostic.ts";
 import type { Diagnostic } from "./diagnostic.ts";
 import { lex } from "./lexer.ts";
@@ -44,7 +47,9 @@ export function parse(text: string | Source, limit: number = SOURCE_LIMIT): Pars
 /** Parse a program. Throws ParseError at the first diagnostic. */
 /**
  * Parse the tokens of a template part, which end with an `interpEnd` token at
- * the closing brace or delimiter (f02 2.2). Throws ParseError.
+ * the closing brace or delimiter (f02 2.2). Throws ParseError. Its chains are
+ * not counted here: the caller counts them when every part has parsed
+ * (01 13.3 item 2).
  */
 export function parsePartTokens(tokens: Token[], source?: Source): A.Expr {
   const p = new Parser(tokens, 1, source);
@@ -66,13 +71,17 @@ export function deepestLevel(node: A.Program | A.Expr): number {
 
 /** Package F12: parse a program from tokens, as the repair makes them (f12 3.3). Throws ParseError. */
 export function parseTokens(tokens: Token[], source: Source): A.Program {
-  return new Parser(tokens, 0, source).program();
+  const prog = new Parser(tokens, 0, source).program();
+  checkChains([prog]);
+  return prog;
 }
 
 export function parseProgram(source: Source): A.Program {
   const tokens = lex(source);
   const p = new Parser(tokens, 0, source);
   const prog = p.program();
+  // 01 13.3: the chains are counted when the text has parsed.
+  checkChains([prog]);
   deepestLevels.set(prog, p.deepest);
   return prog;
 }

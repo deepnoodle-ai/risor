@@ -1,9 +1,9 @@
 // Resolving a program type (package F4, f04 3.5 and 6.1): names, records,
-// then depth and size. Used in every compile, the static rules alone included.
+// then depth, the count of variants (f05 2.6) and size. Used in every compile, the static rules alone included.
 
 import type { Span } from "../syntax/source.ts";
 import type { TypeNode } from "./typetext.ts";
-import { depth, findTag, fromNode, isAny, PairLimit, SIZE_LIMIT, typeSize, TypeError as RuleError, unionParts, variantsOf } from "./type.ts";
+import { depth, findTag, fromNode, isAny, PairLimit, SIZE_LIMIT, typeSize, TypeError as RuleError, unionParts, variantsOf, variantsOver } from "./type.ts";
 import type { FromContext, Type } from "./type.ts";
 
 /** The type names of an environment: opaque types and named types (f04 3.3). */
@@ -90,9 +90,11 @@ export function resolveText(node: TypeNode, typeSpan: Span, spans: ReadonlyMap<T
     };
     visit(node, false);
     if (unions.length > 0) return { ok: false, diagnostics: unions };
-    // 3. Depth and size: one check-limit for both (3.5 steps 5 and 6). A reference has depth 0 and size 1 (f17 12.6).
+    // 3. Depth, the count of variants and size: one check-limit for all three (3.5 steps 5 and 6, f05 2.6
+    // item 4). A reference has depth 0 and size 1 (f17 12.6).
     const t = fromNode(node, ctx);
     if (depth(t, 70) > 64) return { ok: false, diagnostics: [{ code: "check-limit", span: typeSpan, template: "depth", params: {} }] };
+    if (variantsOver(t)) return { ok: false, diagnostics: [{ code: "check-limit", span: typeSpan, template: "variants", params: {} }] };
     if (typeSize(t) > SIZE_LIMIT) return { ok: false, diagnostics: [{ code: "check-limit", span: typeSpan, template: "size", params: {} }] };
     return { ok: true, type: t };
   } catch (e) {

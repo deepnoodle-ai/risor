@@ -34,7 +34,7 @@ import { check, spanKey } from "../types/check.ts";
 import type { SpanKey } from "../types/check.ts";
 import { withCheckBudget } from "../types/budget.ts";
 import type { CheckEnv, CheckSig, Expected as CheckExpected, Site as InnerSite } from "../types/check.ts";
-import { depth, fromNode, isAny, kindCount, NEVER, printType, printUnfolded, opaque as opaqueType, record as recordInner, SIZE_LIMIT, soleRef, typeSize, unfold, withNull } from "../types/type.ts";
+import { depth, fromNode, isAny, kindCount, NEVER, printType, printUnfolded, opaque as opaqueType, record as recordInner, SIZE_LIMIT, soleRef, typeSize, unfold, variantsOver, withNull } from "../types/type.ts";
 import type { Field as InnerField, Ref as InnerRef, Type as InnerType } from "../types/type.ts";
 import type * as A from "../syntax/ast.ts";
 import { CONFORM_STEPS, conformAllWalk, conformWalk, freeCtx } from "../eval/conform.ts";
@@ -1075,6 +1075,7 @@ export class Env<V = any, N = any> {
       // As for varTypes and namedTypes: every opaque name must be declared here.
       for (const n of opaqueNamesIn(t)) if (!this.#environment.opaque.has(n)) fail(`${n} is not a declared opaque type`);
       if (depth(t, 70) > 64) fail("a type deeper than 64");
+      if (variantsOver(t)) fail("a union of more than 256 variants");
       if (typeSize(t) > SIZE_LIMIT) fail("a type larger than 100,000");
       return { kind: "type", type: t };
     }
@@ -1090,6 +1091,7 @@ export class Env<V = any, N = any> {
         throw e;
       }
       if (depth(t, 70) > 64) fail("a type deeper than 64");
+      if (variantsOver(t)) fail("a union of more than 256 variants");
       if (typeSize(t) > SIZE_LIMIT) fail("a type larger than 100,000");
       return { kind: "type", type: t };
     }
@@ -1103,6 +1105,7 @@ export class Env<V = any, N = any> {
     }
     // 05 20.7, 19.5: a declared type over the limits is bad-type, whatever form it is given in.
     if (depth(x, 70) > 64) fail("a type deeper than 64");
+    if (variantsOver(x)) fail("a union of more than 256 variants");
     if (typeSize(x) > SIZE_LIMIT) fail("a type larger than 100,000");
     return { kind: "type", type: x };
   }
@@ -1192,6 +1195,7 @@ export class Env<V = any, N = any> {
       return fail((e as Error).message);
     }
     if (depth(t, 70) > 64) fail("a type deeper than 64");
+    if (variantsOver(t)) fail("a union of more than 256 variants");
     if (typeSize(t) > SIZE_LIMIT) fail("a type larger than 100,000");
     return t;
   }
