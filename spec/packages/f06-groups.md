@@ -247,7 +247,7 @@ environment (`f01-host-types.md` 5.3) gains one key.
    (`f01-host-types.md` 5.4). A name in it that is not a group is `bad-name`.
 
 ```json
-{"functions":{},"groups":["json","math"],"limits":{"allocation":1000000,"depth":200,"steps":1000000},"opaque":{},"reject":["constant-condition"],"removed":[],"variables":{},"version":"3.0"}
+{"functions":{},"groups":["json","math"],"limits":{"allocation":1000000,"chain":256,"depth":200,"merges":32,"steps":1000000,"variants":256},"opaque":{},"reject":["constant-condition"],"removed":[],"variables":{},"version":"3.0"}
 ```
 
 ## 3. The records: `suite/library-groups.json`
