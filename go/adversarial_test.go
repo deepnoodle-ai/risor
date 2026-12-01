@@ -660,6 +660,12 @@ func TestAdversarialCheckCost(t *testing.T) {
 		// Each node of a ?? chain of literals kept its type: 1 GB.
 		{"?? chain of literals", []risor.Decl{risor.Var("x", `"q" | null`)}, "x" + gen(8000, func(i int) string { return fmt.Sprintf(` ?? "a%d"`, i) }, ""), false},
 		{"hover on a ?? chain of literals", []risor.Decl{risor.Var("x", `"q" | null`)}, "x" + gen(8000, func(i int) string { return fmt.Sprintf(` ?? "a%d"`, i) }, ""), true},
+		// A member chain read while a fact is in force walks down the index
+		// of the facts one key at a time. A chain has no nesting limit, and
+		// a lookup of the whole path at each key was quadratic: over 30 s
+		// for 200,000 keys, and for 100,000 on the fact's own path.
+		{"member chain beside a fact", []risor.Decl{risor.Var("a", "any"), risor.Var("b", "any")}, "a != null ? b" + strings.Repeat(".x", 200_000) + " : null", false},
+		{"member chain on a fact's path", []risor.Decl{risor.Var("b", "any")}, "b" + strings.Repeat(".x", 100_000) + " != null ? b" + strings.Repeat(".x", 100_000) + " : null", false},
 	} {
 		env, err := risor.NewEnv(tc.decls...)
 		assert.NoError(t, err, tc.name)
@@ -677,6 +683,13 @@ func TestAdversarialCheckCost(t *testing.T) {
 			}
 		})
 		t.Logf("%s: %v, %d MB, %q", tc.name, d, peak>>20, code)
+		// The race detector slows the checker several times over, and its
+		// shadow memory and GC timing make the heap sample unsteady: under
+		// it the time bound is wider and the heap is not bounded.
+		if raceBuild {
+			assert.True(t, d < 60*time.Second, tc.name)
+			continue
+		}
 		assert.True(t, d < 5*time.Second, tc.name)
 		assert.True(t, peak < 300<<20, tc.name)
 	}

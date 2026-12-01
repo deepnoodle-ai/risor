@@ -49,10 +49,15 @@ loop:
 	}
 	cur := c.synth(x, fs)
 	// A path matters only where a fact is in force (10.4).
-	var p path
+	// pc follows the path down the index of the facts as the chain reads
+	// each key, so a long chain costs one step of it for each key.
+	var pc cursor
 	isPath := false
 	if fs != nil {
-		p, isPath = c.pathOf(x)
+		var p path
+		if p, isPath = c.pathOf(x); isPath {
+			pc = fs.at(p)
+		}
 	}
 	// The last step of a coalesced read under ?? reads a record by the
 	// column of a coalesced read (9.2), which is the column "Optional" for
@@ -93,21 +98,21 @@ loop:
 		switch s := s.(type) {
 		case *syntax.Member:
 			if isPath {
-				p.keys = append(p.keys, s.Name)
+				pc = pc.step(s.Name)
 			}
-			cur = c.readKey(cur, s.Name, s.NameSpan, rs, keyOptional, isPath && fs.covers(p))
+			cur = c.readKey(cur, s.Name, s.NameSpan, rs, keyOptional, isPath && pc.covers())
 			if isPath {
-				cur = fs.apply(cur, false, p)
+				cur = pc.apply(cur, false)
 			}
 		case *syntax.Index:
 			idx := c.synth(s.Index, fs)
 			if str, ok := s.Index.(*syntax.String); ok && cur.Record() != nil {
 				if isPath {
-					p.keys = append(p.keys, str.Value)
+					pc = pc.step(str.Value)
 				}
-				cur = c.readKey(cur, str.Value, s.Index.Span(), rs, keyOptional, isPath && fs.covers(p))
+				cur = c.readKey(cur, str.Value, s.Index.Span(), rs, keyOptional, isPath && pc.covers())
 				if isPath { // a fact applies to a path only (10.4)
-					cur = fs.apply(cur, false, p)
+					cur = pc.apply(cur, false)
 				}
 			} else {
 				isPath = false

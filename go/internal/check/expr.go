@@ -846,7 +846,11 @@ func (c *checker) match(n *syntax.Match, fs facts) *types.Type {
 			tf, _ := c.factsOf(a.Guard)
 			arms = append(arms, c.synth(a.Result, armFs.with(tf)))
 			for _, k := range own {
-				seen[k]--
+				// A count that falls to zero is dropped, so arms that add
+				// nothing to seen leave nothing in it.
+				if seen[k]--; seen[k] == 0 {
+					delete(seen, k)
+				}
 			}
 			continue
 		}

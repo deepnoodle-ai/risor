@@ -59,8 +59,9 @@ type Type struct {
 	size, depth int32
 	// deep caches hasDeepRefs: 0 not yet known, 1 no, 2 yes.
 	deep int32
-	// docs caches hasDocs the same way.
+	// docs caches hasDocs the same way, and odd caches oddNames.
 	docs int32
+	odd  int32
 }
 
 // Field is one field of a record.
@@ -1473,23 +1474,13 @@ func (t *Type) writeText(w *textBuf) {
 }
 
 // listParen reports whether t, printed as a list's element, is put in
-// parentheses: when its text has " | " outside brackets and strings. That
-// is when it has two parts or more, unless a name in it holds a character
-// that brackets or quotes; then the text itself is looked at.
+// parentheses: when its text has " | " outside brackets and strings. When
+// every name printed in t is a plain word, as the rules for names make it
+// (03-host.md 3.3.3 item 4, type text), that is when t has two parts or
+// more, each part's own text having brackets that match; otherwise the text
+// itself is looked at.
 func (t *Type) listParen() bool {
-	plain := func(names []string) bool {
-		for _, s := range names {
-			if strings.ContainsAny(s, "\"(){}<>[]|\\") {
-				return false
-			}
-		}
-		return true
-	}
-	ok := plain(t.opaque) && plain(t.vars)
-	for _, r := range t.refs {
-		ok = ok && plain([]string{r.Name})
-	}
-	if !ok {
+	if oddNames(t) {
 		return strings.Contains(topLevel(t.String()), " | ")
 	}
 	if t.any {
@@ -1508,6 +1499,50 @@ func (t *Type) listParen() bool {
 		k += len(t.uni.Variants)
 	}
 	return k >= 2
+}
+
+// oddNames reports whether a name printed bare in t, at any depth, has a
+// character that topLevel reads: a quote, a bracket, a bar, a backslash or
+// a space. It is cached, as hasDeepRefs is.
+func oddNames(t *Type) bool {
+	switch atomic.LoadInt32(&t.odd) {
+	case 1:
+		return false
+	case 2:
+		return true
+	}
+	odd := func(s string) bool { return strings.ContainsAny(s, "\"(){}<>[]|\\ ") }
+	has := false
+	for _, s := range t.opaque {
+		has = has || odd(s)
+	}
+	for _, s := range t.vars {
+		has = has || odd(s)
+	}
+	for _, r := range t.refs {
+		has = has || odd(r.Name)
+	}
+	if !has && t.list != nil {
+		has = oddNames(t.list)
+	}
+	recs := ownVariants(t)
+	if t.rec != nil {
+		recs = append(recs[:len(recs):len(recs)], t.rec)
+	}
+	for _, r := range recs {
+		for _, f := range r.Fields {
+			has = has || oddNames(f.Type)
+		}
+		if r.Rest != nil {
+			has = has || oddNames(r.Rest)
+		}
+	}
+	v := int32(1)
+	if has {
+		v = 2
+	}
+	atomic.StoreInt32(&t.odd, v)
+	return has
 }
 
 // topLevel blanks out the bracketed parts of printed text, so that a " | "

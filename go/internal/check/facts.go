@@ -13,20 +13,29 @@ import (
 // so adding facts copies none. Its head holds an index of the facts by
 // path, which shares its parts the same way, so the rules that ask about
 // one path (covers, apply, isNull and the ∩ of 10.5) look at the facts about
-// that path only. nil is no facts.
+// that path only. The index is a tree of paths, one key at each level, so a
+// chain of reads walks down it one key at a time (a cursor), and a path that
+// no fact's path starts with ends the walk. nil is no facts.
 type facts = *factList
 
 type factList struct {
 	f    fact
 	prev *factList
 	n    int    // the facts in the list
-	idx  *hnode // the index of the list; set on a list given out, its head
+	idx  *hnode // the index of the list, by root; set on its head
 	// nulls counts the paths with a null fact (F14 4.1), on the head too.
 	nulls int
 }
 
-// pathFacts are the facts about one path, as the index holds them. A value
-// is never changed: the index puts a new one in its place.
+// pnode is the node of a path in the index: the facts about the path, and
+// the nodes of the paths one key longer, by key. A node is never changed:
+// the index puts a new one in its place.
+type pnode struct {
+	pf   pathFacts
+	kids *hnode
+}
+
+// pathFacts are the facts about one path, as the index holds them.
 type pathFacts struct {
 	nonnull bool // a not-null fact about the path
 	under   bool // a not-null fact about the path or a path that starts with it
@@ -121,35 +130,31 @@ func (f facts) nullCount() int {
 }
 
 // indexFact gives the index with one fact added, and whether the fact was
-// new to the path's entry: for a null fact, the path's first.
+// new to the path's entry: for a null fact, the path's first. The nodes on
+// the way to the fact's path are copied, from the leaf up; a not-null fact
+// marks each of them under.
 func indexFact(idx *hnode, x fact) (*hnode, bool) {
-	k := pathKey(x.p)
-	var e pathFacts
-	if old := idx.get(k); old != nil {
-		e = *old
+	rk := rootKey(x.p.root)
+	// The nodes on the way, nil past the paths indexed.
+	way := make([]*pnode, len(x.p.keys)+1)
+	way[0] = idx.get(rk)
+	for i, k := range x.p.keys {
+		if way[i] == nil {
+			break
+		}
+		way[i+1] = way[i].kids.get(k)
 	}
+	var leaf pnode
+	if old := way[len(x.p.keys)]; old != nil {
+		leaf = *old
+	}
+	e := &leaf.pf
 	switch x.kind {
 	case factNonnull:
 		if e.nonnull && e.under {
 			return idx, false
 		}
 		e.nonnull, e.under = true, true
-		idx = idx.put(k, &e)
-		// Each path the fact's path starts with is covered. A path covered
-		// before has its own start covered already.
-		for j := len(x.p.keys) - 1; j >= 0; j-- {
-			pk := pathKey(path{root: x.p.root, keys: x.p.keys[:j]})
-			var pe pathFacts
-			if old := idx.get(pk); old != nil {
-				if old.under {
-					break
-				}
-				pe = *old
-			}
-			pe.under = true
-			idx = idx.put(pk, &pe)
-		}
-		return idx, true
 	case factNull:
 		if e.null {
 			return idx, false
@@ -162,14 +167,63 @@ func indexFact(idx *hnode, x fact) (*hnode, bool) {
 	default: // factNotConforms
 		e.applied = &appFact{f: x, prev: e.applied}
 	}
-	return idx.put(k, &e), true
+	n := &leaf
+	for i := len(x.p.keys) - 1; i >= 0; i-- {
+		var up pnode
+		if old := way[i]; old != nil {
+			up = *old
+		}
+		if x.kind == factNonnull {
+			// Each path the fact's path starts with is covered.
+			up.pf.under = true
+		}
+		up.kids = up.kids.put(x.p.keys[i], n)
+		n = &up
+	}
+	return idx.put(rk, n), true
 }
 
-func (f facts) entry(p path) *pathFacts {
+// rootKey is the key of a path's root in the index.
+func rootKey(root int) string {
+	return string(binary.AppendVarint(nil, int64(root)))
+}
+
+// cursor is the place of a path in the index, found by walking down from
+// its root; nil when no fact's path starts with the path, and then none
+// starts with a longer one.
+type cursor struct{ n *pnode }
+
+// at is the cursor of the path p.
+func (f facts) at(p path) cursor {
 	if f == nil {
-		return nil
+		return cursor{}
 	}
-	return f.idx.get(pathKey(p))
+	n := f.idx.get(rootKey(p.root))
+	for _, k := range p.keys {
+		if n == nil {
+			break
+		}
+		n = n.kids.get(k)
+	}
+	return cursor{n}
+}
+
+// step is the cursor of the path one key longer.
+func (c cursor) step(k string) cursor {
+	if c.n == nil {
+		return c
+	}
+	return cursor{c.n.kids.get(k)}
+}
+
+// covers reports whether some fact's path starts with the cursor's path.
+func (c cursor) covers() bool { return c.n != nil && c.n.pf.under }
+
+func (f facts) entry(p path) *pathFacts {
+	if c := f.at(p); c.n != nil {
+		return &c.n.pf
+	}
+	return nil
 }
 
 // covers reports whether some fact's path starts with p: then p is not
@@ -191,9 +245,14 @@ func (f facts) isNull(p path) bool {
 // item 10): a type does not surely fit, and in without an alternative or a
 // variant stays.
 func (f facts) apply(t *types.Type, nn bool, p path) *types.Type {
+	return f.at(p).apply(t, nn)
+}
+
+// apply is facts.apply for the cursor's path.
+func (c cursor) apply(t *types.Type, nn bool) *types.Type {
 	var last *appFact
-	if e := f.entry(p); e != nil {
-		last = e.applied
+	if c.n != nil {
+		last = c.n.pf.applied
 	}
 	if last == nil {
 		if nn {
@@ -312,22 +371,10 @@ func orFacts(a, b facts) facts {
 	return push(nil, out)
 }
 
-// pathKey is the key of a path in the index: its root and its keys, each
-// key with its length before it, so two paths have one key only when they
-// are equal.
-func pathKey(p path) string {
-	b := make([]byte, 0, 8+8*len(p.keys))
-	b = binary.AppendVarint(b, int64(p.root))
-	for _, k := range p.keys {
-		b = binary.AppendUvarint(b, uint64(len(k)))
-		b = append(b, k...)
-	}
-	return string(b)
-}
-
-// The index is a hash trie that shares its parts: a put copies the nodes
-// on the way to its key and no other, so each list of facts keeps its own
-// index at a cost of a few nodes for each fact.
+// The keys of one level of the index are in a hash trie that shares its
+// parts: a put copies the nodes on the way to its key and no other, so each
+// list of facts keeps its own index at a cost of a few nodes for each key of
+// a fact's path.
 
 var hseed = maphash.MakeSeed()
 
@@ -347,11 +394,11 @@ type hkid struct {
 type hleaf struct {
 	hash uint64
 	key  string
-	val  *pathFacts
+	val  *pnode
 	next *hleaf // another key of the same hash
 }
 
-func (n *hnode) get(key string) *pathFacts {
+func (n *hnode) get(key string) *pnode {
 	h := maphash.String(hseed, key)
 	for shift := uint(0); n != nil; shift += hbits {
 		bit := uint16(1) << ((h >> shift) & (1<<hbits - 1))
@@ -373,7 +420,7 @@ func (n *hnode) get(key string) *pathFacts {
 }
 
 // put gives the index with key's value set.
-func (n *hnode) put(key string, val *pathFacts) *hnode {
+func (n *hnode) put(key string, val *pnode) *hnode {
 	h := maphash.String(hseed, key)
 	if n == nil {
 		n = &hnode{}

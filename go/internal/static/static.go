@@ -1061,7 +1061,11 @@ func (w *walker) expr(n syntax.Node, s *scope) {
 			}
 			if a.Guard != nil {
 				for _, k := range own {
-					lits[k]--
+					// A count that falls to zero is dropped, so guarded arms
+					// leave nothing in lits.
+					if lits[k]--; lits[k] == 0 {
+						delete(lits, k)
+					}
 				}
 				w.expr(a.Guard, s)
 			} else if a.Default {
