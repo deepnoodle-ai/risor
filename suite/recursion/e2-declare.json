@@ -653,7 +653,10 @@
     "limits": {
      "steps": 1000000,
      "allocation": 1000000,
-     "depth": 200
+     "depth": 200,
+     "chain": 256,
+     "variants": 256,
+     "merges": 32
     },
     "variables": {
      "t": "Tree",
@@ -708,7 +711,10 @@
     "limits": {
      "steps": 1000000,
      "allocation": 1000000,
-     "depth": 200
+     "depth": 200,
+     "chain": 256,
+     "variants": 256,
+     "merges": 32
     },
     "variables": {
      "t": "Node"
@@ -1200,7 +1206,10 @@
     "limits": {
      "steps": 1000000,
      "allocation": 1000000,
-     "depth": 200
+     "depth": 200,
+     "chain": 256,
+     "variants": 256,
+     "merges": 32
     },
     "variables": {
      "t": "Aye"
@@ -2347,7 +2356,10 @@
     "limits": {
      "steps": 1000000,
      "allocation": 1000000,
-     "depth": 200
+     "depth": 200,
+     "chain": 256,
+     "variants": 256,
+     "merges": 32
     },
     "variables": {
      "x": "Tree"
@@ -2389,7 +2401,10 @@
     "limits": {
      "steps": 1000000,
      "allocation": 1000000,
-     "depth": 200
+     "depth": 200,
+     "chain": 256,
+     "variants": 256,
+     "merges": 32
     },
     "variables": {
      "x": "Xs"

@@ -24,7 +24,10 @@
      "limits": {
       "steps": 1000000,
       "allocation": 1000000,
-      "depth": 200
+      "depth": 200,
+      "chain": 256,
+      "variants": 256,
+      "merges": 32
      },
      "variables": {
       "a": "int | null",
@@ -57,7 +60,10 @@
      "limits": {
       "steps": 1000000,
       "allocation": 1000000,
-      "depth": 200
+      "depth": 200,
+      "chain": 256,
+      "variants": 256,
+      "merges": 32
      },
      "variables": {
       "a": "int | null",
@@ -83,7 +89,10 @@
      "limits": {
       "steps": 1000000,
       "allocation": 1000000,
-      "depth": 200
+      "depth": 200,
+      "chain": 256,
+      "variants": 256,
+      "merges": 32
      },
      "variables": {
       "a": "int | null",
@@ -122,7 +131,10 @@
      "limits": {
       "steps": 1000000,
       "allocation": 1000000,
-      "depth": 200
+      "depth": 200,
+      "chain": 256,
+      "variants": 256,
+      "merges": 32
      },
      "variables": {
       "a": "int | null",
@@ -175,7 +187,10 @@
      "limits": {
       "steps": 1000000,
       "allocation": 1000000,
-      "depth": 200
+      "depth": 200,
+      "chain": 256,
+      "variants": 256,
+      "merges": 32
      },
      "variables": {
       "a": "int | null",
@@ -223,7 +238,10 @@
      "limits": {
       "steps": 1000000,
       "allocation": 1000000,
-      "depth": 200
+      "depth": 200,
+      "chain": 256,
+      "variants": 256,
+      "merges": 32
      },
      "variables": {
       "a": "int | null",
@@ -270,7 +288,10 @@
      "limits": {
       "steps": 1000000,
       "allocation": 1000000,
-      "depth": 200
+      "depth": 200,
+      "chain": 256,
+      "variants": 256,
+      "merges": 32
      },
      "variables": {
       "a": "int | null",
