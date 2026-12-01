@@ -3771,5 +3771,160 @@
     }
    ]
   }
+ },
+ {
+  "name": "bad-type: a named type whose field is a reference in one variant and a record in another",
+  "types": [
+   {
+    "name": "Root",
+    "type": "{k: \"a\", x: Root} | {k: \"b\", x: {y: int}}"
+   }
+  ],
+  "source": "1",
+  "expect": {
+   "phase": "declare",
+   "diagnostics": [
+    {
+     "code": "bad-type"
+    }
+   ]
+  }
+ },
+ {
+  "name": "bad-type: a recursive named type whose type is any",
+  "types": [
+   {
+    "name": "Weird",
+    "type": "any | Weird[]"
+   }
+  ],
+  "source": "1",
+  "expect": {
+   "phase": "declare",
+   "diagnostics": [
+    {
+     "code": "bad-type"
+    }
+   ]
+  }
+ },
+ {
+  "name": "bad-type: a schema's union whose field is a reference in one variant and a record in another",
+  "schemas": {
+   "v": {
+    "schema": {
+     "$defs": {
+      "root": {
+       "oneOf": [
+        {
+         "type": "object",
+         "properties": {
+          "k": {
+           "const": "a"
+          },
+          "x": {
+           "$ref": "#/$defs/root"
+          }
+         },
+         "required": [
+          "k",
+          "x"
+         ],
+         "additionalProperties": false
+        },
+        {
+         "type": "object",
+         "properties": {
+          "k": {
+           "const": "b"
+          },
+          "x": {
+           "type": "object",
+           "properties": {
+            "y": {
+             "type": "integer"
+            }
+           },
+           "required": [
+            "y"
+           ],
+           "additionalProperties": false
+          }
+         },
+         "required": [
+          "k",
+          "x"
+         ],
+         "additionalProperties": false
+        }
+       ]
+      }
+     },
+     "$ref": "#/$defs/root"
+    }
+   }
+  },
+  "source": "1",
+  "expect": {
+   "phase": "declare",
+   "diagnostics": [
+    {
+     "code": "bad-type"
+    }
+   ]
+  }
+ },
+ {
+  "name": "a schema's union whose field is a reference in one variant and an int in another",
+  "schemas": {
+   "v": {
+    "schema": {
+     "$defs": {
+      "root": {
+       "oneOf": [
+        {
+         "type": "object",
+         "properties": {
+          "k": {
+           "const": "a"
+          },
+          "x": {
+           "$ref": "#/$defs/root"
+          }
+         },
+         "required": [
+          "k",
+          "x"
+         ],
+         "additionalProperties": false
+        },
+        {
+         "type": "object",
+         "properties": {
+          "k": {
+           "const": "b"
+          },
+          "x": {
+           "type": "integer"
+          }
+         },
+         "required": [
+          "k",
+          "x"
+         ],
+         "additionalProperties": false
+        }
+       ]
+      }
+     },
+     "$ref": "#/$defs/root"
+    }
+   }
+  },
+  "source": "v.x",
+  "expect": {
+   "type": "int | Root",
+   "sites": []
+  }
  }
 ]

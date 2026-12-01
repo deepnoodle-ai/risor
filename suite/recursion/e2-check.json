@@ -2985,5 +2985,97 @@
     }
    ]
   }
+ },
+ {
+  "name": "the fields of a union: a reference in one variant and an int in another",
+  "source": "type Root = {k: \"a\", x: Root} | {k: \"b\", x: int}; const r = {k: \"b\", x: 1} as Root; r.x",
+  "expect": {
+   "type": "int | Root"
+  }
+ },
+ {
+  "name": "the fields of a union: a complete reference beside a record is unfolded",
+  "source": "type Tree = {kids: Tree[]}; type Uu = {k: \"a\", x: Tree} | {k: \"b\", x: {y: int}}; const r = {k: \"b\", x: {y: 1}} as Uu; r.x",
+  "expect": {
+   "type": "{kids?: Tree[], y?: int}"
+  }
+ },
+ {
+  "name": "the fields of a union: two references of different kinds",
+  "source": "type Aa = {k: \"a\", x: Aa} | {k: \"b\", x: Ls}; type Ls = Aa[]; const r = {k: \"b\", x: []} as Aa; r.x",
+  "expect": {
+   "type": "Aa | Ls"
+  }
+ },
+ {
+  "name": "Unite: two recursive records tested with || are narrowed by their tag",
+  "source": "type Aa = {tag: \"a\", kids: Aa[]}; type Bb = {tag: \"b\", kids: Bb[], n: int}; if (x is Aa || x is Bb) { if (x.tag == \"b\") { x.n } else { 0 } } else { 0 }",
+  "env": "{x: any}",
+  "expect": {
+   "type": "int"
+  }
+ },
+ {
+  "name": "Unite: two recursive records give the union of their definitions",
+  "source": "type Aa = {tag: \"a\", kids: Aa[]}; type Bb = {tag: \"b\", kids: Bb[], n: int}; if (x is Aa || x is Bb) { x } else { null }",
+  "env": "{x: any}",
+  "expect": {
+   "type": "{kids: Aa[], tag: \"a\"} | {kids: Bb[], n: int, tag: \"b\"} | null"
+  }
+ },
+ {
+  "name": "Unite: a recursive record and a record of another tag",
+  "source": "type Aa = {tag: \"a\", kids: Aa[]}; type Bb = {tag: \"b\", kids: Bb[], n: int}; if (x is Aa || x is {tag: \"c\"}) { x } else { null }",
+  "env": "{x: any}",
+  "expect": {
+   "type": "{kids: Aa[], tag: \"a\"} | {tag: \"c\"} | null"
+  }
+ },
+ {
+  "name": "Unite: a recursive record and a record of its tag join",
+  "source": "type Aa = {tag: \"a\", kids: Aa[]}; type Bb = {tag: \"b\", kids: Bb[], n: int}; if (x is Aa || x is {tag: \"a\", m: int}) { x } else { null }",
+  "env": "{x: any}",
+  "expect": {
+   "type": "{kids?: Aa[], m?: int, tag: \"a\"} | null"
+  }
+ },
+ {
+  "name": "Unite: a recursive union and a record of a new tag",
+  "source": "type Expr = {k: \"num\", v: float} | {k: \"neg\", e: Expr}; if (x is Expr || x is {k: \"str\", s: string}) { x.k == \"str\" ? x.s : \"\" } else { \"\" }",
+  "env": "{x: any}",
+  "expect": {
+   "type": "string"
+  }
+ },
+ {
+  "name": "Unite: a recursive union and one of its own variants",
+  "source": "type Expr = {k: \"num\", v: float} | {k: \"neg\", e: Expr}; if (x is Expr || x is {k: \"num\", v: float}) { x } else { null }",
+  "env": "{x: any}",
+  "expect": {
+   "type": "Expr | null"
+  }
+ },
+ {
+  "name": "Unite: one reference on both sides",
+  "source": "type Expr = {k: \"num\", v: float} | {k: \"neg\", e: Expr}; if (x is Expr || x is Expr | null) { x } else { null }",
+  "env": "{x: any}",
+  "expect": {
+   "type": "Expr | null"
+  }
+ },
+ {
+  "name": "Unite: a reference and an int",
+  "source": "type Expr = {k: \"num\", v: float} | {k: \"neg\", e: Expr}; if (x is Expr || x is int) { x } else { null }",
+  "env": "{x: any}",
+  "expect": {
+   "type": "int | Expr | null"
+  }
+ },
+ {
+  "name": "the fields of a union: a complete reference of a later line beside a record is unfolded",
+  "source": "type Uu = {k: \"a\", x: Tree} | {k: \"b\", x: {y: int}}; type Tree = {kids: Tree[]}; const r = {k: \"b\", x: {y: 1}} as Uu; r.x",
+  "expect": {
+   "type": "{kids?: Tree[], y?: int}"
+  }
  }
 ]
