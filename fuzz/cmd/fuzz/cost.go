@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -94,11 +95,12 @@ func (cs *costState) describe(v violation) string {
 }
 
 type costState struct {
-	cfg  *config
-	cc   *costConfig
-	base []baseline
-	log  *os.File
-	mu   sync.Mutex
+	cfg    *config
+	cc     *costConfig
+	base   []baseline
+	log    io.WriteCloser
+	logErr error // the first error of a write to log
+	mu     sync.Mutex
 	// one runs one case alone at a time: its numbers are not shared with
 	// another heavy run, and at most one child is past the screen's memory.
 	one sync.Mutex
@@ -237,7 +239,7 @@ func (cs *costState) screen(k int, cases []*gen.Case) []meas {
 	}
 	b := cs.base[k]
 	path := cs.file(cases)
-	r, err := cs.cfg.impls[k].RunGuarded(path, impl.Guard{Timeout: b.wall + cs.screenTime(), MaxRSS: b.rss + cs.screenMem()})
+	r, err := cs.cfg.impls[k].RunGuarded(path, impl.Guard{Timeout: b.wall + cs.screenTime(), MaxRSS: capRSS(b.rss+cs.screenMem(), cs.cc.maxRSS)})
 	os.Remove(path)
 	out := make([]meas, len(cases))
 	if err != nil {
@@ -382,7 +384,7 @@ func (cs *costState) over(v violation, c *gen.Case, m meas) bool {
 		return m.killed == "memory" || m.rss > cc.floorMem && float64(m.rss) > float64(cc.memRate)*work(c, m)
 	}
 	if m.killed != "" {
-		return true
+		return stopMatches(v.rule, m.killed)
 	}
 	least := cs.least(v, c)
 	if v.isTime() {
@@ -412,6 +414,30 @@ func (cs *costState) least(v violation, c *gen.Case) int64 {
 	return least
 }
 
+// capRSS gives a memory limit no higher than the guard of -maxrss, when
+// there is one (cap > 0).
+func capRSS(limit, cap int64) int64 {
+	if cap > 0 {
+		return min(limit, cap)
+	}
+	return limit
+}
+
+// stopMatches says whether a run a guard stopped with killed ("timeout",
+// "memory" or "output") is over for rule: only a stop of the resource the
+// rule measures.
+func stopMatches(rule, killed string) bool {
+	switch {
+	case rule == "budget:output":
+		return killed == "output"
+	case strings.HasSuffix(rule, ":time"):
+		return killed == "timeout"
+	case strings.HasSuffix(rule, ":memory"):
+		return killed == "memory"
+	}
+	return false
+}
+
 // guardFor gives the guard of a test of rule v on case c: the run is
 // stopped as soon as it is surely over, which bounds the cost of shrinking.
 func (cs *costState) guardFor(v violation, c *gen.Case) impl.Guard {
@@ -420,13 +446,13 @@ func (cs *costState) guardFor(v violation, c *gen.Case) impl.Guard {
 	g := impl.Guard{Timeout: cc.kill}
 	switch v.rule {
 	case "budget:time":
-		g.Timeout = b.wall + cc.budget + slack
+		g.Timeout = min(cc.kill, b.wall+cc.budget+slack)
 	case "budget:memory":
-		g.MaxRSS = b.rss + cc.budgetMem
+		g.MaxRSS = capRSS(b.rss+cc.budgetMem, cc.maxRSS)
 	case "charge:time":
 		g.Timeout = min(cc.kill, b.wall+max(cc.charge, time.Duration(float64(cc.rate)*workMax(c)))+slack)
 	case "charge:memory":
-		g.MaxRSS = min(cc.maxRSS, b.rss+max(cc.floorMem, int64(float64(cc.memRate)*workMax(c))))
+		g.MaxRSS = capRSS(b.rss+max(cc.floorMem, int64(float64(cc.memRate)*workMax(c))), cc.maxRSS)
 	}
 	return g
 }
@@ -440,11 +466,13 @@ func (cs *costState) still(v violation, c *gen.Case) bool {
 		if v.isTime() {
 			g.Timeout = min(cs.cc.kill, b.wall+max(cs.cc.floor, time.Duration(cs.cc.ratio*float64(max(time.Duration(least), time.Millisecond))))+slack)
 		} else {
-			g.MaxRSS = min(cs.cc.maxRSS, b.rss+max(cs.cc.floorMem, int64(cs.cc.ratio*float64(max(least, mb)))))
+			g.MaxRSS = capRSS(b.rss+max(cs.cc.floorMem, int64(cs.cc.ratio*float64(max(least, mb)))), cs.cc.maxRSS)
 		}
 		m := cs.aloneGuarded(v.impl, c, g)
 		if m.killed != "" {
-			return true
+			// Only a stop of the rule's own resource is over: a time-ratio
+			// probe stopped by the memory guard says nothing of its time.
+			return stopMatches(v.rule, m.killed)
 		}
 		if m.r.fail != "" {
 			return false
@@ -524,8 +552,12 @@ func costFuzz(cfg *config, cc *costConfig) int {
 			fmt.Fprintln(os.Stderr, "fuzz:", err)
 			return 2
 		}
-		defer f.Close()
 		cs.log = f
+		defer func() {
+			if cs.log != nil {
+				cs.log.Close()
+			}
+		}()
 	}
 	if err := cs.measureBase(); err != nil {
 		fmt.Fprintln(os.Stderr, "fuzz:", err)
@@ -599,10 +631,28 @@ func costFuzz(cfg *config, cc *costConfig) int {
 		}
 	}
 	fmt.Printf("%d cases, %d findings, %d distinct\n", total, findings, len(order))
+	if err := cs.closeLog(); err != nil {
+		fmt.Fprintln(os.Stderr, "fuzz: -costlog:", err)
+		return 2
+	}
 	if findings > 0 {
 		return 1
 	}
 	return 0
+}
+
+// closeLog closes the per-case log, and gives the first error of a write or
+// of the close.
+func (cs *costState) closeLog() error {
+	if cs.log == nil {
+		return nil
+	}
+	err := cs.log.Close()
+	cs.log = nil
+	if cs.logErr != nil {
+		return cs.logErr
+	}
+	return err
 }
 
 // oneCase judges one case, and shrinks and writes its findings. It gives
@@ -634,10 +684,12 @@ func (cs *costState) oneCase(round, index int, c *gen.Case, row []meas, groups m
 	// stop.
 	var names []string
 	var rs []res
+	var ks []int
 	for k, m := range row {
 		if m.killed == "" {
 			names = append(names, cfg.impls[k].Name)
 			rs = append(rs, m.r)
+			ks = append(ks, k)
 		}
 	}
 	if sig := signatureOf(names, rs); sig != "" && len(rs) > 1 {
@@ -653,7 +705,7 @@ func (cs *costState) oneCase(round, index int, c *gen.Case, row []meas, groups m
 				*order = append(*order, key)
 			}
 			if groups[key] <= cfg.maxPerKind {
-				cs.writeOutcome(round, index, c, sig)
+				cs.writeOutcome(round, index, c, sig, ks)
 			}
 		}
 	}
@@ -760,20 +812,31 @@ func signatureOf(names []string, rs []res) string {
 }
 
 // writeOutcome shrinks a case whose outcomes differ, by its sizes and then
-// as the differential mode does, and writes it.
-func (cs *costState) writeOutcome(round, index int, c *gen.Case, sig string) {
+// as the differential mode does, and writes it. sig was signed over the
+// implementations of index ks, those no cost guard stopped; the shrinking
+// signs each candidate over the same ones, and runs only them. The case left
+// is then run once in every implementation, under the guards of the
+// differential mode (-timeout and -maxrss), so that the file holds a line
+// of each; the difference written is still the one over ks.
+func (cs *costState) writeOutcome(round, index int, c *gen.Case, sig string, ks []int) {
 	cfg := cs.cfg
 	small := c
 	if cfg.shrink {
-		small = shrinkDiff(cfg, c, sig)
+		small = shrinkDiff(cfg, c, sig, ks)
 	}
 	final := runAll(cfg, []*gen.Case{small})
 	row := make([]res, len(cfg.impls))
 	for k := range cfg.impls {
 		row[k] = final[k][0]
 	}
+	var compared []string
+	if len(ks) < len(cfg.impls) {
+		for _, k := range ks {
+			compared = append(compared, cfg.impls[k].Name)
+		}
+	}
 	path := filepath.Join(cfg.out, fmt.Sprintf("cost-%d-%d-%d-outcome.json", cfg.seed, round, index))
-	writeFinding(cfg, path, round, index, c, small, row, sig)
+	writeFinding(cfg, path, round, index, c, small, row, sig, compared)
 	fmt.Printf("finding %s: outcomes differ: %s: %s\n", path, clip(shapeOf(small), 80), sig)
 }
 
@@ -867,15 +930,19 @@ func (cs *costState) writeCost(path string, round, index int, worst violation, o
 		fmt.Fprintf(&b, "    %q: %s%s\n", cfg.impls[k].Name, raw, sep)
 	}
 	b.WriteString("  },\n")
-	fmt.Fprintf(&b, "  \"case\": %s\n}\n", small.JSON())
+	fmt.Fprintf(&b, "  \"case\": %s,\n", small.JSON())
+	// The case as generated, so -replay runs it when the shrunk case was
+	// not confirmed.
+	fmt.Fprintf(&b, "  \"original\": %s\n}\n", orig.JSON())
 	if err := os.WriteFile(path, b.Bytes(), 0o644); err != nil {
 		fmt.Fprintln(os.Stderr, "fuzz:", err)
 	}
 }
 
-// logCase writes one line of the per-case log.
+// logCase writes one line of the per-case log. The first error of a write
+// is kept, and costFuzz reports it.
 func (cs *costState) logCase(c *gen.Case, row []meas, vs []violation) {
-	if cs.log == nil {
+	if cs.log == nil || cs.logErr != nil {
 		return
 	}
 	var rules []string
@@ -884,6 +951,8 @@ func (cs *costState) logCase(c *gen.Case, row []meas, vs []violation) {
 	}
 	rj, _ := json.Marshal(rules)
 	sj, _ := json.Marshal(shapeOf(c))
-	fmt.Fprintf(cs.log, "{\"name\": %q, \"mode\": %q, \"shape\": %s, \"source_size\": %d, \"cost\": %s, \"rules\": %s}\n",
-		c.Name, c.Mode, sj, utf8.RuneCountInString(c.Text()), cs.numbers(row), rj)
+	if _, err := fmt.Fprintf(cs.log, "{\"name\": %q, \"mode\": %q, \"shape\": %s, \"source_size\": %d, \"cost\": %s, \"rules\": %s}\n",
+		c.Name, c.Mode, sj, utf8.RuneCountInString(c.Text()), cs.numbers(row), rj); err != nil {
+		cs.logErr = err
+	}
 }

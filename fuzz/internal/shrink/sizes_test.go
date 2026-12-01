@@ -53,3 +53,22 @@ func TestSizes(t *testing.T) {
 		t.Error("a case with no shape changed")
 	}
 }
+
+// When no smaller text keeps the difference, Shrink gives back the case with
+// its shape, so that it is still grouped and rebuilt by its families.
+func TestShrinkKeepsShapeWhenNothingShrinks(t *testing.T) {
+	c := scaledCase(gen.Part{Family: "spine", Sizes: []int{40}, Seed: 3, Use: -1})
+	got := Shrink(c, "d", func(cands []*gen.Case) []string { return make([]string, len(cands)) }, Options{})
+	if got.Shape == nil || got.Source != c.Source {
+		t.Fatalf("the shape was dropped: %v", got.Shape)
+	}
+	// When a candidate keeps it, the text changes and the shape goes.
+	got = Shrink(c, "d", func(cands []*gen.Case) []string {
+		out := make([]string, len(cands))
+		out[0] = "d"
+		return out
+	}, Options{Rounds: 1})
+	if got.Shape != nil || len(got.JSON()) >= len(c.JSON()) {
+		t.Fatalf("a shrunk case kept its shape")
+	}
+}

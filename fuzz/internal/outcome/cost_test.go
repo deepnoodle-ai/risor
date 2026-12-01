@@ -1,6 +1,7 @@
 package outcome
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -38,12 +39,13 @@ func TestDiffDeclareCount(t *testing.T) {
 }
 
 func TestDiffBigField(t *testing.T) {
-	n := BigField/3 + 10
+	// n numbers of two characters each: a canonical form past BigField.
+	n := BigField/2 + 10
 	a := `{"name":"a","phase":null,"value":[` + strings.Repeat("2, ", n) + `1],"steps":0,"units":0}`
 	b := `{"name":"a","phase":null,"value":[` + strings.Repeat("2.0,", n) + `1e0],"steps":0,"units":0}`
 	c := `{"name":"a","phase":null,"value":[` + strings.Repeat("2, ", n) + `3],"steps":0,"units":0}`
 	la := mustParse(t, a)
-	if _, ok := la.Value.(Big); !ok {
+	if !la.IsBig("value") {
 		t.Fatalf("a value of %d bytes was decoded", len(a))
 	}
 	if len(la.Raw) >= len(a) {
@@ -54,6 +56,70 @@ func TestDiffBigField(t *testing.T) {
 	}
 	if d := Diff(la, mustParse(t, c)); d != "value" {
 		t.Errorf("big values that differ compared as %q", d)
+	}
+}
+
+// Two spellings of one value fall on one side of BigField, whatever their
+// lengths as text, and compare equal.
+func TestDiffBigFieldSpellings(t *testing.T) {
+	line := func(v string) *Line {
+		return mustParse(t, `{"name":"a","phase":null,"value":`+v+`,"steps":0,"units":0}`)
+	}
+	// About 30,000 numbers: 60 KB as "2,", 120 KB as "2.0,". One is past
+	// BigField as text and the other is not; their value is under it.
+	n := 30000
+	short := line("[" + strings.Repeat("2,", n) + "2]")
+	long := line("[" + strings.Repeat("2.0, ", n) + "2.00]")
+	if short.IsBig("value") || long.IsBig("value") {
+		t.Errorf("a value of %d numbers is big: %v, %v", n+1, short.IsBig("value"), long.IsBig("value"))
+	}
+	if d := Diff(short, long); d != "" {
+		t.Errorf("2 and 2.0 across the text size differ in %s", d)
+	}
+	// A string past BigField, with one character escaped.
+	s := strings.Repeat("a", BigField+100)
+	plain, esc := line(`"`+s+`"`), line(`"\u0061`+s[1:]+`"`)
+	if !plain.IsBig("value") || !esc.IsBig("value") {
+		t.Fatal("a long string is not big")
+	}
+	if d := Diff(plain, esc); d != "" {
+		t.Errorf("a and \\u0061 differ in %s", d)
+	}
+	if d := Diff(plain, line(`"b`+s[1:]+`"`)); d != "value" {
+		t.Errorf("two long strings that differ compared as %q", d)
+	}
+	// An object past BigField with its keys in two orders, and -0 and 0.
+	var k1, k2 []string
+	for i := range 6000 {
+		k1 = append(k1, fmt.Sprintf(`"key%d": %d`, i, i))
+	}
+	for i := 5999; i >= 0; i-- {
+		k2 = append(k2, fmt.Sprintf(`"key%d": %d.0`, i, i))
+	}
+	o1, o2 := line("{"+strings.Join(k1, ", ")+`, "z": 0}`), line("{"+strings.Join(k2, ",")+`, "z": -0}`)
+	if !o1.IsBig("value") || !o2.IsBig("value") {
+		t.Fatal("a large object is not big")
+	}
+	if d := Diff(o1, o2); d != "" {
+		t.Errorf("an object with its keys in two orders differs in %s", d)
+	}
+	// A list and an object with the same parts differ.
+	xs := strings.Repeat(`"x",`, BigField/3) + `"x"`
+	if d := Diff(line("["+xs+"]"), line(`{"x": [`+xs+`]}`)); d != "value" {
+		t.Errorf("a list and an object compared as %q", d)
+	}
+}
+
+// A big sites or type field is kept, and IsBig says so.
+func TestBigSitesAndType(t *testing.T) {
+	site := `{"class":"dynamic","span":[1,1,1,2]}`
+	sites := "[" + strings.Repeat(site+",", BigField/len(site)+10) + site + "]"
+	l := mustParse(t, `{"name":"a","type":"`+strings.Repeat("x", BigField+10)+`","sites":`+sites+`,"phase":null,"value":1,"steps":0,"units":0}`)
+	if !l.HasSites || !l.IsBig("sites") || l.Sites != nil {
+		t.Errorf("big sites: has %v, big %v", l.HasSites, l.IsBig("sites"))
+	}
+	if !l.HasType || !l.IsBig("type") || l.Type != "" {
+		t.Errorf("big type: has %v, big %v, %q", l.HasType, l.IsBig("type"), l.Type[:min(len(l.Type), 20)])
 	}
 }
 

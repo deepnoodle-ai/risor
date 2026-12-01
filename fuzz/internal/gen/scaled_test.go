@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"math/rand/v2"
 	"sort"
+	"strings"
 	"testing"
 	"unicode/utf8"
 )
@@ -144,5 +145,74 @@ func TestFamiliesUnknown(t *testing.T) {
 	}
 	if _, err := Families(FamilyNames()); err != nil {
 		t.Error(err)
+	}
+}
+
+// The package switches and the entries left out reach scaled cases: no
+// family or choice that needs what is left out is drawn.
+func TestScaledSwitches(t *testing.T) {
+	cases := []struct {
+		name    string
+		opts    Options
+		banned  []string // text the source must not hold
+		family  string   // a family that must not be drawn
+		noTypes bool     // no named types (the case field types)
+	}{
+		{"-noe2", Options{NoE2: true}, nil, "rectype", false},
+		{"-noe1", Options{NoE1: true}, []string{"(q: "}, "", false},
+		{"-nof16", Options{NoF16: true}, []string{"type ", "): ", "(q: ", "(acc: "}, "rectype", false},
+		{"-nof4", Options{NoF4: true}, []string{" as ", " is "}, "union", true},
+		{"-nof6", Options{NoF6: true}, []string{"json."}, "", false},
+		{"-exclude repeat", Options{Exclude: map[string]bool{"repeat": true}}, []string{".repeat("}, "longstr", false},
+		{"-exclude len,fail", Options{Exclude: map[string]bool{"len": true, "fail": true}}, []string{"len(", "fail("}, "", false},
+	}
+	for _, tc := range cases {
+		tc.opts.ScaledShare = 100
+		seen := map[string]bool{}
+		for i := range 300 {
+			c := Generate(nil, tc.opts, 11, 0, i)
+			for _, p := range c.Shape.Parts {
+				seen[p.Family] = true
+			}
+			for _, b := range tc.banned {
+				if strings.Contains(c.Source, b) {
+					t.Fatalf("%s: %s holds %q: %s", tc.name, c.Name, b, c.Shape)
+				}
+			}
+			if tc.family != "" && seen[tc.family] {
+				t.Fatalf("%s: %s draws %s", tc.name, c.Name, tc.family)
+			}
+			if tc.noTypes && len(c.Types) > 0 {
+				t.Fatalf("%s: %s has named types", tc.name, c.Name)
+			}
+			if tc.opts.NoF6 && (len(c.Groups) > 0 || c.JSONLimit != nil) {
+				t.Fatalf("%s: %s turns on groups %v", tc.name, c.Name, c.Groups)
+			}
+			if tc.opts.NoE1 && strings.Contains(c.Shape.Key(), "walk") {
+				t.Fatalf("%s: %s walks", tc.name, c.Name)
+			}
+			// A rebuilt case (shrinking) keeps to the switches too.
+			k := c.Clone()
+			k.Shape = c.Shape.Clone()
+			k.Shape.Build(k)
+			if k.Source != c.Source {
+				t.Fatalf("%s: %s builds two ways", tc.name, c.Name)
+			}
+		}
+		if len(seen) < 5 {
+			t.Errorf("%s: only the families %v", tc.name, seen)
+		}
+	}
+	// A family named by -families that needs what is left out is an error;
+	// with no -families it is left out of the pool.
+	if _, err := ScaledPool(Options{Families: []string{"rectype", "spine"}, NoE2: true}); err == nil || !strings.Contains(err.Error(), "-noe2") {
+		t.Errorf("rectype under -noe2: %v", err)
+	}
+	pool, err := ScaledPool(Options{NoF4: true})
+	if err != nil || strings.Contains(strings.Join(pool, ","), "union") || len(pool) != len(families)-2 {
+		t.Errorf("the pool under -nof4: %v, %v", pool, err)
+	}
+	if _, err := ScaledPool(Options{Families: []string{"longstr"}, Exclude: map[string]bool{"repeat": true}}); err == nil {
+		t.Error("longstr without repeat")
 	}
 }

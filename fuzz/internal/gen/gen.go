@@ -127,7 +127,7 @@ func Seed(seed uint64, round, index int) *rand.Rand {
 func Generate(lib *Library, opts Options, seed uint64, round, index int) *Case {
 	r := Seed(seed, round, index)
 	if opts.ScaledShare > 0 && r.IntN(100) < opts.ScaledShare {
-		return GenerateScaled(r, fmt.Sprintf("r%d-c%d", round, index), opts.Families, opts.NoCheckShare)
+		return GenerateScaled(r, fmt.Sprintf("r%d-c%d", round, index), opts)
 	}
 	g := &Gen{r: r, lib: lib, opts: opts}
 	for _, e := range lib.Functions {

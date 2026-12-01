@@ -1,6 +1,7 @@
 package sound
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/deepnoodle-ai/risor/fuzz/internal/ast"
@@ -115,5 +116,28 @@ func TestJudgeEntryPoint(t *testing.T) {
 	// Plain Judge (non-entry-call) still reports spanless not-conforming as Undecided.
 	if v := Judge(rejLine, nodes); !v.Clean || v.Violation != "" || v.Undecided == "" {
 		t.Errorf("spanless not-conforming on non-entry program: got %+v", v)
+	}
+}
+
+// A field too large to decode is kept as a digest. The judge cannot hold a
+// digest to a type or find a site in it, so it is undecided, never a
+// violation.
+func TestJudgeBigFields(t *testing.T) {
+	p := &ast.Program{Result: &ast.Binary{Op: "+", X: &ast.Member{X: &ast.Ident{Name: "x"}, Name: "a"}, Y: &ast.Num{Text: "1"}}}
+	_, nodes := ast.PrintSpans(p)
+	n := outcome.BigField/2 + 10
+	big := "[" + strings.Repeat("1,", n) + "1]"
+	site := `{"class":"dynamic","span":[1,1,1,4]}`
+	bigSites := "[" + strings.Repeat(site+",", outcome.BigField/len(site)+10) + site + "]"
+	cases := []struct{ name, line, undecided string }{
+		{"a big value", `{"name":"a","type":"string","sites":[],"phase":null,"value":` + big + `,"steps":0,"units":0}`, "the value is too large to inspect"},
+		{"a big type", `{"name":"a","type":"` + strings.Repeat("x", outcome.BigField+10) + `","sites":[],"phase":null,"value":1,"steps":0,"units":0}`, "the type is too large to inspect"},
+		{"big sites at a failure", `{"name":"a","type":"any","sites":` + bigSites + `,"phase":"run","diagnostics":[{"code":"wrong-kind","span":[1,1,1,8],"class":"dynamic","message":"m"}],"steps":1,"units":0}`, "the sites are too large to inspect"},
+	}
+	for _, c := range cases {
+		v := Judge(line(t, c.line), nodes)
+		if v.Violation != "" || v.Promise != 0 || v.Undecided != c.undecided {
+			t.Errorf("%s: violation %q, promise %d, undecided %q", c.name, v.Violation, v.Promise, v.Undecided)
+		}
 	}
 }

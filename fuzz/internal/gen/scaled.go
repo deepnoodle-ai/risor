@@ -33,6 +33,38 @@ type Shape struct {
 	Record bool
 	// Desc is each part's description, as the last Build wrote it.
 	Desc []string
+	// Off is what the case must not use, from the switches of Options.
+	Off Off
+}
+
+// Off names what a scaled case must not use: the forms of the packages that
+// the switches of Options leave out, and the library entries left out
+// (Options.Exclude, which the probe adds to). A family or a choice of one
+// that needs any of them is not drawn.
+type Off struct {
+	F4  bool // as, is, named types, tagged unions (packages F4 and F5)
+	F6  bool // the opt-in groups, json among them
+	F16 bool // type lines and annotations
+	E1  bool // typed recursive lambdas
+	E2  bool // recursive type lines
+	// Exclude names library entries not to call. It is shared, not copied.
+	Exclude map[string]bool
+}
+
+// offOf gives what the switches of o leave out. NoF16 leaves out E1 and E2
+// too, as Options says.
+func offOf(o Options) Off {
+	return Off{F4: o.NoF4, F6: o.NoF6, F16: o.NoF16, E1: o.NoE1 || o.NoF16, E2: o.NoE2 || o.NoF16, Exclude: o.Exclude}
+}
+
+// has says whether every library entry named may be called.
+func (o Off) has(names ...string) bool {
+	for _, n := range names {
+		if o.Exclude[n] {
+			return false
+		}
+	}
+	return true
 }
 
 // Part is one family with its sizes and its own random choices.
@@ -47,7 +79,7 @@ type Part struct {
 
 // Clone copies a shape.
 func (s *Shape) Clone() *Shape {
-	d := &Shape{Record: s.Record, Desc: append([]string(nil), s.Desc...)}
+	d := &Shape{Record: s.Record, Desc: append([]string(nil), s.Desc...), Off: s.Off}
 	for _, p := range s.Parts {
 		p.Sizes = append([]int(nil), p.Sizes...)
 		d.Parts = append(d.Parts, p)
@@ -112,6 +144,8 @@ type family struct {
 	name  string
 	sizes []sizeDef
 	build func(b *sb, p *Part) piece
+	// needs says why the family cannot be drawn under off, or "".
+	needs func(off Off) string
 }
 
 // piece is what one part gives the program.
@@ -138,6 +172,19 @@ type sb struct {
 	have   map[string]bool
 	named  []NamedType
 	groups map[string]bool
+	off    Off
+}
+
+// pickOK picks one of xs that ok allows. With nothing left out it draws as
+// pick does, so a seed makes the same choice it made before the switches.
+func (b *sb) pickOK(xs []string, ok func(string) bool) string {
+	var in []string
+	for _, x := range xs {
+		if ok(x) {
+			in = append(in, x)
+		}
+	}
+	return pick(b.r, in)
 }
 
 var families []family
@@ -145,14 +192,34 @@ var familyByName map[string]*family
 
 func init() {
 	families = []family{
-		{"spine", []sizeDef{{"n", 4, 32000}}, buildSpine},
-		{"literal", []sizeDef{{"n", 4, 60000}}, buildLiteral},
-		{"union", []sizeDef{{"n", 2, 4000}}, buildUnion},
-		{"doubling", []sizeDef{{"depth", 2, 30}, {"uses", 1, 2000}, {"leaf", 1, 65536}}, buildDoubling},
-		{"chain", []sizeDef{{"n", 16, 200000}}, buildChain},
-		{"rectype", []sizeDef{{"n", 2, 400}, {"depth", 1, 120}}, buildRecType},
-		{"longstr", []sizeDef{{"len", 16, 262144}, {"refs", 2, 20000}}, buildLongStr},
-		{"shared", []sizeDef{{"depth", 4, 40}, {"leaf", 1, 4096}}, buildShared},
+		{"spine", []sizeDef{{"n", 4, 32000}}, buildSpine, nil},
+		{"literal", []sizeDef{{"n", 4, 60000}}, buildLiteral, nil},
+		{"union", []sizeDef{{"n", 2, 4000}}, buildUnion, func(o Off) string {
+			if o.F4 {
+				return "tagged unions and as (-nof4)"
+			}
+			return ""
+		}},
+		{"doubling", []sizeDef{{"depth", 2, 30}, {"uses", 1, 2000}, {"leaf", 1, 65536}}, buildDoubling, nil},
+		{"chain", []sizeDef{{"n", 16, 200000}}, buildChain, nil},
+		{"rectype", []sizeDef{{"n", 2, 400}, {"depth", 1, 120}}, buildRecType, func(o Off) string {
+			switch {
+			case o.F16:
+				return "type lines (-nof16)"
+			case o.E2:
+				return "recursive type lines (-noe2)"
+			case o.F4:
+				return "as, is and tagged unions (-nof4)"
+			}
+			return ""
+		}},
+		{"longstr", []sizeDef{{"len", 16, 262144}, {"refs", 2, 20000}}, buildLongStr, func(o Off) string {
+			if !o.has("repeat") {
+				return "the method repeat, left out"
+			}
+			return ""
+		}},
+		{"shared", []sizeDef{{"depth", 4, 40}, {"leaf", 1, 4096}}, buildShared, nil},
 	}
 	familyByName = map[string]*family{}
 	for i := range families {
@@ -169,6 +236,42 @@ func Families(names []string) ([]string, error) {
 		}
 	}
 	return names, nil
+}
+
+// ScaledPool gives the families the generator of scaled shapes draws from
+// under o: those of o.Families (all when it is empty) that need nothing the
+// switches of o leave out. A family named in o.Families that needs what is
+// left out is an error, and so is a pool with no family.
+func ScaledPool(o Options) ([]string, error) {
+	if _, err := Families(o.Families); err != nil {
+		return nil, err
+	}
+	off := offOf(o)
+	names := o.Families
+	if len(names) == 0 {
+		names = FamilyNames()
+	}
+	var pool, out []string
+	for _, n := range names {
+		f := familyByName[n]
+		why := ""
+		if f.needs != nil {
+			why = f.needs(off)
+		}
+		switch {
+		case why == "":
+			pool = append(pool, n)
+		case len(o.Families) > 0:
+			out = append(out, fmt.Sprintf("%s needs %s", n, why))
+		}
+	}
+	if len(out) > 0 {
+		return nil, fmt.Errorf("the family %s", strings.Join(out, "; the family "))
+	}
+	if len(pool) == 0 {
+		return nil, fmt.Errorf("no family of scaled shapes can be drawn with the switches given")
+	}
+	return pool, nil
 }
 
 // FamilyNames gives the names of the families of scaled shapes.
@@ -193,17 +296,19 @@ func skew(r *rand.Rand, lo, hi int) int {
 }
 
 // GenerateScaled makes a scaled case. The seed, the round and the index fix
-// every choice. only, when not empty, names the families to draw from; each
-// is a name that Families accepts.
-func GenerateScaled(r *rand.Rand, name string, only []string, noCheckShare int) *Case {
-	pool := families
-	if len(only) > 0 {
-		pool = nil
-		for _, n := range only {
-			pool = append(pool, *familyByName[n])
-		}
+// every choice. It draws from the families of ScaledPool(o), which the
+// caller has checked, and uses nothing the switches of o leave out.
+func GenerateScaled(r *rand.Rand, name string, o Options) *Case {
+	names, err := ScaledPool(o)
+	if err != nil {
+		panic("gen: " + err.Error())
 	}
-	s := &Shape{Record: r.IntN(2) == 0}
+	var pool []family
+	for _, n := range names {
+		pool = append(pool, *familyByName[n])
+	}
+	s := &Shape{Record: r.IntN(2) == 0, Off: offOf(o)}
+	noCheckShare := o.NoCheckShare
 	k := 1
 	switch x := r.IntN(10); {
 	case x >= 9:
@@ -224,8 +329,10 @@ func GenerateScaled(r *rand.Rand, name string, only []string, noCheckShare int) 
 	}
 	c := &Case{Name: name, Mode: Scaled, Shape: s}
 	if r.IntN(4) == 0 {
-		n := pick(r, []int{0, 1, 7, 64, 1000, 65536, 1_000_000, 5_000_000})
-		c.JSONLimit = &n
+		// The case field jsonLimit is package F6's (11.2 item 6).
+		if n := pick(r, []int{0, 1, 7, 64, 1000, 65536, 1_000_000, 5_000_000}); !s.Off.F6 {
+			c.JSONLimit = &n
+		}
 	}
 	c.NoCheck = r.IntN(100) < noCheckShare
 	if r.IntN(10) == 0 {
@@ -276,7 +383,7 @@ func varsSize(c *Case) int {
 // Build writes the source, the variables, the named types and the groups of
 // the case from the shape.
 func (s *Shape) Build(c *Case) {
-	b := &sb{have: map[string]bool{}, groups: map[string]bool{}}
+	b := &sb{have: map[string]bool{}, groups: map[string]bool{}, off: s.Off}
 	var types, consts, exprs []string
 	refs := make([]*ref, len(s.Parts))
 	s.Desc = make([]string, len(s.Parts))
@@ -378,9 +485,9 @@ var boolOperands = []string{"bool", "notnull", "eqnull", "isrec", "neq", "islit"
 // a spine's cost lies.
 var spineOperands = append(append(append([]string(nil), valueOperands...), boolOperands...), "rec", "rec", "isrec", "isrec")
 
-// operand picks one of the tags given.
+// operand picks one of the tags given. A test of is needs F4.
 func (b *sb) operand(tags []string) operand {
-	tag := pick(b.r, tags)
+	tag := b.pickOK(tags, func(t string) bool { return !b.off.F4 || t != "isrec" && t != "islit" })
 	if tag == "ref" && b.use == nil {
 		tag = "rec"
 	}
@@ -467,7 +574,7 @@ func joinN(n int, sep string, at func(int) string) string {
 // parentheses.
 func buildSpine(b *sb, p *Part) piece {
 	n := p.Sizes[0]
-	op := pick(b.r, []string{"&&", "||", "??", "?:", "mix", "is"})
+	op := b.pickOK([]string{"&&", "||", "??", "?:", "mix", "is"}, func(x string) bool { return x != "is" || !b.off.F4 })
 	switch op {
 	case "is":
 		t := pick(b.r, []string{"any", "string", "bool", `"a1"`, "int | null", "{tag: string}", "string[]"})
@@ -588,7 +695,7 @@ func unionField(style string, i int) (name, typ string, val any) {
 func buildUnion(b *sb, p *Part) piece {
 	n := p.Sizes[0]
 	style := pick(b.r, []string{"same", "distinct", "mixed"})
-	decl := pick(b.r, []string{"line", "line", "types"})
+	decl := b.pickOK([]string{"line", "line", "types"}, func(d string) bool { return d != "line" || !b.off.F16 })
 	narrow := pick(b.r, []string{"match", "matchdefault", "ifchain", "or", "and", "is", "in"})
 	sel := int(b.r.Float64() * float64(n))
 	tname := fmt.Sprintf("Un%d", b.k)
@@ -726,7 +833,21 @@ func buildDoubling(b *sb, p *Part) piece {
 	leaves := []string{"num", "str", "long", "null", "list", "rec", "var", "ref"}
 	la := pick(b.r, leaves)
 	lb := pick(b.r, leaves)
-	use := pick(b.r, []string{"join", "joinconsts", "list", "is", "spread", "diag", "try", "coalesce", "template", "isternary", "match", "as", "eq", "result", "string", "json", "fail"})
+	use := b.pickOK([]string{"join", "joinconsts", "list", "is", "spread", "diag", "try", "coalesce", "template", "isternary", "match", "as", "eq", "result", "string", "json", "fail"}, func(u string) bool {
+		switch u {
+		case "joinconsts", "diag", "eq", "result":
+			return true
+		case "is", "isternary", "as":
+			return !b.off.F4 && b.off.has("len")
+		case "string":
+			return b.off.has("len", "string")
+		case "json":
+			return !b.off.F6 && b.off.has("len", "json.stringify")
+		case "fail":
+			return b.off.has("fail")
+		}
+		return b.off.has("len")
+	})
 	pc := piece{desc: fmt.Sprintf("doubling %s %s %s/%s", use, container, la, lb)}
 	a := b.doublingChain(&pc, "a", container, b.leafText(la, leafLen), depth)
 	bb := func() string { return b.doublingChain(&pc, "b", container, b.leafText(lb, leafLen), depth) }
@@ -852,7 +973,7 @@ func recValue(depth int, link func(inner any) any, base any) any {
 func buildRecType(b *sb, p *Part) piece {
 	n, depth := p.Sizes[0], p.Sizes[1]
 	form := pick(b.r, []string{"fields", "fields", "clash", "any", "twin", "cycle", "json"})
-	use := pick(b.r, []string{"as", "is", "walk", "match", "join", "isor", "list"})
+	use := b.pickOK([]string{"as", "is", "walk", "match", "join", "isor", "list"}, func(u string) bool { return u != "walk" || !b.off.E1 })
 	pc := piece{desc: "rectype " + form + " " + use, kind: "any"}
 	c := b.varC()
 	x := b.name("x")
@@ -968,7 +1089,19 @@ func buildLongStr(b *sb, p *Part) piece {
 	unit := pick(b.r, []string{"x", "ab", "é", "😀", "x😀"})
 	units := max(1, length/utf8.RuneCountInString(unit))
 	src := pick(b.r, []string{"lit", "repeat", "host"})
-	use := pick(b.r, []string{"list", "join", "repeat", "split", "replaceAll", "startsWith", "sort", "template", "mapkey", "eq", "unique", "indexOf", "in", "concat", "len", "groupBy", "json", "match"})
+	use := b.pickOK([]string{"list", "join", "repeat", "split", "replaceAll", "startsWith", "sort", "template", "mapkey", "eq", "unique", "indexOf", "in", "concat", "len", "groupBy", "json", "match"}, func(u string) bool {
+		switch u {
+		case "join", "repeat", "replaceAll", "startsWith", "sort", "indexOf", "groupBy":
+			return b.off.has(u)
+		case "split", "unique":
+			return b.off.has(u, "len")
+		case "concat", "len":
+			return b.off.has("len")
+		case "json":
+			return !b.off.F6 && b.off.has("len", "json.stringify")
+		}
+		return true
+	})
 	pc := piece{desc: "longstr " + use + " " + src, kind: "any"}
 	s, s2 := b.name("s"), b.name("t")
 	long := strings.Repeat(unit, units)
@@ -1040,12 +1173,25 @@ func buildShared(b *sb, p *Part) piece {
 	depth, leafLen := p.Sizes[0], p.Sizes[1]
 	container := pick(b.r, []string{"list", "rec", "mixed"})
 	leaf := pick(b.r, []string{"num", "str", "long", "null", "rec", "ref"})
-	use := pick(b.r, []string{"result", "result", "fail", "trycatch", "wrap", "json", "string", "template", "lenjson", "listof"})
+	use := b.pickOK([]string{"result", "result", "fail", "trycatch", "wrap", "json", "string", "template", "lenjson", "listof"}, func(u string) bool {
+		switch u {
+		case "fail", "trycatch":
+			return b.off.has("fail")
+		case "json":
+			return !b.off.F6 && b.off.has("json.stringify")
+		case "lenjson":
+			return !b.off.F6 && b.off.has("len", "json.stringify")
+		case "string":
+			return b.off.has("string")
+		}
+		return true
+	})
 	pc := piece{desc: "shared " + use + " " + container + " " + leaf, kind: "any"}
 	// The value is doubled by const lines, so the checker sees its whole
 	// type, or by a typed callback of reduce at run time, so it sees any.
 	var a string
-	if b.r.IntN(3) == 0 {
+	// The callback is typed by F16's annotations.
+	if b.r.IntN(3) == 0 && !b.off.F16 && b.off.has("range", "reduce") {
 		a = b.name("a")
 		pc.desc = "shared " + use + " reduce " + leaf
 		pc.consts = append(pc.consts, fmt.Sprintf("const %s = range(%d).reduce((acc: any, i: int): any => [acc, acc], %s)", a, depth, b.leafText(leaf, leafLen)))

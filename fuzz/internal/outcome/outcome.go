@@ -5,8 +5,11 @@ package outcome
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"hash"
+	"io"
 	"regexp"
 	"sort"
 	"strconv"
@@ -42,16 +45,20 @@ type Line struct {
 	Raw    string
 }
 
-// BigField is the size in bytes past which a field of a line is not
-// decoded. A value can be 64 MB, the most the default text limit lets an
-// outcome command write (03-host.md 3.2.4 item 2), and the sites and the
-// analysis of a large program take tens of megabytes as decoded values. Such
-// a field is kept as a digest of its text, with the spelling of its numbers
-// made the same, so 2 and 2.0 still agree; and the line's Raw is cut. The
-// diagnostics are always decoded.
+// BigField is the size past which a field of a line is not decoded. A value
+// can be 64 MB, the most the default text limit lets an outcome command write
+// (03-host.md 3.2.4 item 2), and the sites and the analysis of a large
+// program take tens of megabytes as decoded values. Such a field is kept as a
+// digest of its value, and the line's Raw is cut. The diagnostics are always
+// decoded.
+//
+// The size is not of the text but of the value's canonical form (see digest),
+// which every spelling of one value shares: so 2 and 2.0, a and \u0061, and
+// keys in any order fall on the same side, and compare equal.
 const BigField = 64 << 10
 
-// Big is the digest of a field longer than BigField.
+// Big is the digest of a field whose canonical form is longer than BigField.
+// Two fields with one value have one digest.
 type Big string
 
 // nonPhaseKeys are top-level keys that identify valid outcome lines without a
@@ -73,12 +80,18 @@ func Parse(raw string) (*Line, error) {
 		l.Raw = Cut(raw, 2000)
 	}
 	for k, v := range m {
-		if len(v) > BigField && k != "diagnostics" {
-			if !json.Valid(v) {
-				return nil, fmt.Errorf("%s: not valid JSON", k)
+		// A canonical form is at most three times its text (a number 1e5 is
+		// 100000; a byte that is not UTF-8 is U+FFFD), so a text up to a
+		// fourth of BigField is surely small.
+		if len(v) > BigField/4 && k != "diagnostics" {
+			size, d, err := digest(v)
+			if err != nil {
+				return nil, fmt.Errorf("%s: %w", k, err)
 			}
-			l.Fields[k] = bigDigest(v)
-			continue
+			if size > BigField {
+				l.Fields[k] = d
+				continue
+			}
 		}
 		var val any
 		if err := json.Unmarshal(v, &val); err != nil {
@@ -105,7 +118,7 @@ func Parse(raw string) (*Line, error) {
 		case string:
 			l.Type = t
 		case Big:
-			l.Type = string(t)
+			// Too large to read: IsBig("type") says so.
 		default:
 			return nil, fmt.Errorf("type: not a string")
 		}
@@ -113,7 +126,7 @@ func Parse(raw string) (*Line, error) {
 	if v, ok := l.Fields["sites"]; ok {
 		l.HasSites = true
 		sites, isList := v.([]any)
-		if !isList && v != nil {
+		if _, big := v.(Big); !isList && !big && v != nil {
 			return nil, fmt.Errorf("sites: not an array")
 		}
 		l.Sites = sites
@@ -166,6 +179,13 @@ func Parse(raw string) (*Line, error) {
 		return nil, err
 	}
 	return l, nil
+}
+
+// IsBig says whether field k of the line was too large to decode: it is kept
+// as a digest, which can be compared but not read.
+func (l *Line) IsBig(k string) bool {
+	_, big := l.Fields[k].(Big)
+	return big
 }
 
 // Cut gives a long line as a JSON object {"cut": text} that holds its first
@@ -445,49 +465,224 @@ func Equal(a, b any) bool {
 	return false
 }
 
-// bigDigest gives the digest of a long JSON text with each number written
-// as strconv writes the double it reads as, and no white space outside
-// strings.
-func bigDigest(s []byte) Big {
+// digest reads one JSON value and gives the size of its canonical form and
+// a digest of it, without decoding the value into Go values. The canonical
+// form is what Equal compares: a number is the double it reads as (so 2,
+// 2.0 and 2e0 are one number, and -0 is 0), a string is its decoded text
+// (so a and \u0061 are one string), and an object is a set of keys (so the
+// order of keys does not matter, and of two equal keys the last counts, as
+// json.Unmarshal does). The size counts the value written as compact JSON in
+// that form, with a string counted as its bytes and two quotes.
+func digest(text []byte) (int, Big, error) {
+	c := &canon{s: text}
 	h := sha256.New()
-	var num []byte
-	inString := false
-	for i := 0; i < len(s); i++ {
-		ch := s[i]
-		switch {
-		case inString:
-			h.Write(s[i : i+1])
-			if ch == '\\' && i+1 < len(s) {
-				i++
-				h.Write(s[i : i+1])
-			} else if ch == '"' {
-				inString = false
-			}
-		case ch == '"':
-			inString = true
-			h.Write(s[i : i+1])
-		case ch == '-' || ch >= '0' && ch <= '9':
-			j := i + 1
-			for j < len(s) && strings.IndexByte("0123456789.eE+-", s[j]) >= 0 {
-				j++
-			}
-			f, err := strconv.ParseFloat(string(s[i:j]), 64)
-			switch {
-			case err != nil:
-				num = append(num[:0], s[i:j]...)
-			case f == 0:
-				num = append(num[:0], '0')
-			default:
-				num = strconv.AppendFloat(num[:0], f, 'g', -1, 64)
-			}
-			h.Write(num)
-			i = j - 1
-		case ch == ' ' || ch == '\n' || ch == '\t' || ch == '\r':
-		default:
-			h.Write(s[i : i+1])
-		}
+	size, err := c.value(h)
+	if err != nil {
+		return 0, "", err
 	}
-	return Big(fmt.Sprintf("sha256:%x", h.Sum(nil)))
+	if c.ws(); c.i != len(c.s) {
+		return 0, "", fmt.Errorf("text after the value")
+	}
+	return size, Big(fmt.Sprintf("sha256:%x", h.Sum(nil))), nil
+}
+
+// canon is a reader of the canonical form of a JSON text. It writes to the
+// hash a stream that two values share only when they are equal: each part
+// starts with a tag, a string carries its length, a number ends with ';',
+// and an object is its count and the sorted digests of its members.
+type canon struct {
+	s     []byte
+	i     int
+	num   []byte
+	depth int
+	hs    []hash.Hash // a hash of members for each depth, reused
+}
+
+type member struct {
+	key  string
+	d    [sha256.Size]byte
+	size int
+}
+
+var errJSON = fmt.Errorf("not valid JSON")
+
+func (c *canon) ws() {
+	for c.i < len(c.s) && (c.s[c.i] == ' ' || c.s[c.i] == '\n' || c.s[c.i] == '\t' || c.s[c.i] == '\r') {
+		c.i++
+	}
+}
+
+func (c *canon) next(b byte) bool {
+	c.ws()
+	if c.i < len(c.s) && c.s[c.i] == b {
+		c.i++
+		return true
+	}
+	return false
+}
+
+func writeString(h hash.Hash, s string) {
+	var n [binary.MaxVarintLen64 + 1]byte
+	n[0] = 's'
+	k := binary.PutUvarint(n[1:], uint64(len(s)))
+	h.Write(n[:1+k])
+	io.WriteString(h, s)
+}
+
+func (c *canon) value(h hash.Hash) (int, error) {
+	c.ws()
+	if c.i >= len(c.s) {
+		return 0, errJSON
+	}
+	switch ch := c.s[c.i]; {
+	case ch == '{':
+		c.i++
+		if c.depth == len(c.hs) {
+			c.hs = append(c.hs, sha256.New())
+		}
+		mh := c.hs[c.depth]
+		c.depth++
+		defer func() { c.depth-- }()
+		var ms []member
+		if !c.next('}') {
+			for {
+				c.ws()
+				key, err := c.str()
+				if err != nil {
+					return 0, err
+				}
+				if !c.next(':') {
+					return 0, errJSON
+				}
+				mh.Reset()
+				writeString(mh, key)
+				n, err := c.value(mh)
+				if err != nil {
+					return 0, err
+				}
+				m := member{key: key, size: len(key) + 3 + n}
+				mh.Sum(m.d[:0])
+				ms = append(ms, m)
+				if c.next('}') {
+					break
+				}
+				if !c.next(',') {
+					return 0, errJSON
+				}
+			}
+		}
+		// Of two equal keys the last counts; then the members are a set.
+		sort.SliceStable(ms, func(i, j int) bool { return ms[i].key < ms[j].key })
+		kept := ms[:0]
+		for i, m := range ms {
+			if i+1 < len(ms) && ms[i+1].key == m.key {
+				continue
+			}
+			kept = append(kept, m)
+		}
+		sort.Slice(kept, func(i, j int) bool { return bytes.Compare(kept[i].d[:], kept[j].d[:]) < 0 })
+		size := 2 + max(len(kept)-1, 0)
+		var n [binary.MaxVarintLen64 + 1]byte
+		n[0] = '{'
+		k := binary.PutUvarint(n[1:], uint64(len(kept)))
+		h.Write(n[:1+k])
+		for _, m := range kept {
+			h.Write(m.d[:])
+			size += m.size
+		}
+		return size, nil
+	case ch == '[':
+		c.i++
+		h.Write([]byte{'['})
+		size := 2
+		if !c.next(']') {
+			for first := true; ; first = false {
+				if !first {
+					size++
+				}
+				n, err := c.value(h)
+				if err != nil {
+					return 0, err
+				}
+				size += n
+				if c.next(']') {
+					break
+				}
+				if !c.next(',') {
+					return 0, errJSON
+				}
+			}
+		}
+		h.Write([]byte{']'})
+		return size, nil
+	case ch == '"':
+		s, err := c.str()
+		if err != nil {
+			return 0, err
+		}
+		writeString(h, s)
+		return len(s) + 2, nil
+	case ch == 't' || ch == 'f' || ch == 'n':
+		for _, w := range []string{"true", "false", "null"} {
+			if bytes.HasPrefix(c.s[c.i:], []byte(w)) {
+				c.i += len(w)
+				h.Write([]byte{w[0]})
+				return len(w), nil
+			}
+		}
+		return 0, errJSON
+	}
+	j := c.i
+	for j < len(c.s) && strings.IndexByte("-0123456789.eE+", c.s[j]) >= 0 {
+		j++
+	}
+	if j == c.i {
+		return 0, errJSON
+	}
+	f, err := strconv.ParseFloat(string(c.s[c.i:j]), 64)
+	if err != nil {
+		return 0, fmt.Errorf("number %s: %w", c.s[c.i:j], err)
+	}
+	c.i = j
+	c.num = append(c.num[:0], 'n')
+	if f == 0 {
+		c.num = append(c.num, '0')
+	} else {
+		c.num = strconv.AppendFloat(c.num, f, 'g', -1, 64)
+	}
+	c.num = append(c.num, ';')
+	h.Write(c.num)
+	return len(c.num) - 2, nil
+}
+
+// str reads a JSON string and gives its decoded text, as json.Unmarshal
+// decodes it.
+func (c *canon) str() (string, error) {
+	if c.i >= len(c.s) || c.s[c.i] != '"' {
+		return "", errJSON
+	}
+	j := c.i + 1
+	plain := true
+	for j < len(c.s) && c.s[j] != '"' {
+		if c.s[j] == '\\' {
+			plain = false
+			j++
+		}
+		j++
+	}
+	if j >= len(c.s) {
+		return "", errJSON
+	}
+	tok := c.s[c.i : j+1]
+	c.i = j + 1
+	if plain && utf8.Valid(tok) {
+		return string(tok[1 : len(tok)-1]), nil
+	}
+	var s string
+	if err := json.Unmarshal(tok, &s); err != nil {
+		return "", err
+	}
+	return s, nil
 }
 
 var noMethod = regexp.MustCompile(`has no method (\w+)$`)

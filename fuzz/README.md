@@ -46,10 +46,15 @@ none on any implementation. It is not in `go.work`. Run Go here with
    3.3.4 lets an implementation report one `bad-type` for each component or
    one for each named type. A line with `"large": true` (a value too large to
    write, `suite/README.md`) agrees only with another such line. A field
-   longer than 64 KB (a large value, or the sites and the analysis of a large
-   program) is compared by a digest of its text with its numbers spelled
-   alike, and not decoded. A crash, a timeout, a run past the memory guard, a
-   status other than 0 and a missing line are differences too.
+   whose value is longer than 64 KB written in a canonical form (a large
+   value, or the sites and the analysis of a large program) is not decoded
+   but kept as a digest of that form: numbers as the doubles they read as,
+   strings as their decoded text, objects as sets of keys. So every spelling
+   of one value (`2` and `2.0`, `a` and `\u0061`, keys in any order) falls on
+   the same side of 64 KB and has the same digest. The soundness judge
+   cannot read a digest, and is undecided on a value, a type or sites kept
+   so. A crash, a timeout, a run past the memory guard or the output guard,
+   a status other than 0 and a missing line are differences too.
 4. **Shrink.** Each difference is made smaller while it stays the same
    difference, and written to `findings/`.
 
@@ -226,7 +231,7 @@ The status is 1 when there was any finding, else 0.
 | `-exclude a,b` | Library entries not to call |
 | `-cmd name=command` | The `outcome` command of an implementation. The file is added at the end |
 | `-build name=command` | A command run once before the first file |
-| `-nobuild` | Build nothing. Go runs with `go run`; Rust runs the program built before |
+| `-nobuild` | Build nothing. Go runs with `go run`, unless `-cmd go=` names a program; Rust runs the program built before. The cost mode builds Go even so (below) |
 | `-timeout D` | The time one command may take on one file, 60s by default |
 | `-maxrss MB` | The memory guard of every run of an `outcome` command: a run whose resident memory passes it is stopped, and counts as `fail:memory`. 2048 by default; 0 for none |
 | `-for D` | Start no round (in the cost mode, no batch) after this long; 0, the default, for no limit |
@@ -337,9 +342,15 @@ A case is a finding when, after it is measured again (below):
 | `budget:time`, `budget:memory` | An implementation passes the budget, or the guard stopped it | 1 s and 300 MB (`-budget`, `-budgetmem`) |
 | `ratio:time`, `ratio:memory` | An implementation spends far more than the cheapest on the same case, above a floor that keeps noise out | 20 times (`-ratio`), above 500 ms and 200 MB (`-floor`, `-floormem`) |
 | `charge:time`, `charge:memory` | The cost is far out of line with the work the case asks for: its code points, the bytes of its host values, and the steps and units of its run. Seconds of time for a few thousand steps and a small source | 5 µs and 4 KB a unit of work (`-rate`, `-memrate`), above the floors |
+| `budget:output` | An implementation wrote more than the output cap, and was stopped | 256 MB |
 
 The outcomes are compared as in the differential mode, among the
-implementations the guard did not stop; a difference is a finding too.
+implementations no guard stopped; a difference is a finding too. It is
+shrunk over the same implementations: each candidate runs in them only, and
+is signed over them. The case left is then run once in every
+implementation, under the guards of the differential mode (`-timeout`,
+`-maxrss`), so the file holds a line of each, and its field `compared` names
+the implementations the difference is over.
 
 **One case in one process.** Most cases are cheap, and node takes a tenth of a
 second to start, so the cases are first run in batches of `-costbatch` (50).
@@ -350,27 +361,38 @@ which are measured alone; when one implementation is over the screen alone,
 the others are measured alone too, so the ratio rule compares numbers of one
 case. So every number in a finding belongs to one case in one process. Runs
 alone go one at a time, so a heavy run shares neither its numbers nor the
-machine's memory with another heavy run. A number within twice its limit is measured twice more,
-and the least of the three is kept: a number noise can explain does not make a
-finding.
+machine's memory with another heavy run. A number within twice its limit is
+measured twice more, and the least of the three is kept: a number noise can
+explain does not make a finding.
 
 **Guards.** Every run of an `outcome` command, in every mode, has a time guard
 and a memory guard (`-maxrss`): the fuzzer reads the child's resident memory
 every 100 ms (`/proc` on Linux, `ps` on macOS) and stops it when it passes.
 A run alone in the cost mode is stopped after `-costkill` (5 s); a batch, as
-soon as it passes the screen. A run stopped by a guard is over budget. A
-run's standard output is capped at 256 MB.
+soon as it passes the screen. No guard of the cost mode is looser than
+`-maxrss` or `-costkill`: the screen and every probe of shrinking are held
+under both. A run stopped by a guard is over budget, for the resource of
+that guard. A run's standard output is capped at 256 MB.
+
+The guards watch the process the fuzzer starts, so the cost mode needs an
+`outcome` command that is the program itself. It builds the Go program even
+with `-nobuild`, and refuses a command run through a launcher (`go run`,
+`cargo run`, `npx`).
 
 **Shrinking.** A finding is shrunk while it still breaks its rule in the same
 implementation. A scaled case is shrunk by its sizes: each part it can do
 without is left out, and each size is searched on a log scale to within a
 fifth, in at most 24 tests, each stopped as soon as it is surely over (at the
-budget plus the start, for `budget:time`). Each size is then kept a fourth
-above the least size that was over, so that the case is still over when it is
-measured again. A part's choices hang on its own seed, so a case without one
-of its parts is the same program with less in it. A case whose source is then under 4,096 code points is
-shrunk further by its text or tree, as in the differential mode. At most
-`-max` findings of each kind are shrunk and written.
+budget plus the start, for `budget:time`). A probe of a ratio rule is over
+only when it passes the ratio, or the guard of the rule's own resource
+stopped it: a time probe stopped by the memory guard is not over. Each size
+is then kept a fourth above the least size that was over, so that the case
+is still over when it is measured again. A part's choices hang on its own
+seed, so a case without one of its parts is the same program with less in
+it. A case whose source is then under 4,096 code points is shrunk further by
+its text or tree, as in the differential mode; when no smaller text keeps
+the finding, the case keeps its shape. At most `-max` findings of each kind
+are shrunk and written.
 
 **Flags of the cost mode.**
 
@@ -381,7 +403,7 @@ shrunk further by its text or tree, as in the differential mode. At most
 | `-rate D`, `-memrate B` | The charge rule: the time and memory allowed for a unit of work, 5µs and 4096. Its floors are `-floor` and `-floormem` |
 | `-costkill D` | The time guard of one case alone, 5s |
 | `-costbatch N` | Cases in a batch of the screen, 50; 1 runs every case alone |
-| `-costlog FILE` | Write each case's numbers to FILE, one JSON line a case. A number with `"alone": false` is its batch's, an upper bound |
+| `-costlog FILE` | Write each case's numbers to FILE, one JSON line a case. A number with `"alone": false` is its batch's, an upper bound. A failed write or close of FILE makes the status 2 |
 
 At the end it prints the baseline, the count of cases, for each
 implementation the cases measured alone and the five costliest, each distinct
@@ -428,6 +450,18 @@ small step or unit limit; and `-nocheck` applies. The result field
 so the fuzzer does not write it. A case remembers its shape, and its source
 is built from it, so that shrinking can change a size and build it again.
 
+**Switches.** The package switches and the entries left out reach scaled
+cases. A family that needs what they leave out is not drawn: `union` under
+`-nof4`, `rectype` under `-nof4`, `-nof16` or `-noe2`, and `longstr` when
+`repeat` is left out. Within a family, a choice that needs it is not drawn:
+`is` and `as` under `-nof4`, a type line under `-nof16` (a union is then
+declared by `types`), a typed `reduce` callback under `-nof16`, the typed
+recursive `walk` of `rectype` under `-noe1`, `json.stringify` and the case field `jsonLimit` under `-nof6`,
+and a call of an entry left out by `-exclude` or by the probe. A family named
+by `-families` that needs what is left out is an error at the start, and so
+is a run with no family left. With nothing left out, a seed makes the same
+cases as before.
+
 ## Reading a finding
 
 A finding is `findings/<seed>-<n>.json`. The directory is ignored by git.
@@ -443,8 +477,8 @@ A finding is `findings/<seed>-<n>.json`. The directory is ignored by git.
 The fields of a difference are `phase`, `large`, `value`,
 `diagnostics.count`, `diagnostics.code`, `diagnostics.span`,
 `diagnostics.class`, `diagnostics.message`, `steps` and `units`. A failure is
-`fail:status`, `fail:timeout`, `fail:memory`, `fail:missing line` or
-`fail:bad-line`.
+`fail:status`, `fail:timeout`, `fail:memory`, `fail:output`, `fail:missing
+line` or `fail:bad-line`.
 
 The one-line summary names the file, the mode, the start of the program, and
 what each implementation gave: `value`, or the phase and the code.
@@ -462,12 +496,12 @@ A finding of the cost mode is `findings/cost-<seed>-<round>-<index>.json`
 | `baseline` | Each implementation's time and memory on a trivial case |
 | `lines` | Each implementation's line for the shrunk case; a line over 2,000 bytes as `{"cut": text}`, its first 2,000 bytes |
 | `case` | The shrunk case, as a case of a case file |
+| `original` | The case as generated, which may be a mebibyte |
 
-The case as generated is not written, since it may be a mebibyte; `-case R:I`
-with the same seed and flags makes it again. The one-line summary names the
-file, the worst rule and the shrunk shape. `-replay` runs the case of a
-finding, as for the differential mode, and prints each implementation's time
-and peak memory (not net of the baseline).
+The one-line summary names the file, the worst rule and the shrunk shape.
+`-replay` runs the shrunk case of a finding, or the case as generated when
+`confirmed` is false, and prints each implementation's time and peak memory
+(not net of the baseline).
 
 ## Replaying
 

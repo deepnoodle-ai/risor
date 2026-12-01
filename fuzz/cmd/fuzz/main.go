@@ -168,6 +168,9 @@ func run() int {
 			cfg.opts.Exclude[n] = true
 		}
 	}
+	if code := checkScaled(cfg); code != 0 {
+		return code
+	}
 
 	if *emit != "" {
 		return emitFiles(cfg, *emit)
@@ -203,12 +206,7 @@ func run() int {
 		cfg.impls = append(cfg.impls, defs[n])
 	}
 	for _, im := range cfg.impls {
-		if *noBuild && im.Name == "go" {
-			// The Go program is built into a temporary directory; without a
-			// build, run it from source.
-			im.Cmd = []string{"go", "run", "./cmd/outcome"}
-		}
-		if *noBuild {
+		if !needsBuild(im, *noBuild, *costMode, cfg.tmp) {
 			continue
 		}
 		if err := im.Prepare(10 * time.Minute); err != nil {
@@ -220,11 +218,23 @@ func run() int {
 			return 2
 		}
 	}
+	if *costMode {
+		for _, im := range cfg.impls {
+			if l := launcher(im.Cmd); l != "" {
+				fmt.Fprintf(os.Stderr, "fuzz: -cost measures the outcome process itself, and %s runs it through %s, whose child the guards do not see: give a built program with -cmd %s=PATH\n", im.Name, l, im.Name)
+				return 2
+			}
+		}
+	}
 	if *replay != "" {
 		return replayFile(cfg, *replay)
 	}
 	if !*noProbe {
 		probe(cfg, libPath)
+		// The probe may leave out an entry a family needs.
+		if code := checkScaled(cfg); code != 0 {
+			return code
+		}
 	}
 	if *soundMode {
 		return soundness(cfg)
@@ -321,15 +331,30 @@ func runImpl(cfg *config, im *impl.Impl, cases []*gen.Case) []res {
 }
 
 func runAll(cfg *config, cases []*gen.Case) [][]res {
-	out := make([][]res, len(cfg.impls))
+	return runSome(cfg, allImpls(cfg), cases)
+}
+
+// allImpls gives the index of every implementation.
+func allImpls(cfg *config) []int {
+	ks := make([]int, len(cfg.impls))
+	for k := range ks {
+		ks[k] = k
+	}
+	return ks
+}
+
+// runSome is runAll for the implementations whose index ks gives, in the
+// order of ks.
+func runSome(cfg *config, ks []int, cases []*gen.Case) [][]res {
+	out := make([][]res, len(ks))
 	done := make(chan int)
-	for i, im := range cfg.impls {
+	for i, k := range ks {
 		go func() {
-			out[i] = runImpl(cfg, im, cases)
+			out[i] = runImpl(cfg, cfg.impls[k], cases)
 			done <- i
 		}()
 	}
-	for range cfg.impls {
+	for range ks {
 		<-done
 	}
 	return out
@@ -347,7 +372,7 @@ func signature(cfg *config, rs []res) string {
 
 func failKind(f string) string {
 	switch {
-	case f == "timeout", f == "missing line", f == "memory":
+	case f == "timeout", f == "missing line", f == "memory", f == "output":
 		return f
 	case strings.HasPrefix(f, "bad line"):
 		return "bad-line"
@@ -500,7 +525,7 @@ func fuzz(cfg *config) int {
 			}
 			small := c
 			if cfg.shrink {
-				small = shrinkDiff(cfg, c, sig)
+				small = shrinkDiff(cfg, c, sig, allImpls(cfg))
 			}
 			final := runAll(cfg, []*gen.Case{small})
 			row := make([]res, len(cfg.impls))
@@ -508,7 +533,7 @@ func fuzz(cfg *config) int {
 				row[k] = final[k][0]
 			}
 			path := filepath.Join(cfg.out, fmt.Sprintf("%d-%d.json", cfg.seed, findings))
-			writeFinding(cfg, path, round, i, c, small, row, sig)
+			writeFinding(cfg, path, round, i, c, small, row, sig, nil)
 			fmt.Printf("finding %s: %s %s: %s\n", path, c.Mode, oneLine(small.Text(), 60), key)
 		}
 		if cfg.verbose {
@@ -562,30 +587,36 @@ func fuzz(cfg *config) int {
 	return 0
 }
 
-// sigTest runs a batch of candidates and gives each one's signature.
-func sigTest(cfg *config) shrink.Test {
+// sigTest runs a batch of candidates in the implementations whose index ks
+// gives, and gives each one's signature over those implementations.
+func sigTest(cfg *config, ks []int) shrink.Test {
+	names := make([]string, len(ks))
+	for i, k := range ks {
+		names[i] = cfg.impls[k].Name
+	}
 	return func(cands []*gen.Case) []string {
 		for j, k := range cands {
 			k.Name = fmt.Sprintf("s%d", j)
 		}
-		rr := runAll(cfg, cands)
+		rr := runSome(cfg, ks, cands)
 		out := make([]string, len(cands))
 		for j := range cands {
-			row := make([]res, len(cfg.impls))
-			for k := range cfg.impls {
-				row[k] = rr[k][j]
+			row := make([]res, len(ks))
+			for i := range ks {
+				row[i] = rr[i][j]
 			}
-			out[j] = signature(cfg, row)
+			out[j] = signatureOf(names, row)
 		}
 		return out
 	}
 }
 
-// shrinkDiff makes a case smaller while it shows the difference sig. A
+// shrinkDiff makes a case smaller while it shows the difference sig among
+// the implementations whose index ks gives (sig was signed over them). A
 // scaled case is shrunk by its sizes first, since its text may be a
 // mebibyte; then a text under 4,096 code points is shrunk as a tree or text.
-func shrinkDiff(cfg *config, c *gen.Case, sig string) *gen.Case {
-	test := sigTest(cfg)
+func shrinkDiff(cfg *config, c *gen.Case, sig string, ks []int) *gen.Case {
+	test := sigTest(cfg, ks)
 	small := shrink.Sizes(c, func(k *gen.Case) bool { return test([]*gen.Case{k})[0] == sig }, 40, 0)
 	if utf8.RuneCountInString(small.Text()) <= 4096 {
 		small = shrink.Shrink(small, sig, test, shrink.Options{})
@@ -628,12 +659,19 @@ func printStats(cfg *config, st stats) {
 	}
 }
 
-func writeFinding(cfg *config, path string, round, index int, orig, small *gen.Case, rs []res, sig string) {
+// writeFinding writes a finding of a difference. compared, when not nil,
+// names the implementations the difference was signed over, when it is not
+// all of them.
+func writeFinding(cfg *config, path string, round, index int, orig, small *gen.Case, rs []res, sig string, compared []string) {
 	var b bytes.Buffer
 	b.WriteString("{\n")
 	fmt.Fprintf(&b, "  \"seed\": %d,\n  \"round\": %d,\n  \"index\": %d,\n  \"mode\": %q,\n", cfg.seed, round, index, orig.Mode)
 	sj, _ := json.Marshal(sig)
 	fmt.Fprintf(&b, "  \"difference\": %s,\n", sj)
+	if compared != nil {
+		cj, _ := json.Marshal(compared)
+		fmt.Fprintf(&b, "  \"compared\": %s,\n", cj)
+	}
 	fmt.Fprintf(&b, "  \"case\": %s,\n", small.JSON())
 	b.WriteString("  \"lines\": {\n")
 	for i, r := range rs {
@@ -657,6 +695,71 @@ func writeFinding(cfg *config, path string, round, index int, orig, small *gen.C
 	}
 }
 
+// checkScaled checks that the generator of scaled shapes, when it is used,
+// has a family to draw from that needs nothing the switches leave out, and
+// that no family named by -families needs what they leave out. It gives the
+// status to exit with, or 0.
+func checkScaled(cfg *config) int {
+	if cfg.opts.ScaledShare <= 0 {
+		return 0
+	}
+	if _, err := gen.ScaledPool(cfg.opts); err != nil {
+		fmt.Fprintln(os.Stderr, "fuzz: scaled shapes:", err)
+		return 2
+	}
+	return 0
+}
+
+// needsBuild says whether im is to be built before the run, and with
+// -nobuild sets how the Go program runs. The Go program is built into the
+// temporary directory tmp; with -nobuild it runs from source with go run,
+// unless -cmd named another program. The cost mode measures the outcome
+// process itself, and go run is a launcher whose child the guards do not
+// see, so there the Go program is built even with -nobuild.
+func needsBuild(im *impl.Impl, noBuild, cost bool, tmp string) bool {
+	if !noBuild {
+		return true
+	}
+	if im.Name != "go" || len(im.Cmd) == 0 || im.Cmd[0] != filepath.Join(tmp, "outcome-go") {
+		return false
+	}
+	if cost {
+		return true
+	}
+	im.Cmd = []string{"go", "run", "./cmd/outcome"}
+	return false
+}
+
+// launcher names the program of a command that runs the outcome program as
+// a child of its own (go run, cargo run, npx), or "".
+func launcher(cmd []string) string {
+	if len(cmd) == 0 {
+		return ""
+	}
+	base := filepath.Base(cmd[0])
+	switch {
+	case (base == "go" || base == "cargo") && len(cmd) > 1 && cmd[1] == "run":
+		return base + " run"
+	case base == "npx" || base == "npm" || base == "pnpm" || base == "yarn":
+		return base
+	}
+	return ""
+}
+
+// replayCase gives the case of a finding to replay, or nil for a case file:
+// the shrunk case; or, for a finding of the cost mode whose shrunk case was
+// not confirmed, the case as generated, with a note that says so.
+func replayCase(data []byte) (json.RawMessage, string) {
+	var probe map[string]json.RawMessage
+	if json.Unmarshal(data, &probe) != nil || probe["case"] == nil {
+		return nil, ""
+	}
+	if string(probe["confirmed"]) == "false" && probe["original"] != nil {
+		return probe["original"], "the shrunk case was not confirmed: running the case as generated"
+	}
+	return probe["case"], ""
+}
+
 // replayFile runs a finding's case, or a whole case file, in each
 // implementation and prints each line.
 func replayFile(cfg *config, path string) int {
@@ -665,11 +768,13 @@ func replayFile(cfg *config, path string) int {
 		fmt.Fprintln(os.Stderr, "fuzz:", err)
 		return 2
 	}
-	var probe map[string]json.RawMessage
 	file := path
-	if json.Unmarshal(data, &probe) == nil && probe["case"] != nil {
+	if c, note := replayCase(data); c != nil {
+		if note != "" {
+			fmt.Println(note)
+		}
 		file = filepath.Join(cfg.tmp, "replay.json")
-		_ = os.WriteFile(file, append(append([]byte("["), probe["case"]...), ']'), 0o644)
+		_ = os.WriteFile(file, append(append([]byte("["), c...), ']'), 0o644)
 	}
 	status := 0
 	var all [][]*outcome.Line

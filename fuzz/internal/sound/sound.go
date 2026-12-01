@@ -71,6 +71,16 @@ func JudgeEntry(l *outcome.Line, nodes []ast.NodeSpan, entryCall bool, wantType 
 		if entryCall && wantType != "" {
 			tyText = wantType
 		}
+		// A field too large to decode is kept as a digest, which cannot be
+		// held to a type: the fuzzer cannot decide, and says so.
+		if l.IsBig("value") {
+			v.Undecided = "the value is too large to inspect"
+			return v
+		}
+		if tyText == "" && l.IsBig("type") {
+			v.Undecided = "the type is too large to inspect"
+			return v
+		}
 		t, err := types.Parse(tyText)
 		if err != nil {
 			v.Undecided = "type text: " + err.Error()
@@ -101,6 +111,10 @@ func JudgeEntry(l *outcome.Line, nodes []ast.NodeSpan, entryCall bool, wantType 
 			return v
 		}
 		v.Undecided = "the failure has no span"
+		return v
+	}
+	if l.IsBig("sites") {
+		v.Undecided = "the sites are too large to inspect"
 		return v
 	}
 	at, matched := AtSite(span, want, l.Sites, nodes)
