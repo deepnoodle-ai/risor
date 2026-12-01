@@ -803,6 +803,82 @@ impl<'h> Run<'h> {
         self.m.alloc(n).map_err(|c| self.limit(c, None))
     }
 
+    /// The most weight whose size the steps that remain can pay: a charge
+    /// of steps that holds the size of a weight above it fails. `u64::MAX`
+    /// when steps have no limit.
+    pub(crate) fn weight_cap(&self) -> u64 {
+        self.m.limits.steps.map_or(u64::MAX, |l| {
+            l.saturating_sub(self.m.steps)
+                .saturating_add(1)
+                .saturating_mul(64)
+        })
+    }
+
+    /// The weight of a string, for a charge of steps that holds its size:
+    /// the weight kept with it, or a scan that stops past `weight_cap`. A
+    /// value above the cap is at most the weight, and the charge fails as
+    /// it would have; after a charge that passed, the value is the weight.
+    pub(crate) fn weigh(&self, s: &Str<'h>) -> u64 {
+        s.weight_upto(self.weight_cap())
+    }
+
+    /// The size of a string, for a charge of steps that holds it, as `weigh`
+    /// finds it. Fewer than 64 bytes have size 0, found with no scan.
+    pub(crate) fn str_size(&self, s: &Str<'h>) -> u64 {
+        if s.as_str().len() < 64 {
+            return 0;
+        }
+        self.weigh(s) / 64
+    }
+
+    /// `str_size` of a value that is a string; 0 for another value.
+    pub(crate) fn value_size(&self, v: &Value<'h>) -> u64 {
+        match v {
+            Value(ValueInner::Str(s)) => self.str_size(s),
+            _ => 0,
+        }
+    }
+
+    /// The cost of putting `n` keys in order, `L*(n + sz(keys))`
+    /// (`04-library.md` 4.2), for a charge of steps that holds it. Below 2
+    /// keys `L` is 0, and the keys are not measured.
+    pub(crate) fn order_cost<'a>(&self, n: u64, keys: impl Iterator<Item = &'a Str<'h>>) -> u64
+    where
+        'h: 'a,
+    {
+        match log2_ceil(n) {
+            0 => 0,
+            l => l * (n + self.sz_all(keys)),
+        }
+    }
+
+    /// The weights of several strings added, for a charge of steps that
+    /// holds their size, as `weigh` finds each: the sum stops past
+    /// `weight_cap`.
+    pub(crate) fn weigh_all<'a>(&self, ss: impl Iterator<Item = &'a Str<'h>>) -> u64
+    where
+        'h: 'a,
+    {
+        let cap = self.weight_cap();
+        let mut w = 0u64;
+        for s in ss {
+            w = w.saturating_add(s.weight_upto(cap - w));
+            if w > cap {
+                break;
+            }
+        }
+        w
+    }
+
+    /// `sz` of several strings (`04-library.md` 4.2), for a charge of steps
+    /// that holds it, as `weigh_all` finds it.
+    pub(crate) fn sz_all<'a>(&self, ss: impl Iterator<Item = &'a Str<'h>>) -> u64
+    where
+        'h: 'a,
+    {
+        self.weigh_all(ss) / 64
+    }
+
     /// The depth test of 8.4 item 7, for adding `n`.
     fn depth_test(&self, n: u32, span: Range) -> R<'h, ()> {
         if self.m.depth + n > self.m.limits.depth {
@@ -1100,7 +1176,8 @@ impl<'h> Run<'h> {
         texts: impl Iterator<Item = Option<&'a str>>,
         span: Range,
     ) -> R<'h, Value<'h>> {
-        let sz = out.weight() / 64;
+        let w = out.weight();
+        let sz = w / 64;
         self.charge(1 + sz)?;
         self.alloc(1 + sz)?;
         let s = self.rendered(out, |r, o| {
@@ -1115,7 +1192,7 @@ impl<'h> Run<'h> {
             }
             Ok(())
         })?;
-        let v = Value(ValueInner::Str(Str::Rc(Rc::from(s.as_str()))));
+        let v = Value::str_w(&s, w);
         self.scratch = s;
         for v in vals.drain(..) {
             crate::value::release(v);
@@ -1150,10 +1227,11 @@ impl<'h> Run<'h> {
     fn render(&mut self, v: &Value<'h>, out: &mut Rendering, top: bool, span: Range) -> R<'h, ()> {
         match v {
             Value(ValueInner::Str(s)) => {
+                let cap = self.weight_cap();
                 if top {
-                    out.push(s.as_str());
+                    out.push_str(s, cap);
                 } else {
-                    out.quote(s.as_str());
+                    out.quote(s, cap);
                 }
             }
             Value(ValueInner::Num(n)) => out.number(*n),
@@ -1197,8 +1275,8 @@ impl<'h> Run<'h> {
                 let es = v.entries();
                 if !paid {
                     let n = es.len() as u64;
-                    let s: u64 = es.iter().map(|(k, _)| weight(k.as_str())).sum::<u64>() / 64;
-                    self.charge(n + log2_ceil(n) * (n + s))?;
+                    let order = self.order_cost(n, es.iter().map(|(k, _)| k));
+                    self.charge(n + order)?;
                     self.m.depth += 1;
                 }
                 out.push("{");
@@ -1206,7 +1284,8 @@ impl<'h> Run<'h> {
                     if i > 0 {
                         out.push(",");
                     }
-                    out.quote(k.as_str());
+                    let cap = self.weight_cap();
+                    out.quote(&k, cap);
                     out.push(":");
                     let x = self.read(x, span)?;
                     self.render(&x, out, false, span)?;
@@ -1368,7 +1447,7 @@ impl<'h> Run<'h> {
             EntryKey::Computed(k) => self.computed_key(e, *k)?,
         };
         let v = self.eval(value)?;
-        self.charge(size(k.as_str()))?;
+        self.charge(self.str_size(&k))?;
         es.push((k, v));
         Ok(())
     }
@@ -1678,20 +1757,23 @@ impl<'h> Run<'h> {
                     self.charge(1)?;
                     self.arith(op, number::add(*x, *y), span)
                 }
-                (Value(ValueInner::Str(x)), Value(ValueInner::Str(y))) => {
-                    let (x, y) = (x.as_str(), y.as_str());
-                    let sz = if x.len() + y.len() < 64 {
-                        0
+                (Value(ValueInner::Str(tx)), Value(ValueInner::Str(ty))) => {
+                    let (x, y) = (tx.as_str(), ty.as_str());
+                    // Fewer than 64 bytes have size 0, found with no scan;
+                    // the result keeps a weight that was found.
+                    let w = if x.len() + y.len() < 64 {
+                        None
                     } else {
-                        (weight(x) + weight(y)) / 64
+                        Some(self.weigh(tx).saturating_add(self.weigh(ty)))
                     };
+                    let sz = w.map_or(0, |w| w / 64);
                     self.charge(1 + sz)?;
                     self.alloc(1 + sz)?;
                     // Joined in the run's text buffer, then copied once.
                     let mut out = self.take_scratch();
                     out.push_str(x);
                     out.push_str(y);
-                    let v = Value(ValueInner::Str(Str::Rc(Rc::from(out.as_str()))));
+                    let v = Value(ValueInner::Str(Str::weighed(&out, w)));
                     self.scratch = out;
                     Ok(v)
                 }
@@ -1787,8 +1869,7 @@ impl<'h> Run<'h> {
                 self.depth_test(1, span)?;
                 self.m.depth += 1;
                 let es = a.entries();
-                let s: u64 = es.iter().map(|(k, _)| weight(k.as_str())).sum::<u64>() / 64;
-                self.charge(s)?;
+                self.charge(self.sz_all(es.iter().map(|(k, _)| k)))?;
                 let mut equal = true;
                 for (k, x) in es {
                     self.charge(1)?;
@@ -1903,18 +1984,18 @@ impl<'h> Run<'h> {
                 Ok(false)
             }
             Kind::String | Kind::Map => {
-                let Value(ValueInner::Str(xs)) = x else {
+                let Value(ValueInner::Str(text_x)) = x else {
                     return Err(self.operands(op, x, y, span));
                 };
-                let xs = xs.as_str();
-                if let Value(ValueInner::Str(ys)) = y {
-                    let ys = ys.as_str();
-                    self.charge(1 + size(ys))?;
+                let xs = text_x.as_str();
+                if let Value(ValueInner::Str(text_y)) = y {
+                    self.charge(1 + self.str_size(text_y))?;
+                    let ys = text_y.as_str();
                     // A needle longer than the text is answered
                     // from the lengths. `str::contains` is linear.
                     Ok(xs.len() <= ys.len() && ys.contains(xs))
                 } else {
-                    self.charge(1 + size(xs))?;
+                    self.charge(1 + self.str_size(text_x))?;
                     Ok(y.field(xs).is_some())
                 }
             }
@@ -2198,7 +2279,7 @@ impl<'h> Run<'h> {
                         vec![("found", value_p(&iv))],
                     ));
                 };
-                self.charge(1 + size(key.as_str()))?;
+                self.charge(1 + self.str_size(key))?;
                 match v.field(key.as_str()) {
                     Some(x) => Ok(Some(self.read(x, span)?)),
                     None if optional || coalesced => Ok(Some(Value(ValueInner::Null))),
@@ -2222,9 +2303,9 @@ impl<'h> Run<'h> {
                         ))
                     }
                 };
-                if let Value(ValueInner::Str(st)) = &v {
-                    let st = st.as_str();
-                    self.charge(1 + size(st))?;
+                if let Value(ValueInner::Str(text)) = &v {
+                    self.charge(1 + self.str_size(text))?;
+                    let st = text.as_str();
                     let found = if i >= 0.0 {
                         st.chars().nth(i as usize)
                     } else {
@@ -3221,7 +3302,7 @@ impl<'h> Run<'h> {
                         .into_iter()
                         .filter(|(k, _)| !named.contains(&k.as_str()))
                         .collect();
-                    let s: u64 = left.iter().map(|(k, _)| weight(k.as_str())).sum::<u64>() / 64;
+                    let s = self.sz_all(left.iter().map(|(k, _)| k));
                     self.charge(left.len() as u64 + s)?;
                     self.alloc(1 + 2 * left.len() as u64)?;
                     let _ = r;
@@ -3461,15 +3542,32 @@ impl Rendering {
         }
     }
 
+    /// A string value, at the top of the rendering. Its text is measured by
+    /// the weight kept with it, and not at all once the weight measured
+    /// passes `cap` (`Run::weight_cap`): the charge of its size fails.
+    fn push_str(&mut self, s: &Str<'_>, cap: u64) {
+        if self.keep(s.as_str().len()) {
+            self.buf.push_str(s.as_str());
+        } else if self.w <= cap {
+            self.w += s.weight_upto(cap - self.w);
+            self.n += s.as_str().len();
+        }
+    }
+
     /// The JSON form of `s`. Its escapes can take `buf` past `keep_to` by at
-    /// most 5 times the length of `s`.
-    fn quote(&mut self, s: &str) {
+    /// most 5 times the length of `s`. As `push_str`, it is not measured
+    /// once the weight measured passes `cap`.
+    fn quote(&mut self, text: &Str<'_>, cap: u64) {
+        let s = text.as_str();
         if self.keep(s.len() + 2) {
             self.buf.push('"');
             for c in s.chars() {
                 push_json_char(&mut self.buf, c);
             }
             self.buf.push('"');
+            return;
+        }
+        if self.w > cap {
             return;
         }
         // The quotes and escapes are ASCII.
@@ -3481,7 +3579,7 @@ impl Rendering {
                 _ => 0,
             })
             .sum::<usize>();
-        self.w += weight(s) + x as u64;
+        self.w += text.weight() + x as u64;
         self.n += s.len() + x;
     }
 
@@ -3855,11 +3953,12 @@ mod tests {
         let mut cases: Vec<String> = (0u8..0x80).map(|c| (c as char).to_string()).collect();
         cases.extend(["é😀", "\"\\\n\u{1}é\u{7f}", ""].map(String::from));
         for s in &cases {
+            let text = Str::Lent(s);
             let mut kept = Rendering::new(String::new());
-            kept.quote(s);
+            kept.quote(&text, u64::MAX);
             let mut measured = Rendering::new(String::new());
             measured.keep_to = 0;
-            measured.quote(s);
+            measured.quote(&text, u64::MAX);
             assert_eq!(measured.n, kept.buf.len(), "{s:?}");
             assert_eq!(measured.weight(), kept.weight(), "{s:?}");
         }

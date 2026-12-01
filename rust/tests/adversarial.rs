@@ -630,3 +630,68 @@ fn editor_tools_on_hostile_text() {
         );
     }
 }
+
+/// A string the run made keeps its weight, a weight is found only where a
+/// charge holds it, and a scan of host text stops once it passes the steps
+/// that remain. Each program read 4 GB of text before: the weight of a
+/// string of 1 MiB at each of 4,000 calls or elements.
+#[test]
+fn string_weights_are_kept_and_found_only_for_a_charge() {
+    let env = Env::builder()
+        .var("h", "string")
+        .limits(Limits {
+            steps: Some(40_000),
+            allocation: Some(40_000),
+            ..Limits::default()
+        })
+        .build()
+        .unwrap();
+    let mut vars = BTreeMap::new();
+    vars.insert("h".into(), Data::Str("a".repeat(1 << 20)));
+    let made = "const s = \"a\".repeat(1048576);";
+    let lent = "const s = h;";
+    let many = "const xs = range(4000).map(_ => s);";
+    let cases = [
+        // The run made `s`: its weight is kept, or not needed.
+        (
+            format!("{made} range(4000).map(_ => s.startsWith(\"b\"))[0]"),
+            "false",
+        ),
+        (
+            format!("{made} range(4000).map(_ => s.repeat(0))[0]"),
+            "\"\"",
+        ),
+        (format!("{made} {many} xs.join(\"\")"), "steps-exceeded"),
+        (format!("{made} {many} xs.sort()"), "steps-exceeded"),
+        (
+            format!("{made} {many} xs.groupBy(x => x)"),
+            "steps-exceeded",
+        ),
+        (format!("{made} {many} `${{xs}}`"), "steps-exceeded"),
+        // The host lent `s`: the scans stop past the steps that remain.
+        (
+            format!("{lent} range(4000).map(_ => s.endsWith(\"b\"))[0]"),
+            "false",
+        ),
+        (format!("{lent} {many} xs.join(\"\")"), "steps-exceeded"),
+        (format!("{lent} {many} xs.sort()"), "steps-exceeded"),
+        (
+            format!("{lent} {many} xs.groupBy(x => x)"),
+            "steps-exceeded",
+        ),
+        (format!("{lent} {many} `${{xs}}`"), "steps-exceeded"),
+    ];
+    for (src, want) in &cases {
+        let p = env
+            .compile(&parse(src).unwrap(), CompileOptions::default())
+            .unwrap();
+        let t0 = Instant::now();
+        let got = match p.run(&vars) {
+            Ok(v) => format!("{v:?}"),
+            Err(e) => e.first().code.to_string(),
+        };
+        let took = t0.elapsed();
+        assert_eq!(&got, want, "{src}");
+        assert!(took < Duration::from_secs(1), "{src} took {took:?}");
+    }
+}

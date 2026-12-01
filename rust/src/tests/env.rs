@@ -289,3 +289,54 @@ fn a_child_opaque_type_replaces_the_parents_whole() {
     // The parent is unchanged.
     assert_eq!(parent.data().methods.len(), 2);
 }
+
+/// F4 3.4 item 1: a child that declares a parent's named type again
+/// replaces it in the child only. A function, a method and a variable it
+/// inherits keep the parent's type, in the check, in the run and in the
+/// description; what the child declares itself takes the child's.
+#[test]
+fn what_a_child_inherits_keeps_the_parents_named_types() {
+    use crate::Data;
+    let order = |id: Data| Data::Map([("id".to_string(), id)].into_iter().collect());
+    let parent = Env::builder()
+        .named_type("Order", "{id: int}")
+        .opaque("Shop")
+        .var("order", "Order")
+        .var("shop", "Shop")
+        .function("mk", "() => Order", move |_, _| Ok(order(Data::Int(7))))
+        .method("Shop", "last", "() => Order", move |_, _| {
+            Ok(order(Data::Int(9)))
+        })
+        .build()
+        .unwrap();
+    let child = parent
+        .with()
+        .named_type("Order", "{id: string}")
+        .function("mk2", "() => Order", move |_, _| {
+            Ok(order(Data::Str("a".into())))
+        })
+        .build()
+        .unwrap();
+    for src in ["mk().id.trim()", "shop.last().id.trim()", "order.id.trim()"] {
+        assert_eq!(check_codes(&child, src), ["no-method"], "{src}");
+    }
+    assert_eq!(check_codes(&child, "mk2().id + 1"), ["kind"]);
+    let mut vars = std::collections::BTreeMap::new();
+    vars.insert("order".to_string(), order(Data::Int(5)));
+    let shop = Data::Opaque(crate::OpaqueRef::new("Shop", ()));
+    vars.insert("shop".to_string(), shop);
+    let src = "[mk().id + 1, shop.last().id + 1, order.id + 1, mk2().id.trim()]";
+    let p = child
+        .compile(&parse(src).unwrap(), Default::default())
+        .unwrap();
+    assert_eq!(format!("{:?}", p.run(&vars).unwrap()), r#"[8, 10, 6, "a"]"#);
+    let text = child.description_text();
+    for want in [
+        r#""last":"() => {id: int}""#,
+        r#""mk":"() => {id: int}""#,
+        r#""mk2":"() => {id: string}""#,
+        r#""order":"{id: int}""#,
+    ] {
+        assert!(text.contains(want), "{want} in {text}");
+    }
+}

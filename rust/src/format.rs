@@ -1215,11 +1215,20 @@ impl<'a> B<'a> {
                     n = *x;
                 }
                 NodeKind::OptChain { x } => n = *x,
+                // The first method call after a projection takes its list
+                // with no parentheses (F7); a read after one is written
+                // with them, as `chain` writes it (2.6, the receiver of a
+                // step).
+                NodeKind::MethodCall { x, .. } => {
+                    if self.paren_receiver(*x) && !matches!(self.kind(*x), NodeKind::Each { .. }) {
+                        return false;
+                    }
+                    n = *x;
+                }
                 NodeKind::Member { x, .. }
                 | NodeKind::Index { x, .. }
-                | NodeKind::MethodCall { x, .. }
                 | NodeKind::Each { x: Some(x), .. } => {
-                    if self.paren_receiver(*x) && !matches!(self.kind(*x), NodeKind::Each { .. }) {
+                    if self.paren_receiver(*x) {
                         return false;
                     }
                     n = *x;

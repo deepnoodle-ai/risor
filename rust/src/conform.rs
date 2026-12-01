@@ -263,7 +263,7 @@ impl<M: WalkMeter> Walk<'_, M> {
             Value(ValueInner::Str(s)) => match &u.str {
                 Some(Strs::All) => Ok(None),
                 Some(Strs::Lits(l)) => {
-                    self.m.charge(size(s.as_str()))?;
+                    self.m.charge(s.size())?;
                     if l.contains(s.as_str()) {
                         Ok(None)
                     } else {
@@ -557,7 +557,7 @@ impl All {
             Value(ValueInner::Str(s)) => match &u.str {
                 Some(Strs::All) => {}
                 Some(Strs::Lits(l)) => {
-                    if self.charge(size(s.as_str())) && !l.contains(s.as_str()) {
+                    if self.charge(s.size()) && !l.contains(s.as_str()) {
                         self.add(wrong(&self.path, t, v));
                     }
                 }

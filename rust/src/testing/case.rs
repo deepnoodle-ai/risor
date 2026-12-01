@@ -767,7 +767,7 @@ fn merge(header: &[(String, Json)], case: &[(String, Json)], dir: &Path, lax: bo
                 stub.ty = base_sig(|b| {
                     let d = b.data();
                     let f = &d.functions[b.function(fname)?];
-                    Some(crate::describe::print_sig(&f.sig, &d.names))
+                    Some(crate::describe::print_sig(&f.sig, f.names(&d.names)))
                 });
             }
             if stub.ty.is_none() {
@@ -787,7 +787,7 @@ fn merge(header: &[(String, Json)], case: &[(String, Json)], dir: &Path, lax: bo
                     let d = b.data();
                     let (t, n) = key.split_once('.')?;
                     let m = d.methods.iter().find(|m| m.type_name == t && m.name == n)?;
-                    Some(crate::describe::print_sig(&m.sig, &d.names))
+                    Some(crate::describe::print_sig(&m.sig, m.names(&d.names)))
                 });
             }
             if stub.ty.is_none() {
