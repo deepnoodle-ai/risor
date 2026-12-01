@@ -1810,15 +1810,16 @@ deadline for that (`02-evaluation.md` 8.3). A check has one too.
    `check-limit`, template `deadline`. A check that is cancelled is
    `check-limit`, template `cancelled`. The check ends: its diagnostics are
    this one alone, and the diagnostic has no span. Compile fails the same
-   way.
+   way. Where a check is both past its deadline and cancelled, a binding
+   reports either.
 5. **Not deterministic.** The same program can pass on one machine and fail
    on another (`03-host.md` 3.6.2). A case cannot give a check deadline, and
    each binding tests it with tests of its own. A check deadline of zero
    fails every check at its first test.
 6. **What it covers.** Check and compile, and every call that checks a
    program: the load of F10, a template of F2, the test runner. Completion
-   and hover never fail: past the deadline, or cancelled, they give their
-   empty result. Parse, the static rules alone (22) and the formatter do
+   and hover never fail: past the deadline they give their empty result. A
+   binding may give them a signal too. Parse, the static rules alone (22) and the formatter do
    work in proportion to the source, and take no deadline.
 7. A host that checks text it did not write sets a check deadline. A
    service gives each request one (`15-build-rulings.md` R423).
