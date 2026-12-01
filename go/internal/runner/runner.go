@@ -240,6 +240,9 @@ type stubState struct {
 	unmatched []string
 	firstArgs []any // the arguments of the first call that no row matched
 	checked   bool
+	// c is the case, whose text limit bounds the arguments a report writes
+	// (F9 6.2 item 4); nil for the default.
+	c *casefile.Case
 }
 
 func (st *stubState) native(name string, s *casefile.Stub) risor.Native {
@@ -500,7 +503,7 @@ var CheckedOnly bool
 func (cr *caseRun) runMode(checked, allClasses bool) Result {
 	c := cr.c
 	e := c.Expect
-	st := &stubState{checked: allClasses}
+	st := &stubState{checked: allClasses, c: c}
 	o := &runOutcome{checked: checked}
 	if cr.first == nil {
 		cr.first = o
@@ -645,7 +648,7 @@ func countDiff(name string, want *int64, got int64, raw any) *Diff {
 
 func finish(diffs []Diff, st *stubState) Result {
 	if len(st.unmatched) > 0 {
-		diffs = append(diffs, Diff{"functions", st.unmatched[0], jsonForm(st.firstArgs)})
+		diffs = append(diffs, Diff{"functions", st.unmatched[0], valueForm(st.c, st.firstArgs)})
 	}
 	if len(diffs) > 0 {
 		return Result{Verdict: Fail, Diffs: diffs}
@@ -860,7 +863,7 @@ func diagMatches(want *casefile.ExpDiag, got risor.Diagnostic, checked bool) boo
 
 func compareDiagnostics(c *casefile.Case, got []risor.Diagnostic, checked bool) *Diff {
 	e := c.Expect
-	d := &Diff{Name: "diagnostics", Expected: jsonForm(rawField(c, "diagnostics")), Found: jsonForm(diagsData(got, expectedColumns(c), e.Phase))}
+	d := &Diff{Name: "diagnostics", Expected: jsonForm(rawField(c, "diagnostics")), Found: diagsForm(c, diagsData(got, expectedColumns(c), e.Phase))}
 	switch e.Phase {
 	case "parse": // compared with the start of what the parser reported
 		if len(got) < len(e.Diagnostics) {
@@ -1132,7 +1135,7 @@ func parseCase(c *casefile.Case) (*risor.Expr, error) {
 func runAnalysis(c *casefile.Case) Result {
 	x, err := parseCase(c)
 	if err != nil {
-		return Result{Verdict: Fail, Diffs: []Diff{{"outcome", jsonForm(c.ExpectRaw), jsonForm(failureData(err.(*risor.Error)))}}}
+		return Result{Verdict: Fail, Diffs: []Diff{{"outcome", jsonForm(c.ExpectRaw), failureForm(c, failureData(err.(*risor.Error)))}}}
 	}
 	text := x.Analyze().JSON()
 	got, err := casefile.DecodeJSON([]byte(text))

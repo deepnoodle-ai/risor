@@ -689,6 +689,7 @@ fn stub_impl(
     stub: &Stub,
     interner: &mut Interner,
     unmatched: Arc<Unmatched>,
+    limit: Option<u64>,
 ) -> HostImpl {
     let name = name.to_string();
     let rows: Vec<RowData> = stub
@@ -740,10 +741,7 @@ fn stub_impl(
         }
         // An argument too large to write is written as 6.2 item 4 writes
         // a value.
-        let args: Vec<String> = args
-            .iter()
-            .map(|a| value_text(a, Some(crate::bounded::DEFAULT_LIMIT)))
-            .collect();
+        let args: Vec<String> = args.iter().map(|a| value_text(a, limit)).collect();
         unmatched.store(format!("no row of {name} matches [{}]", args.join(",")));
         Err(HostError::from(format!(
             "no row of the stub {name} matches the call"
@@ -978,11 +976,11 @@ fn build_env_in(
         b = b.some_not_null(&names);
     }
     for (key, stub) in &case.methods {
-        let imp = stub_impl(key, stub, interner, unmatched.clone());
+        let imp = stub_impl(key, stub, interner, unmatched.clone(), json_limit(case));
         b = b.method_decl(key, stub.ty.as_deref().unwrap_or_default(), Some(imp));
     }
     for (name, stub) in &case.functions {
-        let imp = stub_impl(name, stub, interner, unmatched.clone());
+        let imp = stub_impl(name, stub, interner, unmatched.clone(), json_limit(case));
         b = b.function_decl(name, stub.ty.as_deref().unwrap_or_default(), Some(imp));
     }
     // F16 11.8: the `Doc` of each declaration that has one.

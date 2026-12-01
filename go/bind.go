@@ -810,13 +810,15 @@ func (a *adapter) slow(args []any, i int, dst any) error {
 
 // conv converts args[i] into dst, a settable value of type a.in[i]. The
 // copy of a list or a map is work of the run of c (03-host.md 3.5.2 item
-// 8): it charges c's run 1 + n units for each list of n elements and each
+// 10): it charges c's run 1 + n units for each list of n elements and each
 // map of n entries before it copies them, and nothing for a string or a
 // key, whose bytes Go shares. It tests the run's deadline and cancellation
 // signal as it goes. A charge or a test that fails gives the run's limit
 // error: the run ends with it, and the function is not called. An argument
 // that is not a list or a map, and a value of the parameter's Go type,
-// charge nothing.
+// charge nothing. The JSON text made for a parameter with UnmarshalJSON may
+// not pass what the run may still allocate: past it, the run fails with
+// allocation-exceeded.
 func (a *adapter) conv(c *Call, args []any, i int, dst reflect.Value) error {
 	v := args[i]
 	if v != nil {
@@ -830,11 +832,12 @@ func (a *adapter) conv(c *Call, args []any, i int, dst reflect.Value) error {
 	}
 	d := &decoder{args: true, max: 1}
 	if c != nil {
-		if k := value.KindOf(v); k == value.List || k == value.Map {
-			d.m = &copyMeter{call: c}
-			if a.variadic && i == len(a.in)-1 {
-				d.top = 1 // the rest arguments, gathered into one list
-			}
+		// An argument that is not a list or a map counts nothing (it is
+		// read at depth 0, and only what is below the arguments counts), but
+		// is under the run's limits all the same.
+		d.m = &copyMeter{call: c}
+		if a.variadic && i == len(a.in)-1 {
+			d.top = 1 // the rest arguments, gathered into one list
 		}
 	}
 	d.decode(v, dst, nil, 0)

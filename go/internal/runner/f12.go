@@ -49,7 +49,7 @@ func runFormat(c *casefile.Case) Result {
 	if err != nil {
 		rerr := err.(*risor.Error)
 		if !e.IsFailure() || e.Phase != "parse" {
-			return Result{Verdict: Fail, Diffs: []Diff{{"outcome", expectedOutcome(c), jsonForm(failureData(rerr))}}}
+			return Result{Verdict: Fail, Diffs: []Diff{{"outcome", expectedOutcome(c), failureForm(c, failureData(rerr))}}}
 		}
 		if d := compareDiagnostics(c, rerr.Diagnostics, true); d != nil {
 			return Result{Verdict: Fail, Diffs: []Diff{*d}}
@@ -294,7 +294,7 @@ func assistCase(c *casefile.Case) (*risor.Env, *Result) {
 		rerr := err.(*risor.Error)
 		e := c.Expect
 		if !e.IsFailure() {
-			return nil, &Result{Verdict: Fail, Diffs: []Diff{{"outcome", expectedOutcome(c), jsonForm(failureData(rerr))}}}
+			return nil, &Result{Verdict: Fail, Diffs: []Diff{{"outcome", expectedOutcome(c), failureForm(c, failureData(rerr))}}}
 		}
 		if d := compareDiagnostics(c, rerr.Diagnostics, true); d != nil {
 			return nil, &Result{Verdict: Fail, Diffs: []Diff{*d}}

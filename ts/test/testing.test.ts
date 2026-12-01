@@ -190,4 +190,40 @@ describe("values too large to write (f09 6.2 item 4)", () => {
     const v = time(() => f.cases[0].run());
     assert.deepEqual(v.differences.map((d) => d.name), ["formatted"]);
   });
+  test("the data of failed is walked only for a case that states it, and only to the case's limit", () => {
+    const f = caseFileText(JSON.stringify([
+      { name: "passes", source: `${defs(22)} fail("no", a22)`, jsonLimit: 0, expect: { phase: "run", diagnostics: [{ code: "failed", message: "no" }] } },
+      { name: "states data", source: `${defs(22)} fail("no", a22)`, jsonLimit: 0, expect: { phase: "run", diagnostics: [{ code: "failed", data: 1 }] } },
+    ]), false, { update: false });
+    const t0 = performance.now();
+    const [passes, states] = f.cases.map((c) => c.run());
+    assert.ok(performance.now() - t0 < 1_000, "a22 is not walked");
+    assert.equal(passes.status, "pass");
+    assert.deepEqual(states.differences, [{ name: "diagnostics", expected: '[{"code":"failed","data":1}]', found: '[{"code":"failed","large":true}]' }]);
+    const g = caseFileText(JSON.stringify([
+      { name: "passes", source: `${defs(22)} fail("no", a22)`, jsonLimit: 0, expect: { phase: "run", diagnostics: [{ code: "failed", message: "yes" }] } },
+    ]), false, { update: true });
+    const t1 = performance.now();
+    assert.equal(g.cases[0].run().status, "updated");
+    assert.ok(performance.now() - t1 < 1_000, "a22 is not walked in update mode");
+  });
+  test("a cyclic or very deep host value ends, and update mode does not write it", () => {
+    const list: unknown[] = [];
+    list.push(list);
+    const map: Record<string, unknown> = {};
+    map.m = map;
+    const base = createEnv({ vars: { list: "any", map: "any" } });
+    const vars = (name: string) => (name === "list" ? list : map);
+    for (const name of ["list", "map"]) {
+      const f = caseFileText(JSON.stringify([{ name: "whole", source: name }, { name: "value", source: name, expect: { value: 1 } }]), false, { update: true, base, vars });
+      const [whole, value] = time(() => f.cases.map((c) => c.run()));
+      assert.equal(whole.status, "fail");
+      assert.equal(value.status, "fail");
+      assert.equal(f.updatedText(), null);
+      // The report writes 1,101 levels and then null, as the outcome command does.
+      const open = name === "list" ? "[" : '{"m":';
+      assert.ok(value.differences[0].found.startsWith(open.repeat(1101) + "null"), value.differences[0].found.slice(0, 40));
+      assert.ok(whole.differences[0].found.includes(open.repeat(1101) + "null"));
+    }
+  });
 });

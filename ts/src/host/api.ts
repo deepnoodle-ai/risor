@@ -27,7 +27,7 @@ import { functionCounts, FUNCTIONS, GROUP_CONSTANTS, GROUP_FUNCTIONS } from "../
 import "../library/groups.ts";
 import "../library/math.ts";
 import "../library/core.ts";
-import { ABSENT, Classifier, DEFAULT_CLASSIFIER, div64, jsonString, mapGet, mapKeys, readHost, truthy as truthyOf, BAD_NUMBER } from "../value/value.ts";
+import { ABSENT, Classifier, DEFAULT_CLASSIFIER, div64, jsonString, mapGet, mapKeysWithin, readHost, truthy as truthyOf, BAD_NUMBER } from "../value/value.ts";
 import { boundedJson, DEFAULT_SIZE_LIMIT, maxWeight } from "../value/bounded.ts";
 import { declare, DEFAULT_LIMITS } from "./env.ts";
 import { check, spanKey } from "../types/check.ts";
@@ -676,6 +676,11 @@ export function tryDecode(value: unknown, cls: Classifier = DEFAULT_CLASSIFIER, 
     if (count > limit) throw new Stop(sizeFailure(limit, cls));
   };
   const walk = (v: unknown, path: (string | number)[]): unknown => {
+    // A string is charged by its length before it is read: making it well formed keeps its length.
+    if (typeof v === "string") {
+      charge(div64(v.length));
+      return readHost(v);
+    }
     v = readHost(v);
     if (v === BAD_NUMBER) throw new Stop({ phase: "run", code: "number-range", path, message: "the host number cannot enter the language" });
     switch (cls.kind(v)) {
@@ -693,8 +698,12 @@ export function tryDecode(value: unknown, cls: Classifier = DEFAULT_CLASSIFIER, 
       }
       case "map": {
         if (path.length >= 200) throw new Stop({ phase: "run", code: "depth-exceeded", message: messageOf(new RunFailure("depth-exceeded", undefined, "default", { limit: 200 }), cls) });
-        const keys = mapKeys(v as object);
-        let n = 1 + keys.length;
+        // 1 + n and the size of each key, charged as the keys are read: a map
+        // that cannot fit is refused before the rest of its keys are read.
+        charge(1);
+        const keys = mapKeysWithin(v as object, limit - count, (k) => 1 + div64(k.length));
+        if (keys === null) throw new Stop(sizeFailure(limit, cls));
+        let n = keys.length;
         for (const k of keys) n += div64(k.length);
         charge(n);
         const out: Record<string, unknown> = {};

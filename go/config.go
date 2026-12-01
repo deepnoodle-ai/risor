@@ -341,6 +341,25 @@ func (d *decoder) charge(n int64) bool {
 	return true
 }
 
+// textTooLarge stops a decode whose JSON text for UnmarshalJSON passed its
+// limit. For Decode it is allocation-exceeded at the copy limit, with
+// message msg. For an argument the text passed what the run may still
+// allocate: the run fails with its own allocation-exceeded, which no catch
+// catches, and the function is not called.
+func (d *decoder) textTooLarge(msg string) {
+	d.stopped = true
+	if m := d.m; m.call != nil {
+		if left := m.left(); left >= 0 {
+			if err := eval.CopyCharge(m.call, left+1, false); err != nil {
+				m.err = err
+				return
+			}
+		}
+		msg = messages.Build("allocation-exceeded", "", messages.Word("limit", strconv.FormatInt(m.left(), 10)))
+	}
+	d.fails = append(d.fails, limitDiagnostic("allocation-exceeded", msg))
+}
+
 // tick counts one value copied for an argument, and tests the run's
 // deadline and cancellation signal once in every 1,024 (02-evaluation.md
 // 8.3). A decode outside a run cannot be cancelled.
@@ -392,6 +411,38 @@ func (d *decoder) sizeOf(s string) int64 {
 	return w / 64
 }
 
+// tooLong refuses a string whose length alone shows that its size passes
+// what the count may still reach: a string weighs at least a third of its
+// bytes, and reading it makes it no shorter. The charge fails as the
+// string's own would, before the string is read, so a host string of any
+// length is not scanned. The caller knows the string's copy is counted.
+func (d *decoder) tooLong(s string) bool {
+	if d.m == nil || len(s) < 192 {
+		return false
+	}
+	left := d.m.left()
+	if lb := int64(len(s)) / 3 / 64; left >= 0 && lb > left {
+		d.charge(lb)
+		return true
+	}
+	return false
+}
+
+// copiesInto reports whether a string decoded into a value of type rt at
+// depth is copied and counted: into a string, an interface or a type with
+// UnmarshalText or UnmarshalJSON for Decode; into one of the last two
+// below the arguments, for an argument.
+func (d *decoder) copiesInto(rt reflect.Type, depth int) bool {
+	if !d.copiesString(depth) {
+		return false
+	}
+	if pt := reflect.PointerTo(rt); pt.Implements(textUnmarshaler) || pt.Implements(jsonUnmarshaler) {
+		return true
+	}
+	k := rt.Kind()
+	return !d.args && (k == reflect.String || k == reflect.Interface)
+}
+
 // copiesString reports whether a string at depth counts: always for
 // Decode; for an argument only a string the binding copies, below the
 // arguments (a string it shares counts nothing).
@@ -406,17 +457,21 @@ func (d *decoder) chargeList(n, depth int) bool {
 }
 
 // chargeMap counts a map, 1 + n and, when keys counts, the size of each
-// key, before it is copied.
+// key, before it is copied. The 1 + n is charged first, so a map of more
+// entries than the count may reach is refused before its keys are read;
+// each key is then charged as it is weighed.
 func (d *decoder) chargeMap(v any, keys bool) bool {
-	n := 1 + int64(value.Len(v))
+	if !d.charge(1 + int64(value.Len(v))) {
+		return false
+	}
 	if keys && d.m != nil {
 		value.ForEachKey(v, func(k string) {
-			if len(k) >= 64 {
-				n += d.sizeOf(k)
+			if len(k) >= 64 && !d.stopped && !d.tooLong(k) {
+				d.charge(d.sizeOf(k))
 			}
 		})
 	}
-	return d.charge(n)
+	return !d.stopped
 }
 
 // chargeTree counts the whole of v by the table of F10 6.1 item 12, for a
@@ -428,6 +483,9 @@ func (d *decoder) chargeTree(v any, depth int) bool {
 	}
 	if depth > decodeMaxDepth {
 		return true // the JSON text fails with depth-exceeded
+	}
+	if s, ok := v.(string); ok && d.tooLong(s) {
+		return false
 	}
 	v, _ = value.Read(v)
 	switch value.KindOf(v) {
@@ -446,6 +504,15 @@ func (d *decoder) chargeTree(v any, depth int) bool {
 	case value.Map:
 		if !d.chargeMap(v, true) {
 			return false
+		}
+		// The count does not depend on the order of the entries.
+		if m, ok := v.(map[string]any); ok {
+			for _, x := range m {
+				if !d.tick() || !d.chargeTree(x, depth+1) {
+					return false
+				}
+			}
+			return true
 		}
 		for _, k := range value.Keys(v) {
 			x, _ := value.Get(v, k)
@@ -530,6 +597,9 @@ func (d *decoder) decode(v any, dst reflect.Value, path *vpath, depth int) {
 		return
 	}
 	rt := dst.Type()
+	if s, ok := v.(string); ok && len(s) >= 192 && d.copiesInto(rt, depth) && d.tooLong(s) {
+		return
+	}
 	v, rerr := value.Read(v)
 	if rerr != value.ReadOK {
 		d.fail(path, "number-range", "the host number cannot enter the language")
@@ -632,21 +702,23 @@ func (d *decoder) decode(v any, dst reflect.Value, path *vpath, depth int) {
 	}
 	if pt.Implements(jsonUnmarshaler) {
 		// The JSON text copies the whole value: it counts by the table, as a
-		// list or a map, before it is made. For Decode, the copy limit is
-		// also the text limit; an argument keeps the default.
+		// list or a map, before it is made. Its text limit is the copy limit
+		// for Decode, and for an argument what the run may still allocate.
 		var opts []TextOption
 		if !d.args || depth > d.top || k == value.List || k == value.Map {
 			if !d.chargeTree(v, depth) {
 				return
 			}
 		}
-		if !d.args && d.m != nil {
+		switch {
+		case d.m != nil && d.m.call != nil:
+			opts = append(opts, TextLimit(d.m.left()))
+		case d.m != nil:
 			opts = append(opts, TextLimit(d.m.limit))
 		}
 		text, err := JSONText(v, opts...)
-		if e, ok := err.(*Error); ok && !d.args && e.Diagnostics[0].Code == "allocation-exceeded" {
-			d.stopped = true
-			d.fails = append(d.fails, limitDiagnostic("allocation-exceeded", e.Diagnostics[0].Message))
+		if e, ok := err.(*Error); ok && d.m != nil && e.Diagnostics[0].Code == "allocation-exceeded" {
+			d.textTooLarge(e.Diagnostics[0].Message)
 			return
 		}
 		if err != nil {
@@ -837,6 +909,9 @@ func (d *decoder) plain(v any, path *vpath, depth int) (any, bool) {
 	}
 	if depth > decodeMaxDepth {
 		d.failNoPath("depth-exceeded", messages.Build("depth-exceeded", "", messages.Word("limit", strconv.Itoa(decodeMaxDepth))))
+		return nil, false
+	}
+	if s, ok := v.(string); ok && !d.args && d.tooLong(s) {
 		return nil, false
 	}
 	v, rerr := value.Read(v)

@@ -194,6 +194,11 @@ fn new_expect(case: &Case, cap: &Captured) -> Option<Json> {
                     m.push((k, v));
                 }
             }
+            // 4.3: `jsonFails` beside `value` is not written (F6 11.2 item 7).
+            let has = |name: &str| m.iter().any(|(k, _)| k == name);
+            if has("jsonFails") && has("value") {
+                return None;
+            }
             Some(Json::Obj(m))
         }
         Captured::Conform(c) => {

@@ -254,6 +254,7 @@ func writeJSON(b *strings.Builder, v any) {
 type lineWriter struct {
 	b       *strings.Builder
 	w, room int64
+	depth   int // the nesting of the value being written
 }
 
 // put writes s, whose weight is n, or reports that it does not fit.
@@ -287,7 +288,20 @@ func (lw *lineWriter) quoted(s string) bool {
 }
 
 func (lw *lineWriter) value(v any) bool {
+	// A string is refused by its length before it is read (it weighs at
+	// least a third of its bytes); a value deeper than any depth limit, or
+	// one that holds itself, does not fit.
+	if s, ok := v.(string); ok && lw.room >= 0 && int64(len(s)) > 3*(lw.room-lw.w-2) {
+		return false
+	}
 	v, _ = value.Read(v)
+	if k := value.KindOf(v); k == value.List || k == value.Map {
+		if lw.depth >= maxFormDepth {
+			return false
+		}
+		lw.depth++
+		defer func() { lw.depth-- }()
+	}
 	switch value.KindOf(v) {
 	case value.List:
 		if !lw.ascii("[") {

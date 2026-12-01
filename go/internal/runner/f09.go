@@ -290,11 +290,18 @@ func formWithin(v any, room int64) (string, bool) {
 }
 
 // formWriter writes a form, or with no builder only weighs it. w is the
-// weight written; room the most it may reach, or -1.
+// weight written; room the most it may reach, or -1. depth is the nesting
+// of the value being written.
 type formWriter struct {
 	b       *strings.Builder
 	w, room int64
+	depth   int
 }
+
+// maxFormDepth is the deepest a value of a run can be under the largest
+// depth limit (03-host.md 3.6.1). A host value deeper than that, or one
+// that holds itself, is too large to write.
+const maxFormDepth = 400
 
 // fit reports whether n more units of weight fit, and counts them.
 func (f *formWriter) fit(n int64) bool {
@@ -368,8 +375,22 @@ func (f *formWriter) write(v any) bool {
 		return f.ascii(strconv.Itoa(x))
 	case int64:
 		return f.ascii(strconv.FormatInt(x, 10))
+	case string:
+		// Refused by its length before it is read: a string weighs at least
+		// a third of its bytes, and reading makes it no shorter.
+		if f.room >= 0 && int64(len(x)) > 3*(f.room-f.w-2) {
+			return false
+		}
 	}
 	v, _ = value.Read(v)
+	switch k := value.KindOf(v); k {
+	case value.List, value.Map:
+		if f.depth >= maxFormDepth {
+			return false
+		}
+		f.depth++
+		defer func() { f.depth-- }()
+	}
 	switch value.KindOf(v) {
 	case value.Null:
 		return f.ascii("null")
@@ -424,17 +445,44 @@ func (o *runOutcome) form(c *casefile.Case) string {
 	if !ok {
 		return jsonForm(w)
 	}
-	if v, has := m["value"]; has {
-		if !fits(c, v) {
-			delete(m, "value")
-			m["large"] = true
-		}
-		// The value fits the case's limit, and the rest of the outcome is
-		// small: it is written whole.
-		s, _ := formWithin(m, -1)
-		return s
+	if v, has := m["value"]; has && !fits(c, v) {
+		delete(m, "value")
+		m["large"] = true
 	}
-	return jsonForm(m)
+	return failureForm(c, m)
+}
+
+// boundData bounds the data of each diagnostic a report writes (6.2 item
+// 4: another value of a run is bounded the same way). Data whose form
+// passes the case's text limit is left out, and the diagnostic has
+// "large": true in its place, as an outcome has for its value.
+func boundData(c *casefile.Case, ds []any) {
+	for _, d := range ds {
+		if m, ok := d.(map[string]any); ok {
+			if x, has := m["data"]; has && !fits(c, x) {
+				delete(m, "data")
+				m["large"] = true
+			}
+		}
+	}
+}
+
+// failureForm writes a report's outcome or failure, m, with the data of
+// its diagnostics bounded. The values of a run left in m are within the
+// case's text limit, and its other parts are as large as values the run
+// holds: it is written whole.
+func failureForm(c *casefile.Case, m map[string]any) string {
+	ds, _ := m["diagnostics"].([]any)
+	boundData(c, ds)
+	s, _ := formWithin(m, -1)
+	return s
+}
+
+// diagsForm writes a report's list of diagnostics, with their data bounded.
+func diagsForm(c *casefile.Case, ds []any) string {
+	boundData(c, ds)
+	s, _ := formWithin(ds, -1)
+	return s
 }
 
 // stubType is a stub's signature text: its own, or the base's (03-host.md

@@ -414,32 +414,64 @@ func RenderText(v any, maxDepth int, limit int64) (string, *diag.Diagnostic) {
 	return Text(v, TextOptions{Depth: maxDepth, Limit: limit, Render: true})
 }
 
-// Text writes a value a run returned as o says. The writer counts the
-// weight of what it writes and stops as soon as the size of the text passes
-// the limit (03-host.md 3.2.4 item 2), so its work and its memory are
-// bounded by the limit and not by the value: a value whose parts are shared
-// is written at the size of its tree only up to the limit.
+// Text writes a value a run returned as o says, in two passes. The first
+// weighs the text and writes nothing: it stops as soon as the size of the
+// text passes the limit (03-host.md 3.2.4 item 2), and it refuses a string
+// by its length before it reads it. So the work and memory of a refusal
+// are bounded by the limit and not by the value, though the value share its
+// parts or hold a host string of any length. The second pass writes the
+// text, into a builder of the length the first found.
 func Text(v any, o TextOptions) (string, *diag.Diagnostic) {
-	t := &textWriter{limit: o.Limit, room: textRoom(o.Limit), maxDepth: o.Depth, render: o.Render, indent: o.Indent}
-	if r, rerr := value.Read(v); o.Render && rerr == value.ReadOK {
-		switch value.KindOf(r) {
-		case value.Null:
-			return "", nil
-		case value.String:
-			s := r.(string)
-			if t.room >= 0 {
-				if _, ok := value.WeightTo(s, t.room); !ok {
-					t.tooLarge()
-					d := t.fail.diagnostic(nil, syntax.Span{})
-					return "", &d
+	room := textRoom(o.Limit)
+	fail := func(f *failure) (string, *diag.Diagnostic) {
+		d := f.diagnostic(nil, syntax.Span{})
+		return "", &d
+	}
+	if o.Render {
+		// A string is rendered as itself, of its own weight, which is at
+		// least a third of its length in bytes.
+		if s, ok := v.(string); ok && room >= 0 && int64(len(s)) > 3*room {
+			return fail(textTooLarge(o.Limit))
+		}
+		if r, rerr := value.Read(v); rerr == value.ReadOK {
+			switch value.KindOf(r) {
+			case value.Null:
+				return "", nil
+			case value.String:
+				s := r.(string)
+				if room >= 0 {
+					if _, ok := value.WeightTo(s, room); !ok {
+						return fail(textTooLarge(o.Limit))
+					}
 				}
+				return s, nil
 			}
-			return s, nil
 		}
 	}
+	t := &textWriter{limit: o.Limit, room: -1, sorted: true, maxDepth: o.Depth, render: o.Render, indent: o.Indent}
+	if room >= 0 {
+		// The weight of a text and whether it can be written do not depend
+		// on the order of a map's keys, so the first pass does not sort
+		// them. Which failure a value meets first does: a value that fails
+		// is weighed again in key order, and the failure met first in that
+		// order is the one reported.
+		m := &textWriter{limit: o.Limit, room: room, weigh: true, maxDepth: o.Depth, render: o.Render, indent: o.Indent}
+		if !m.walk(v, 0) {
+			if !m.shuffled {
+				return fail(m.fail) // the pass was in key order
+			}
+			m = &textWriter{limit: o.Limit, room: room, weigh: true, sorted: true, maxDepth: o.Depth, render: o.Render, indent: o.Indent}
+			if !m.walk(v, 0) {
+				return fail(m.fail)
+			}
+		}
+		// The bytes the first pass found bound the second, should host data
+		// change between the two.
+		t.room = m.n
+		t.b.Grow(int(m.n))
+	}
 	if !t.walk(v, 0) {
-		d := t.fail.diagnostic(nil, syntax.Span{})
-		return "", &d
+		return fail(t.fail)
 	}
 	return t.b.String(), nil
 }
@@ -455,16 +487,25 @@ func textRoom(limit int64) int64 {
 	return 64*limit + 63
 }
 
-// textWriter is the walk of Text. room is the most weight the text may
-// reach, or -1. While exact is false, w is the number of bytes written,
-// which is never less than their weight in UTF-16 code units: so the text
-// cannot pass the room while w does not, and no string is weighed. The
-// first time w would pass the room, settle weighs the text once and w is
-// its weight from then on.
+// textTooLarge is the failure of a text past the limit: the diagnostic of a
+// run past its allocation limit, with the text limit as its limit
+// (03-host.md 3.2.4 item 2).
+func textTooLarge(limit int64) *failure {
+	return &failure{code: "allocation-exceeded", params: []messages.Param{messages.Word("limit", strconv.FormatInt(limit, 10))}}
+}
+
+// textWriter is a pass of Text. When weigh is set it writes nothing: w is
+// the weight of the text in UTF-16 code units, room the most it may reach,
+// and n the length the text would have in bytes. Otherwise it writes the
+// text, w is its length in bytes and room the most that may reach, or -1
+// for none.
 type textWriter struct {
 	b        strings.Builder
+	weigh    bool
+	sorted   bool // a map's entries are visited in key order
+	shuffled bool // some map of two entries or more was not
 	w, room  int64
-	exact    bool
+	n        int64
 	limit    int64
 	maxDepth int
 	render   bool
@@ -472,60 +513,26 @@ type textWriter struct {
 	fail     *failure
 }
 
-// tooLarge records the failure of a text past the limit: the diagnostic of
-// a run past its allocation limit, with the text limit as its limit
-// (03-host.md 3.2.4 item 2).
-func (t *textWriter) tooLarge() {
-	t.fail = &failure{code: "allocation-exceeded", params: []messages.Param{messages.Word("limit", strconv.FormatInt(t.limit, 10))}}
-}
-
-// fits reports whether n more units of weight fit in the room.
-func (t *textWriter) fits(n int64) bool {
-	if t.room < 0 || n <= t.room-t.w {
-		return true
-	}
-	return t.settle() && n <= t.room-t.w
-}
-
-// settle makes w the weight of the text written so far, once. It reports
-// whether w changed. The bytes written are at most the room, so the pass
-// is bounded by the limit.
-func (t *textWriter) settle() bool {
-	if t.exact {
+// add counts n more units of ASCII text, each of weight 1 and one byte, or
+// fails when they pass the room.
+func (t *textWriter) add(n int64) bool {
+	if t.room >= 0 && n > t.room-t.w {
+		t.fail = textTooLarge(t.limit)
 		return false
 	}
-	t.exact = true
-	t.w, _ = value.WeightTo(t.b.String(), t.room)
+	t.w += n
+	t.n += n
 	return true
 }
 
-// add counts n more units of weight of ASCII text, or fails when they pass
-// the room.
-func (t *textWriter) add(n int64) bool {
-	if t.room < 0 || n <= t.room-t.w {
-		t.w += n
-		return true
-	}
-	return t.addSlow(n)
-}
-
-// addSlow is add when n passes the room counted so far: it weighs the text
-// once before it fails.
-func (t *textWriter) addSlow(n int64) bool {
-	if t.fits(n) {
-		t.w += n
-		return true
-	}
-	t.tooLarge()
-	return false
-}
-
-// ascii writes text of ASCII characters, each of weight 1.
+// ascii writes text of ASCII characters.
 func (t *textWriter) ascii(s string) bool {
 	if !t.add(int64(len(s))) {
 		return false
 	}
-	t.b.WriteString(s)
+	if !t.weigh {
+		t.b.WriteString(s)
+	}
 	return true
 }
 
@@ -533,61 +540,129 @@ func (t *textWriter) char(c byte) bool {
 	if !t.add(1) {
 		return false
 	}
-	t.b.WriteByte(c)
-	return true
-}
-
-// quoted writes the JSON form of a string. No escape writes more than six
-// bytes for a byte of the string, so while that much room is left the
-// string is written and its bytes counted. Otherwise its weight, the two
-// quotes and what the escapes add, each of which is ASCII, is found before
-// anything is written, by a pass that stops at the room left.
-func (t *textWriter) quoted(s string) bool {
-	if t.room >= 0 {
-		if !t.exact && 6*int64(len(s))+2 <= t.room-t.w {
-			n := t.b.Len()
-			t.writeQuoted(s)
-			t.w += int64(t.b.Len() - n)
-			return true
-		}
-		t.settle()
-		left := t.room - t.w - 2
-		if left < 0 {
-			t.tooLarge()
-			return false
-		}
-		w, ok := value.WeightTo(s, left)
-		if !ok || !t.add(2+w+int64(value.EscapeExtra(s))) {
-			t.tooLarge()
-			return false
-		}
+	if !t.weigh {
+		t.b.WriteByte(c)
 	}
-	t.writeQuoted(s)
 	return true
 }
 
-func (t *textWriter) writeQuoted(s string) {
+// number writes a number, made with no string allocated for it: a whole
+// number under 10^15 is its digits.
+func (t *textWriter) number(x float64) bool {
+	var buf [32]byte
+	var d []byte
+	if x == math.Trunc(x) && math.Abs(x) < 1e15 {
+		d = strconv.AppendInt(buf[:0], int64(x), 10)
+	} else {
+		d = value.AppendNumber(buf[:0], x)
+	}
+	if !t.add(int64(len(d))) {
+		return false
+	}
+	if !t.weigh {
+		t.b.Write(d)
+	}
+	return true
+}
+
+// fitsString reports whether a string of n bytes, before it is read, can
+// be written with its quotes. Reading makes no string shorter, and a string
+// of valid UTF-8 weighs at least a third of its bytes: so a string refused
+// here is too large whatever its bytes are, and it is refused before it is
+// scanned.
+func (t *textWriter) fitsString(n int) bool {
+	if t.room < 0 {
+		return true
+	}
+	left := t.room - t.w - 2
+	if t.weigh {
+		return left >= 0 && int64(n) <= 3*left
+	}
+	return int64(n) <= left
+}
+
+// quoted writes the JSON form of a string. When weighing, its weight is the
+// string's, the two quotes, and what the escapes add, each of which is
+// ASCII; it is found by a pass that stops at the room left. When writing,
+// the bytes are counted as they are written.
+func (t *textWriter) quoted(s string) bool {
+	if !t.fitsString(len(s)) {
+		t.fail = textTooLarge(t.limit)
+		return false
+	}
+	if t.weigh {
+		w, x, ok := value.EscapedWeightTo(s, t.room-t.w-2)
+		if !ok {
+			t.fail = textTooLarge(t.limit)
+			return false
+		}
+		t.w += 2 + w
+		t.n += 2 + int64(len(s)) + x
+		return true
+	}
+	n := t.b.Len()
 	t.b.WriteByte('"')
 	value.WriteEscaped(&t.b, s)
 	t.b.WriteByte('"')
+	t.w += int64(t.b.Len() - n)
+	if t.room >= 0 && t.w > t.room {
+		t.fail = textTooLarge(t.limit)
+		return false
+	}
+	return true
 }
 
 // newline starts a line at depth, when the text is indented.
 func (t *textWriter) newline(depth int) bool {
-	if t.indent == "" {
-		return true
-	}
 	if !t.add(1 + int64(len(t.indent))*int64(depth)) {
 		return false
 	}
-	t.b.WriteByte('\n')
-	for i := 0; i < depth; i++ {
-		t.b.WriteString(t.indent)
+	if !t.weigh {
+		t.b.WriteByte('\n')
+		for i := 0; i < depth; i++ {
+			t.b.WriteString(t.indent)
+		}
 	}
 	return true
 }
 
 func (t *textWriter) walk(v any, depth int) bool {
+	switch x := v.(type) {
+	case string:
+		if !t.fitsString(len(x)) {
+			t.fail = textTooLarge(t.limit)
+			return false
+		}
+	case float64: // as value.Read reads it, with no call
+		if math.IsNaN(x) || math.IsInf(x, 0) {
+			t.fail = &failure{code: "number-range", template: "host", host: true}
+			return false
+		}
+		return t.number(x)
+	case []any:
+		if depth+1 > t.maxDepth {
+			t.fail = &failure{code: "depth-exceeded", params: []messages.Param{messages.Word("limit", strconv.Itoa(t.maxDepth))}}
+			return false
+		}
+		if !t.char('[') {
+			return false
+		}
+		for i, e := range x {
+			if i > 0 && !t.char(',') {
+				return false
+			}
+			if t.indent != "" && !t.newline(depth+1) {
+				return false
+			}
+			if !t.walk(e, depth+1) {
+				return false
+			}
+		}
+		if len(x) > 0 && t.indent != "" && !t.newline(depth) {
+			return false
+		}
+		return t.char(']')
+	}
 	var rerr value.ReadError
 	if v, rerr = value.Read(v); rerr == value.ReadRange {
 		t.fail = &failure{code: "number-range", template: "host", host: true}
@@ -602,7 +677,7 @@ func (t *textWriter) walk(v any, depth int) bool {
 		}
 		return t.ascii("false")
 	case value.Number:
-		return t.ascii(value.FormatNumber(v.(float64)))
+		return t.number(v.(float64))
 	case value.String:
 		return t.quoted(v.(string))
 	case value.List, value.Map:
@@ -634,26 +709,41 @@ func (t *textWriter) walk(v any, depth int) bool {
 		if !t.char('{') {
 			return false
 		}
-		// Each entry writes at least its quotes, a colon and one character:
-		// a map that cannot fit fails before its keys are sorted.
+		// Each entry writes at least its quotes, a colon and one character,
+		// each of weight 1 and one byte: a map that cannot fit fails before
+		// its keys are read (03-host.md 3.2.4 item 2).
 		if t.room >= 0 && int64(n) > (t.room-t.w)/4 {
-			t.tooLarge()
+			t.fail = textTooLarge(t.limit)
 			return false
 		}
 		colon := ":"
 		if t.indent != "" {
 			colon = ": "
 		}
-		for i, k := range value.Keys(v) {
+		entry := func(i int, k string, x any) bool {
 			if i > 0 && !t.char(',') {
 				return false
 			}
 			if (t.indent != "" && !t.newline(depth+1)) || !t.quoted(k) || !t.ascii(colon) {
 				return false
 			}
-			x, _ := value.Get(v, k)
-			if !t.walk(x, depth+1) {
-				return false
+			return t.walk(x, depth+1)
+		}
+		if m, ok := v.(map[string]any); ok && !t.sorted {
+			t.shuffled = t.shuffled || len(m) > 1
+			i := 0
+			for k, x := range m {
+				if !entry(i, k, x) {
+					return false
+				}
+				i++
+			}
+		} else {
+			for i, k := range value.Keys(v) {
+				x, _ := value.Get(v, k)
+				if !entry(i, k, x) {
+					return false
+				}
 			}
 		}
 		if n > 0 && t.indent != "" && !t.newline(depth) {

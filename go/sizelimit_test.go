@@ -286,3 +286,46 @@ func TestFuncCopyDeadline(t *testing.T) {
 	assert.Equal(t, *nodes, 0)
 	assert.True(t, time.Since(start) < 2*time.Second, time.Since(start))
 }
+
+// The JSON text made for a parameter with UnmarshalJSON may not pass what
+// the run may still allocate. Past it, the run fails with its own
+// allocation-exceeded, which no catch catches, and the function is not
+// called. A string of 2,560 control characters counts 40 units in the copy,
+// and its text, each written as \u0001, has size 240.
+func TestFuncJSONTextArgument(t *testing.T) {
+	calls := 0
+	f := func(xs []rawJSON) int { calls++; return len(xs) }
+	s := strings.Repeat("\x01", 2560)
+	ctx := context.Background()
+	small := newEnv(t, risor.Var("s", "string"), risor.Func("f", f, risor.Signature("(xs: string[]) => int")), risor.Limits{Allocation: 200})
+	_, _, err := usageOf(t, small, ctx, `try { f([s]) } catch { -1 }`, risor.Map{"s": s})
+	d := limitDiag(t, err, "allocation-exceeded")
+	assert.Equal(t, d.Class, "limit")
+	assert.Equal(t, d.Message, "the run needed more than its limit of 200 allocation units")
+	assert.Equal(t, calls, 0)
+	large := newEnv(t, risor.Var("s", "string"), risor.Func("f", f, risor.Signature("(xs: string[]) => int")), risor.Limits{Allocation: 1000})
+	v, _, err := usageOf(t, large, ctx, `f([s])`, risor.Map{"s": s})
+	assert.NoError(t, err)
+	assert.Equal(t, v, 1.0)
+	assert.Equal(t, calls, 1)
+}
+
+// A string whose length alone passes the copy limit is refused before it
+// is read. "€" weighs a third of its bytes, so the refusal by length and by
+// weight meet: 703 of them have size 10, 704 size 11. An ASCII string of
+// 704 bytes, also size 11, is refused by its weight.
+func TestDecodeLongString(t *testing.T) {
+	var s string
+	assert.NoError(t, risor.Decode(strings.Repeat("€", 703), &s, risor.CopyLimit(10)))
+	d := limitDiag(t, risor.Decode(strings.Repeat("€", 704), &s, risor.CopyLimit(10)), "allocation-exceeded")
+	assert.Equal(t, d.Message, "the run needed more than its limit of 10 allocation units")
+	limitDiag(t, risor.Decode(strings.Repeat("a", 704), &s, risor.CopyLimit(10)), "allocation-exceeded")
+	var xs []any
+	limitDiag(t, risor.Decode([]any{strings.Repeat("€", 704)}, &xs, risor.CopyLimit(12)), "allocation-exceeded")
+	assert.NoError(t, risor.Decode([]any{strings.Repeat("€", 703)}, &xs, risor.CopyLimit(12)))
+	// Into an int, a string is not copied: it is the wrong kind, whatever
+	// its length.
+	var n int
+	err := risor.Decode(strings.Repeat("€", 7040), &n, risor.CopyLimit(10))
+	assert.Equal(t, limitDiag(t, err, "not-conforming").Code, "not-conforming")
+}

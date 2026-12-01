@@ -18,9 +18,16 @@
 // passes the limit at the place the second would: a remembered part is used
 // only where it cannot reach the depth limit, and it holds no failure, or its
 // count would not have ended.
+//
+// Host data is bounded the same way. A string is tested by its length before
+// it is read, since making it well formed keeps its length. A map is refused
+// before its keys are collected and sorted when they alone cannot fit: each
+// entry weighs at least its key's length and 5 (two quotes, a colon, a value of
+// one code unit, a comma or a brace). So a map that cannot fit may be refused
+// before an opaque value or a depth inside it is met (03 3.2.4 item 2).
 
 import { numberToText } from "./number.ts";
-import { BAD_NUMBER, jsonString, mapGet, mapKeys, readHost, sortKeys } from "./value.ts";
+import { BAD_NUMBER, jsonString, mapGet, mapKeysWithin, readHost, sortKeys } from "./value.ts";
 import type { Kind } from "./value.ts";
 
 /** The default text limit and copy limit: the default allocation limit, in units (03 3.2.4 item 1). */
@@ -58,6 +65,17 @@ export function quotedWeight(s: string): number {
 
 /** Thrown inside a pass when the text passes the most it may weigh. */
 const PAST: unique symbol = Symbol("past the limit");
+
+/**
+ * The keys of a map in code point order, when a text with `room` code units
+ * left can hold them: its text weighs at least 1 + the sum of each key's length
+ * + 5. Throws PAST otherwise, before the rest of the keys are read.
+ */
+function keysIn(o: object, room: number): string[] {
+  const keys = mapKeysWithin(o, room - 1, (k) => k.length + 5);
+  if (keys === null) throw PAST;
+  return sortKeys(keys);
+}
 
 /** A list or map whose text weighs less than this is counted again at each place it stands. */
 const MEMO_MIN = 64;
@@ -99,6 +117,8 @@ function fits(value: unknown, hooks: JsonHooks, max: number): boolean {
   };
   // The height of v: 0 for a scalar, 1 more than its highest part for a list or map.
   const count = (v: unknown, depth: number): number => {
+    // Making a host string well formed keeps its length: test it before it is read.
+    if (typeof v === "string" && total + v.length + 2 > max) throw PAST;
     v = readHost(v);
     if (v === BAD_NUMBER) {
       add(hooks.badNumber().length);
@@ -144,7 +164,7 @@ function fits(value: unknown, hooks: JsonHooks, max: number): boolean {
         h = Math.max(h, count(xs[i], depth + 1));
       }
     } else {
-      const keys = sortKeys(mapKeys(o));
+      const keys = keysIn(o, max - start);
       for (let i = 0; i < keys.length; i++) {
         if (i > 0) add(1);
         text(keys[i]);
@@ -191,6 +211,7 @@ function write(value: unknown, hooks: JsonHooks, max: number): string | null {
     put(jsonString(s));
   };
   const walk = (v: unknown, depth: number): void => {
+    if (typeof v === "string" && length + v.length + 2 > max) throw PAST;
     v = readHost(v);
     if (v === BAD_NUMBER) return put(hooks.badNumber());
     const kind = hooks.kind(v);
@@ -218,7 +239,7 @@ function write(value: unknown, hooks: JsonHooks, max: number): string | null {
       put("]");
       return;
     }
-    const keys = sortKeys(mapKeys(o));
+    const keys = keysIn(o, max - length);
     put("{");
     for (let i = 0; i < keys.length; i++) {
       if (i > 0) put(",");

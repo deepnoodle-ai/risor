@@ -191,8 +191,10 @@ func (cr *caseRun) update() Result {
 	// A value too large to write is not written (4.3). The size is tested
 	// first, by a writer that stops at the case's text limit: the walks
 	// after it are then bounded by that size.
-	if holdsLarge(c, m) || holdsOpaqueKey(m["value"]) || depthOf(m, 1) > casefile.MaxDepth-2 {
-		return notWritten()
+	_, hasValue := m["value"]
+	_, hasFails := m["jsonFails"]
+	if holdsLarge(c, m) || holdsOpaqueKey(m["value"]) || depthOf(m, 1) > casefile.MaxDepth-2 || (hasValue && hasFails) {
+		return notWritten() // jsonFails beside value is an invalid file (F6 11.2 item 7)
 	}
 	return written(r, m)
 }

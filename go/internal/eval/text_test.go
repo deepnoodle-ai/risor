@@ -154,3 +154,35 @@ func TestTextLimitBytesAndWeight(t *testing.T) {
 	assert.True(t, d == nil)
 	assert.Equal(t, len(text), 217)
 }
+
+// A string whose length alone shows it cannot fit is refused before it is
+// read; one that might fit is weighed. "€" is 3 bytes and weighs 1, so the
+// two meet at the boundary: under a limit of 0 (a room of 63) the JSON form
+// of 61 of them weighs 63 and fits, and 62 are refused by their length.
+func TestTextLongString(t *testing.T) {
+	text, d := eval.JSONText(strings.Repeat("€", 61), 0)
+	assert.True(t, d == nil)
+	assert.Equal(t, len(text), 185)
+	_, d = eval.JSONText(strings.Repeat("€", 62), 0)
+	assert.Equal(t, d.Code, "allocation-exceeded")
+	_, d = eval.JSONText([]any{strings.Repeat("€", 62)}, 0)
+	assert.Equal(t, d.Code, "allocation-exceeded")
+	// Rendered as itself, a string has no quotes: 63 fit and 64 do not.
+	text, d = eval.RenderText(strings.Repeat("€", 63), 200, 0)
+	assert.True(t, d == nil)
+	assert.Equal(t, len(text), 189)
+	_, d = eval.RenderText(strings.Repeat("€", 64), 200, 0)
+	assert.Equal(t, d.Code, "allocation-exceeded")
+	// A string of invalid UTF-8 is read as U+FFFD for each bad byte, which
+	// makes it longer: 62 bad bytes are a form of weight 64.
+	_, d = eval.JSONText(strings.Repeat("\xff", 61), 0)
+	assert.True(t, d == nil)
+	_, d = eval.JSONText(strings.Repeat("\xff", 62), 0)
+	assert.Equal(t, d.Code, "allocation-exceeded")
+	// A string of 64 MB under a small limit is refused at once.
+	big := strings.Repeat("a", 64<<20)
+	start := time.Now()
+	_, d = eval.JSONText([]any{big}, 1)
+	assert.Equal(t, d.Code, "allocation-exceeded")
+	assert.True(t, time.Since(start) < time.Second, time.Since(start))
+}

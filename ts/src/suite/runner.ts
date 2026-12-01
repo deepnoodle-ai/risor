@@ -47,7 +47,7 @@ import { plainEqual, truthy } from "../value/value.ts";
 import { ANY, fromNode, typeEqual } from "../types/type.ts";
 import type { Ref, Type } from "../types/type.ts";
 import type { SigNode } from "../types/typetext.ts";
-import { compareText, div64, jsonString, mapGet, mapKeys, readHost } from "../value/value.ts";
+import { compareText, div64, jsonString, mapGet, mapKeysWithin, readHost } from "../value/value.ts";
 import { DEFAULT_SIZE_LIMIT } from "../value/bounded.ts";
 import { conformAllWalk, conformWalk, freeCtx } from "../eval/conform.ts";
 import { RunFailure, messageOf } from "../eval/failure.ts";
@@ -1114,7 +1114,7 @@ function compare(c: Case, o: Outcome): Difference[] {
   } else {
     ok = ex.diagnostics.length === found.length && ex.diagnostics.every((e, i) => diagMatches(e, found[i]));
   }
-  const d: Difference[] = ok ? [] : [{ field: "diagnostics", expected: ex.diagnostics, found }];
+  const d: Difference[] = ok ? [] : [{ field: "diagnostics", expected: ex.diagnostics, found: shownDiags(c, ex.diagnostics, found) }];
   if (ex.rendered !== undefined) {
     // f08 7.3: parse renders its first diagnostic; check the whole list; run its one.
     const list = ex.phase === "parse" ? o.diagnostics.slice(0, 1) : o.diagnostics;
@@ -1133,6 +1133,16 @@ function compare(c: Case, o: Outcome): Difference[] {
     if (ex.allocated !== undefined && o.usage?.allocated !== ex.allocated) d.push({ field: "allocated", expected: ex.allocated, found: o.usage?.allocated });
   }
   return d;
+}
+
+/**
+ * The found diagnostics of a difference, for debugging: with the data of
+ * `failed` only when an expected diagnostic states `data`, and not walked past
+ * the case's text limit (f09 6.2 item 4).
+ */
+function shownDiags(c: Case, expected: ExpectDiagnostic[], found: FoundDiag[]): FoundDiag[] {
+  if (!expected.some((e) => e.data !== undefined)) return found;
+  return found.map((f) => (f.code !== "failed" ? f : { ...f, data: valueFormFits(f.rawData, CLASSIFIER, opaqueOf, textLimit(c)) ? show(f.rawData) : TOO_LARGE }));
 }
 
 /** Opaque values of a case are OpaqueRef objects: classified by this test. */
@@ -1174,7 +1184,9 @@ const CHECK_DEPENDENT: ReadonlySet<string> = new Set(["null-operand", "wrong-kin
 interface FoundDiag {
   trace?: { span: [number, number, number, number]; name: string; index: number | null }[];
   class?: string;
+  /** A debugging form of the data, made only for a difference that shows it (`shownDiags`). */
   data?: unknown;
+  /** The data of `failed`, as the run gave it. Not enumerable: never walked to show a diagnostic. */
   rawData?: unknown;
   code: string;
   span?: [number, number, number, number];
@@ -1187,11 +1199,8 @@ function foundDiag(d: Diagnostic, source?: Source): FoundDiag {
   if (d.span !== undefined && source !== undefined) f.span = source.lineSpan(d.span);
   if (d.path !== undefined) f.path = d.path;
   if (d.class !== undefined) f.class = d.class;
-  if (d.code === "failed") {
-    // The data is a value of the run: a debugging form, not walked past the default text limit.
-    f.data = valueFormFits(d.data, CLASSIFIER, opaqueOf, DEFAULT_SIZE_LIMIT) ? show(d.data) : TOO_LARGE;
-    f.rawData = d.data;
-  }
+  // The data is a value of the run: it is compared, when a case states it, and walked for nothing else.
+  if (d.code === "failed") Object.defineProperty(f, "rawData", { value: d.data, enumerable: false });
   if (d.trace !== undefined && source !== undefined) f.trace = d.trace.map((t) => ({ span: source.lineSpan(t.span), name: t.name, index: t.index }));
   return f;
 }
@@ -1724,8 +1733,17 @@ export function programCaseFile(text: string, dir: string): CaseFile {
     if (count > DEFAULT_SIZE_LIMIT) throw tooLarge;
   };
   const walk = (x: unknown, depth: number): Json => {
+    // A string is charged by its length before it is read: making it well formed keeps its length.
+    if (typeof x === "string") {
+      charge(div64(x.length));
+      return readHost(x) as string;
+    }
     x = readHost(x);
-    if (depth > 1024 && error === null) error = "the value nests deeper than 1,024 levels";
+    // 03 3.10.1 item 4: the file is invalid; the walk goes no deeper.
+    if (depth > 1024) {
+      if (error === null) error = "the value nests deeper than 1,024 levels";
+      return null;
+    }
     switch (cls.kind(x)) {
       case "null":
         return null;
@@ -1740,8 +1758,11 @@ export function programCaseFile(text: string, dir: string): CaseFile {
         charge(1 + (x as unknown[]).length);
         return (x as unknown[]).map((y) => walk(y, depth + 1));
       case "map": {
-        const keys = mapKeys(x as object);
-        charge(1 + keys.length + keys.reduce((n, k) => n + div64(k.length), 0));
+        // Charged as the keys are read: a map that cannot fit is refused before the rest are read.
+        charge(1);
+        const keys = mapKeysWithin(x as object, DEFAULT_SIZE_LIMIT - count, (k) => 1 + div64(k.length));
+        if (keys === null) throw tooLarge;
+        charge(keys.length + keys.reduce((n, k) => n + div64(k.length), 0));
         const out: JsonObject = Object.create(null);
         for (const k of keys) out[k] = walk(mapGet(x as object, k), depth + 1);
         return out;

@@ -265,7 +265,7 @@ impl<'h> MapVal<'h> {
 /// to [`Program::run`](crate::Program::run) or a host function call. Convert
 /// it to an owned [`Data`] tree with [`Value::to_data`], which has a copy
 /// limit, or inspect it in place with its accessors. Its `Debug` form is cut
-/// short past about 64 MB of text.
+/// short, with `...`, past 1,000,000 bytes of text.
 #[derive(Clone)]
 pub struct Value<'h>(pub(crate) ValueInner<'h>);
 
@@ -732,80 +732,13 @@ pub fn eq_data(v: &Value<'_>, d: &Data) -> bool {
     }
 }
 
-thread_local! {
-    /// The levels of `Debug` in progress.
-    static DEBUG_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-    /// What is left of the text one `Debug` may write, about one byte each.
-    static DEBUG_LEFT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-}
-
-/// About the most text one `Debug` writes: the size of a JSON text at the
-/// default text limit (`03-host.md` 3.2.4).
-const DEBUG_TEXT: u64 = 64_000_000;
-
-/// What `Debug` writes in place of the rest of a value it cut short.
-struct Cut;
-
-impl fmt::Debug for Cut {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("...")
-    }
-}
-
 impl fmt::Debug for Value<'_> {
+    /// The value in Rust's notation, bounded: at most 1,000,000 bytes of
+    /// text, every byte charged, nesting past 64 levels shown as `...`, and
+    /// the text cut with `...` where the budget ends. A value whose parts are shared can hold more
+    /// leaves than any memory, and a host map or string can be of any size.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Deep values are shown cut, so that showing one never overflows the
-        // stack; and a value whose parts are shared, which can hold more
-        // leaves than any memory, is cut once the text is about 64 MB.
-        let d = DEBUG_DEPTH.with(|c| c.get());
-        if d == 0 {
-            DEBUG_LEFT.with(|c| c.set(DEBUG_TEXT));
-        }
-        if d > 64 || DEBUG_LEFT.with(|c| c.get()) == 0 {
-            return f.write_str("...");
-        }
-        let cost = 16 + self.as_str().map_or(0, |s| s.len() as u64);
-        DEBUG_LEFT.with(|c| c.set(c.get().saturating_sub(cost)));
-        DEBUG_DEPTH.with(|c| c.set(d + 1));
-        let r = self.fmt_inner(f);
-        DEBUG_DEPTH.with(|c| c.set(d));
-        r
-    }
-}
-
-impl Value<'_> {
-    fn fmt_inner(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let left = || DEBUG_LEFT.with(|c| c.get()) > 0;
-        match &self.0 {
-            ValueInner::Null => f.write_str("null"),
-            ValueInner::Bool(b) => write!(f, "{b}"),
-            ValueInner::Num(n) => f.write_str(&crate::number::to_text(*n)),
-            ValueInner::BadNum => f.write_str("<host number out of range>"),
-            ValueInner::Str(s) => write!(f, "{:?}", s.as_str()),
-            ValueInner::List(_) | ValueInner::HList(_) => {
-                let mut l = f.debug_list();
-                for i in 0..self.len().unwrap_or(0) {
-                    if !left() {
-                        l.entry(&Cut);
-                        break;
-                    }
-                    l.entry(&self.elem(i));
-                }
-                l.finish()
-            }
-            ValueInner::Map(_) | ValueInner::HMap(_) => {
-                let mut m = f.debug_map();
-                for (k, v) in self.entries() {
-                    if !left() {
-                        m.entry(&Cut, &Cut);
-                        break;
-                    }
-                    m.entry(&k.as_str(), &v);
-                }
-                m.finish()
-            }
-            ValueInner::Opaque(o) => write!(f, "{o:?}"),
-        }
+        crate::bounded::debug(self, f, crate::bounded::DEBUG_TEXT)
     }
 }
 
@@ -866,8 +799,7 @@ mod tests {
         let p = crate::bounded::tests::shared(30);
         let v = p.run(&crate::host::NoVars).unwrap();
         let t = format!("{v:?}");
-        assert!(t.len() < 100_000_000 && t.ends_with("]"), "{}", t.len());
-        assert!(t.contains("..."));
+        assert!(t.len() <= 1_000_003 && t.ends_with("..."), "{}", t.len());
         // A small value is shown whole, and a second `Debug` starts afresh.
         let small = Value::from_data(&Data::List(vec![Data::Int(1), Data::Str("a".into())]));
         assert_eq!(format!("{small:?}"), "[1, \"a\"]");

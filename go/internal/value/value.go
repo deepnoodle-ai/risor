@@ -721,6 +721,67 @@ func FormatNumber(f float64) string {
 	return s + "e-" + strconv.Itoa(1-n)
 }
 
+// AppendNumber appends the text FormatNumber gives for f to dst, with no
+// allocation of its own.
+func AppendNumber(dst []byte, f float64) []byte {
+	if f == 0 {
+		return append(dst, '0')
+	}
+	if f < 0 {
+		dst = append(dst, '-')
+		f = -f
+	}
+	// Shortest digits that read back: d.ddddde±x.
+	var buf [32]byte
+	e := strconv.AppendFloat(buf[:0], f, 'e', -1, 64)
+	var digits [24]byte
+	k, i := 0, 0
+	for ; e[i] != 'e'; i++ {
+		if e[i] != '.' {
+			digits[k] = e[i]
+			k++
+		}
+	}
+	neg := e[i+1] == '-'
+	x := 0
+	for _, c := range e[i+2:] {
+		x = x*10 + int(c-'0')
+	}
+	if neg {
+		x = -x
+	}
+	n := x + 1
+	switch {
+	case k <= n && n <= 21:
+		dst = append(dst, digits[:k]...)
+		for j := k; j < n; j++ {
+			dst = append(dst, '0')
+		}
+		return dst
+	case 0 < n && n < k:
+		dst = append(dst, digits[:n]...)
+		dst = append(dst, '.')
+		return append(dst, digits[n:k]...)
+	case -6 < n && n <= 0:
+		dst = append(dst, '0', '.')
+		for j := n; j < 0; j++ {
+			dst = append(dst, '0')
+		}
+		return append(dst, digits[:k]...)
+	}
+	dst = append(dst, digits[0])
+	if k > 1 {
+		dst = append(dst, '.')
+		dst = append(dst, digits[1:k]...)
+	}
+	if n-1 >= 0 {
+		dst = append(dst, 'e', '+')
+		return strconv.AppendInt(dst, int64(n-1), 10)
+	}
+	dst = append(dst, 'e', '-')
+	return strconv.AppendInt(dst, int64(1-n), 10)
+}
+
 // QuoteJSON returns the JSON form of a string (01-language.md 12).
 func QuoteJSON(s string) string {
 	var b strings.Builder
@@ -779,6 +840,48 @@ func EscapeExtra(s string) int {
 		}
 	}
 	return n
+}
+
+// EscapedWeightTo weighs the inside of the JSON form of s, as WriteEscaped
+// writes it: the weight of s and what its escapes add, each of which is
+// ASCII. It gives that weight, the bytes the escapes add, and true when the
+// weight is at most limit; else false, found without passing the rest of
+// the string. s is valid UTF-8.
+func EscapedWeightTo(s string, limit int64) (w, extra int64, ok bool) {
+	for i := 0; i < len(s); {
+		c := s[i]
+		switch {
+		case c < 0x20:
+			switch c {
+			case '\b', '\f', '\n', '\r', '\t':
+				extra++
+			default:
+				extra += 5
+			}
+			w++
+			i++
+		case c == '"' || c == '\\':
+			extra++
+			w++
+			i++
+		case c < 0x80:
+			w++
+			i++
+		case c < 0xE0:
+			w++
+			i += 2
+		case c < 0xF0:
+			w++
+			i += 3
+		default:
+			w += 2
+			i += 4
+		}
+		if w+extra > limit {
+			return w + extra, extra, false
+		}
+	}
+	return w + extra, extra, true
 }
 
 // IsWord reports whether s is a word of 01-language.md 2.4.

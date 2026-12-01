@@ -182,3 +182,67 @@ describe("the plain form of a Standard Schema validate (03 3.2.4 item 4)", () =>
     assert.ok("issues" in (typeAny["~standard"].validate(new Array(1_000_000).fill(0)) as object));
   });
 });
+
+describe("host data is read only as far as the limit (03 3.2.4 item 2, f10 6.1 item 12)", () => {
+  /** A host Map that counts the entries read from it. */
+  class CountingMap extends Map<string, unknown> {
+    reads = 0;
+    override *[Symbol.iterator](): MapIterator<[string, unknown]> {
+      for (const e of super[Symbol.iterator]()) {
+        this.reads++;
+        yield e;
+      }
+    }
+  }
+  const big = (n: number) => {
+    const m = new CountingMap();
+    for (let i = 0; i < n; i++) m.set(`k${i}`, i);
+    return m;
+  };
+  /** The lengths of the strings made well formed while `f` runs. */
+  const checked = (f: () => void): number[] => {
+    const seen: number[] = [];
+    const own = String.prototype.isWellFormed;
+    String.prototype.isWellFormed = function (this: string) {
+      seen.push(this.length);
+      return own.call(this);
+    };
+    try {
+      f();
+    } finally {
+      String.prototype.isWellFormed = own;
+    }
+    return seen;
+  };
+  test("jsonText refuses a map that cannot fit before it reads the rest of its keys", () => {
+    const m = big(100_000);
+    assert.equal(thrown(() => jsonText(m, { limit: 0 })).diagnostics[0].code, "allocation-exceeded");
+    // Under 63 code units, each entry weighing at least its key and 5: at most 13 entries are read, in each pass.
+    assert.ok(m.reads <= 13, `${m.reads} entries read`);
+    const small = big(3);
+    assert.equal(jsonText(small, { limit: 0 }), '{"k0":0,"k1":1,"k2":2}');
+    // An opaque value inside a map that cannot fit: which failure is met first is the binding's (3.2.4 item 2).
+    const withOpaque = new Map<string, unknown>([["a", new Date(0)], ["b".repeat(100), 1]]);
+    assert.equal(thrown(() => jsonText(withOpaque, { limit: 0 })).diagnostics[0].code, "allocation-exceeded");
+    assert.equal(thrown(() => jsonText(withOpaque)).diagnostics[0].code, "wrong-kind");
+  });
+  test("decode and the Standard Schema copy charge a map by its entries before they read the rest", () => {
+    const m = big(100_000);
+    assert.equal(thrown(() => decode(m, { limit: 10 })).diagnostics[0].code, "allocation-exceeded");
+    assert.ok(m.reads <= 11, `${m.reads} entries read`);
+    assert.deepEqual(decode(big(9), { limit: 10 }), Object.fromEntries(Array.from({ length: 9 }, (_, i) => [`k${i}`, i])));
+    const n = big(2_000_000);
+    const r = typeAny["~standard"].validate(n) as { issues?: { message: string; path?: unknown }[] };
+    assert.equal(r.issues?.length, 1);
+    assert.ok(n.reads <= 1_000_000, `${n.reads} entries read`);
+  });
+  test("a host string is tested by its length before it is read", () => {
+    const s = "a".repeat(100_000) + "\ud800";
+    assert.deepEqual(checked(() => thrown(() => jsonText(s, { limit: 0 }))), []);
+    assert.deepEqual(checked(() => thrown(() => decode([s], { limit: 0 }))), []);
+    assert.deepEqual(checked(() => thrown(() => jsonText([s], { limit: 0 }))), []);
+    // Within the limit it is read, and made well formed.
+    assert.equal(jsonText(s, { limit: 2_000 }), `"${"a".repeat(100_000)}�"`);
+    assert.equal(decode(s), `${"a".repeat(100_000)}�`);
+  });
+});

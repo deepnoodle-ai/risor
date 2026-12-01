@@ -516,3 +516,61 @@ fn a_value_too_large_to_write_is_not_walked() {
     assert!(!line.contains(r#""value""#), "{line}");
     assert!(t.elapsed() < std::time::Duration::from_secs(10));
 }
+
+/// Review of PR #761, finding 4: an unmatched stub argument is measured with
+/// the case's `jsonLimit`, not the default.
+#[test]
+fn an_unmatched_argument_has_the_cases_text_limit() {
+    let text = |limit: u32| {
+        format!(
+            r#"[{{"name": "x", "source": "f(\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\")",
+               "jsonLimit": {limit},
+               "functions": {{"f": {{"type": "(s: string) => int", "calls": [{{"args": ["b"], "result": 1}}]}}}},
+               "expect": {{"value": 1}}}}]"#
+        )
+    };
+    let found = |limit| match verdicts(&text(limit)).unwrap().remove(0) {
+        Verdict::Fail(ds) => ds
+            .into_iter()
+            .find(|d| d.name == "functions")
+            .map(|d| d.found)
+            .unwrap(),
+        v => panic!("{v:?}"),
+    };
+    assert_eq!(found(0), "no row of f matches [a value too large to write]");
+    assert_eq!(
+        found(1),
+        format!("no row of f matches [\"{}\"]", "a".repeat(62))
+    );
+}
+
+/// Finding 5 (`f09-testing.md` 4.3): update mode does not write `jsonFails`
+/// beside `value`; without `value` it writes it.
+#[test]
+fn update_mode_does_not_write_json_fails_beside_value() {
+    let case = |expect: &str| {
+        format!(
+            r#"[{{"name": "x", "source": "[tok]", "env": "{{tok: Token}}", "opaque": ["Token"],
+               "vars": {{"tok": {{"$opaque": {{"type": "Token", "id": 1}}}}}},
+               "expect": {expect}}}]"#
+        )
+    };
+    let update = |text: &str| {
+        crate::testing::update::update_text(
+            text,
+            &crate::testing::load_doc_lax(&json::parse(text).unwrap(), Path::new(".")).unwrap(),
+        )
+    };
+    let both = case(r#"{"value": [1], "json": "[1]"}"#);
+    let (results, new) = update(&both);
+    assert!(matches!(&results[0].1, Verdict::Fail(_)), "{results:?}");
+    assert!(new.is_none());
+    let json_only = case(r#"{"json": "[1]"}"#);
+    let (results, new) = update(&json_only);
+    assert_eq!(results[0].1, Verdict::Updated);
+    assert!(
+        new.unwrap()
+            .contains(r#""expect": {"jsonFails":"wrong-kind"}"#),
+        "{results:?}"
+    );
+}

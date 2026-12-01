@@ -2,6 +2,7 @@ package value
 
 import (
 	"math"
+	"math/rand"
 	"strings"
 	"testing"
 
@@ -126,4 +127,25 @@ func TestPointerCutoffConsistentKindAndEqual(t *testing.T) {
 	cycMap["self"] = cycMap
 	gotCyc := UnwrapDeep(cycMap).(map[string]any)
 	assert.True(t, gotCyc["self"] != nil)
+}
+
+// AppendNumber gives the text FormatNumber gives.
+func TestAppendNumber(t *testing.T) {
+	r := rand.New(rand.NewSource(749))
+	check := func(f float64) {
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return
+		}
+		if got, want := string(AppendNumber(nil, f)), FormatNumber(f); got != want {
+			t.Fatalf("%v: got %q, want %q", f, got, want)
+		}
+	}
+	for _, f := range []float64{0, math.Copysign(0, -1), 1, -1, 0.5, 1.5, 1e21, 1e20, 123456789012345680000, 1e-6, 1e-7, 1.234e-7, 5e-324, math.MaxFloat64, 0.1 + 0.2, 100, 1e15, 2.5e-5} {
+		check(f)
+		check(-f)
+	}
+	for i := 0; i < 200_000; i++ {
+		check(math.Float64frombits(r.Uint64()))
+		check(float64(r.Int63n(1<<53)) / math.Pow(10, float64(r.Intn(30))))
+	}
 }
