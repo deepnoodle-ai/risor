@@ -134,3 +134,104 @@ GOWORK=off go run ./cmd/fuzz -sound -seed <SEED> -cases 500 -rounds 10
   executions across Go, TypeScript, and Rust)
 - **0** differential findings, **0** soundness violations, **0** undecided runs,
   **0** crashes or timeouts.
+
+# Cost Campaign (#755)
+
+The first campaign of the cost mode (`-cost`, `README.md`): the time and
+memory each implementation spends on scaled shapes, one case in one process.
+It reports; it fixes nothing.
+
+## Environment
+
+- **Base commit:** `e58ae6d9` (#761, a size limit on values that leave a run)
+- **Date:** 2026-12-01
+- **Machine:** Apple M4 Max, 16 cores, 128 GB, shared with three agents
+  building the implementations (load average 8 to 12). Times are noisy; each
+  number within twice its limit was measured three times and the least kept.
+- **Go** `go1.26.2 darwin/arm64`, **Node.js** `v22.22.3`, **Rust** `rustc 1.99.0`
+- **Outcome binaries:** as for #703, built at the base commit
+- **Baseline** (a trivial case, the median of five): Go 6 ms 9 MB, TypeScript
+  127 to 129 ms 99 MB, Rust 3 ms 4 to 5 MB. Every number below is net of it.
+- **Defaults:** budget 1 s and 300 MB; ratio 20 times above 500 ms and 200
+  MB; charge 5 µs and 4 KB a unit of work; a run alone stopped at 5 s; every
+  run stopped at 1,200 MB (`-maxrss 1200`).
+
+## Commands
+
+```
+# 1. Every family, 400 cases
+fuzz -cost -seed 755 -cases 100 -rounds 100 -for 8m -max 1 -v -maxrss 1200
+# 2. Spines only, 200 cases
+fuzz -cost -families spine -seed 757 -cases 100 -rounds 100 -for 4m -max 1 -v -maxrss 1200
+# 3. Ordinary cases, no scaled shape
+fuzz -cost -scaled 0 -seed 7 -cases 200 -rounds 5 -maxrss 1200
+```
+
+Run 1 used a build from before three later changes: a part's random choices
+then also hung on its index, so one finding (`755-3-85`) shrank to another
+variant of its family; a line over 2,000 bytes was cut without being made
+valid JSON; and spine operands were not yet weighted. Runs 2 and 3 used the
+final build. The fuzzer and its children stayed under 1.7 GB together; the
+fuzzer itself reached 856 MB in run 1 and 481 MB in run 2, after it was given
+a soft heap limit.
+
+## Results
+
+| Run | Cases | Time | Findings | Outcome differences |
+| --- | ---: | ---: | ---: | ---: |
+| 1. every family | 400 | 9m11s | 25 | 0 |
+| 2. spines | 200 | 4m24s | 12 | 0 |
+| 3. ordinary cases | 1,000 | 13s | 0 | 0 |
+
+Run 3 measured 5 to 9 cases alone in each implementation; none took more than
+0.09 s or 168 MB. The cost mode is quiet on the cases the differential mode
+makes.
+
+The findings, grouped by cause. Sizes and numbers are of the shrunk case,
+measured alone; the size before the arrow is the case as generated. `>5 s` is
+the time guard; `>1.2 GB` the memory guard.
+
+| Shape | Size | Go | TypeScript | Rust |
+| --- | --- | --- | --- | --- |
+| `spine ?? rec`: `x ?? {a0: 1} ?? {a1: 1} ...` | 23,375 → 2,543 terms | 1.22 s | 0.85 s, 293 MB | 1.37 s, 1,000 MB |
+| `spine \|\| rec` | 13,952 → 4,288 terms | >5 s | 4.08 s, 744 MB | >1.2 GB |
+| `spine \|\| rec` | 2,206 → 1,854 terms | 0.28 s | 0.16 s, 163 MB | 533 MB |
+| `spine mix rec` (`&&` and `\|\|`) | 15,838 → 3,674 terms | 0.16 s | 0.19 s, 172 MB | 541 MB |
+| `spine ?: islit/rec`, `?: bool/rec` | 2,458 → 1,858; 7,407 → 1,783 | 0.02 s | 0.17 s, 133 MB | 494 to 540 MB |
+| `spine ?: islit/tagrec` | 5,285 | 0.06 s | 1.45 s, 407 MB | 0.20 s |
+| `spine \|\| isrec`, `&& isrec`: `v is {tag: "t0"} \|\| ...` | 26,255 → 8,308; 7,300; 11,628 → 6,877 | 0.07 s | 0.20 to 0.29 s | 1.27 to 2.04 s |
+| `union match mixed types`, `mixed line` (exhaustive `match`) | 3,558 → 1,225; 3,066 → 1,363 variants | 1.42 to 1.72 s | 3.28 to 4.17 s | 0.72 to 0.94 s |
+| `union or mixed types` (a test of `\|\|` on the tag) | 3,266 → 1,139; 1,826 → 970 | 1.26 to 2.78 s | 2.10 to 2.63 s | 1.33 to 1.78 s |
+| `union and same line`, `or same line` | 1,980 → 1,787; 1,208 → 1,117 | 1.35 s | 1.17 to 1.71 s | 1.45 to 1.59 s |
+| `union` narrowed, distinct fields: `or`, `ifchain`, `matchdefault`, `match`, `in` | 304 to 2,613 variants | 0.01 to 0.21 s | 0.04 to 0.20 s | 1.61 to 2.65 s |
+| `chain same`: `m.a.a.a...` under a fact about itself | 152,008 → 34,110 links | 0.05 s | 0.29 s | 1.56 s |
+| `literal spread tagrec`: `{...{k: "a0", v: 0}, ...}` | 6,959 → 5,452 | 0.04 s | 0.12 s | 1.93 s |
+| `literal in rec`: `x in [{a0: 1}, ...]` | 5,135 → 3,665 | 0.01 s | 0.38 s | 1.65 s |
+
+The two shapes the review of #752 found by hand came up without being given a
+size: the join of thousands of record types (`??`, `||`, `? :` and `&&`
+spines of records with a key each) and narrowing a union of thousands of
+variants (`match`, `||`, `&&` and `if` chains). Rust is slow on unions with a
+distinct field in each variant from about 300 variants, where Go and
+TypeScript take at most 0.21 s. Rust spends 500 MB on a join of about 1,850 records.
+Four charge findings were borderline (0.5 to 0.8 s on 8,000 to 32,000 code
+points with few steps), one of them not confirmed when measured again.
+
+**Expected and not found.**
+
+- Run 1 drew no `??` spine of records above 185 terms: with sixteen operands
+  and six operators the shape came up about once in 5,000 cases (an
+  estimate from the draw, not measured). Records and
+  record tests are now drawn three times as often in a spine, and run 2 found
+  the shape in 200 cases.
+- The families `longstr`, `shared` and `doubling` made no finding on their
+  own: no case of them alone passed the screen (250 ms, 150 MB). Most of
+  their cases gave a value; the others ended at a limit (`steps-exceeded`,
+  `allocation-exceeded`, `check-limit`) or wrote `large`. `rectype` made findings only beside
+  `chain` and `union`.
+- No `large` line disagreed, and no outcome differed, in 600 scaled cases.
+
+**The suite replayed.** `declare-names.json` still differs in 4 cases: Rust
+reports `bad-signature` beside the name error and Go and TypeScript do not,
+which 3.3.4 item 4 allows. The comparer now ignores only a difference in the
+count of one code (several `bad-type`), so these remain.

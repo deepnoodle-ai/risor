@@ -25,7 +25,8 @@ type Options struct {
 	Batch  int // at most this many candidates a round; 0 means 400
 }
 
-// Shrink reduces c while test gives the signature sig.
+// Shrink reduces c while test gives the signature sig. When no candidate
+// keeps sig, it gives back c itself, with its shape.
 func Shrink(c *gen.Case, sig string, test Test, opt Options) *gen.Case {
 	if opt.Rounds == 0 {
 		opt.Rounds = 80
@@ -34,7 +35,14 @@ func Shrink(c *gen.Case, sig string, test Test, opt Options) *gen.Case {
 		opt.Batch = 400
 	}
 	cur := c
+	if cur.Shape != nil {
+		// The text changes from here on, so it is no longer built from the
+		// shape.
+		cur = cur.Clone()
+		cur.Shape = nil
+	}
 	size := len(cur.JSON())
+	changed := false
 	for range opt.Rounds {
 		var cands []*gen.Case
 		for _, k := range Candidates(cur) {
@@ -54,13 +62,16 @@ func Shrink(c *gen.Case, sig string, test Test, opt Options) *gen.Case {
 			if s == sig {
 				cur = cands[i]
 				size = len(cur.JSON())
-				found = true
+				found, changed = true, true
 				break
 			}
 		}
 		if !found {
 			break
 		}
+	}
+	if !changed {
+		return c
 	}
 	return cur
 }

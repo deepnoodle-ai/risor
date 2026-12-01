@@ -10,9 +10,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/deepnoodle-ai/risor/fuzz/internal/gen"
 	"github.com/deepnoodle-ai/risor/fuzz/internal/impl"
@@ -43,9 +45,16 @@ type config struct {
 	lacks      bool // the probe found an entry that an implementation lacks
 	onlyRound  int
 	onlyIndex  int
+	until      time.Duration // stop starting rounds after this long; 0 for no limit
 }
 
 func main() {
+	// Scaled cases and their outcome lines are large; a soft limit keeps
+	// the fuzzer's own heap from doubling past what it holds (GOMEMLIMIT
+	// in the environment overrides it).
+	if os.Getenv("GOMEMLIMIT") == "" {
+		debug.SetMemoryLimit(512 << 20)
+	}
 	os.Exit(run())
 }
 
@@ -82,9 +91,24 @@ func run() int {
 		noE3       = flag.Bool("noe3", false, "leave out the function parameters of package F17, step E3")
 		noD2       = flag.Bool("nod2", false, "leave out the export const entry points and Call stage of package F16, slice D2")
 		soundMode  = flag.Bool("sound", false, "the soundness mode: test the promise of 05-types.md 18.4 (-cases is programs a round)")
+		scaled     = flag.Int("scaled", -1, "percent of cases made by the generator of scaled shapes; -1 means 100 in the cost mode and 0 otherwise")
+		familyList = flag.String("families", "", "families of scaled shapes to draw from, comma separated; empty for all")
 		only       = flag.String("case", "", "R:I: make and run only case I of round R (with -seed and the mode weights)")
 		verbose    = flag.Bool("v", false, "print each round, and the outcomes by code")
 		noBuild    = flag.Bool("nobuild", false, "do not build; run the programs built before")
+		until      = flag.Duration("for", 0, "start no round after this long; 0 for no limit")
+		maxRSS     = flag.Int64("maxrss", 2048, "memory guard of every run of an outcome command, in MB; 0 for none")
+		costMode   = flag.Bool("cost", false, "the cost mode: measure time and memory, one case in one process")
+		budget     = flag.Duration("budget", time.Second, "cost mode: the time budget of one case, net of the trivial case")
+		budgetMem  = flag.Int64("budgetmem", 300, "cost mode: the memory budget of one case in MB, net of the trivial case")
+		ratio      = flag.Float64("ratio", 20, "cost mode: an implementation this many times costlier than the cheapest is a finding")
+		floor      = flag.Duration("floor", 500*time.Millisecond, "cost mode: the least time the ratio and charge rules look at")
+		floorMem   = flag.Int64("floormem", 200, "cost mode: the least memory in MB the ratio and charge rules look at")
+		rate       = flag.Duration("rate", defaultRate, "cost mode: the time allowed for each unit of work (code point, host byte, step, unit)")
+		memRate    = flag.Int64("memrate", defaultMemRate, "cost mode: the memory in bytes allowed for each unit of work")
+		costKill   = flag.Duration("costkill", 5*time.Second, "cost mode: the time guard of one case alone")
+		costBatch  = flag.Int("costbatch", 50, "cost mode: cases in one batch of the screen; 1 runs every case alone")
+		costLog    = flag.String("costlog", "", "cost mode: write each case's numbers to this file, one JSON line a case")
 		cmds       multiFlag
 		builds     multiFlag
 	)
@@ -123,10 +147,29 @@ func run() int {
 		}
 		cfg.rounds = cfg.onlyRound + 1
 	}
+	cfg.until = *until
+	if cfg.opts.ScaledShare = *scaled; *scaled < 0 {
+		cfg.opts.ScaledShare = 0
+		if *costMode {
+			cfg.opts.ScaledShare = 100
+		}
+	}
+	for _, n := range strings.Split(*familyList, ",") {
+		if n = strings.TrimSpace(n); n != "" {
+			cfg.opts.Families = append(cfg.opts.Families, n)
+		}
+	}
+	if _, err := gen.Families(cfg.opts.Families); err != nil {
+		fmt.Fprintln(os.Stderr, "fuzz: -families:", err)
+		return 2
+	}
 	for _, n := range strings.Split(*exclude, ",") {
 		if n = strings.TrimSpace(n); n != "" {
 			cfg.opts.Exclude[n] = true
 		}
+	}
+	if code := checkScaled(cfg); code != 0 {
+		return code
 	}
 
 	if *emit != "" {
@@ -159,15 +202,11 @@ func run() int {
 			fmt.Fprintf(os.Stderr, "fuzz: no implementation %q\n", n)
 			return 2
 		}
+		defs[n].MaxRSS = *maxRSS * mb
 		cfg.impls = append(cfg.impls, defs[n])
 	}
 	for _, im := range cfg.impls {
-		if *noBuild && im.Name == "go" {
-			// The Go program is built into a temporary directory; without a
-			// build, run it from source.
-			im.Cmd = []string{"go", "run", "./cmd/outcome"}
-		}
-		if *noBuild {
+		if !needsBuild(im, *noBuild, *costMode, cfg.tmp) {
 			continue
 		}
 		if err := im.Prepare(10 * time.Minute); err != nil {
@@ -179,14 +218,33 @@ func run() int {
 			return 2
 		}
 	}
+	if *costMode {
+		for _, im := range cfg.impls {
+			if l := launcher(im.Cmd); l != "" {
+				fmt.Fprintf(os.Stderr, "fuzz: -cost measures the outcome process itself, and %s runs it through %s, whose child the guards do not see: give a built program with -cmd %s=PATH\n", im.Name, l, im.Name)
+				return 2
+			}
+		}
+	}
 	if *replay != "" {
 		return replayFile(cfg, *replay)
 	}
 	if !*noProbe {
 		probe(cfg, libPath)
+		// The probe may leave out an entry a family needs.
+		if code := checkScaled(cfg); code != 0 {
+			return code
+		}
 	}
 	if *soundMode {
 		return soundness(cfg)
+	}
+	if *costMode {
+		return costFuzz(cfg, &costConfig{
+			budget: *budget, budgetMem: *budgetMem * mb, ratio: *ratio, floor: *floor,
+			floorMem: *floorMem * mb, charge: *floor, rate: *rate, memRate: *memRate,
+			kill: *costKill, maxRSS: *maxRSS * mb, batch: max(*costBatch, 1), logPath: *costLog,
+		})
 	}
 	return fuzz(cfg)
 }
@@ -273,15 +331,30 @@ func runImpl(cfg *config, im *impl.Impl, cases []*gen.Case) []res {
 }
 
 func runAll(cfg *config, cases []*gen.Case) [][]res {
-	out := make([][]res, len(cfg.impls))
+	return runSome(cfg, allImpls(cfg), cases)
+}
+
+// allImpls gives the index of every implementation.
+func allImpls(cfg *config) []int {
+	ks := make([]int, len(cfg.impls))
+	for k := range ks {
+		ks[k] = k
+	}
+	return ks
+}
+
+// runSome is runAll for the implementations whose index ks gives, in the
+// order of ks.
+func runSome(cfg *config, ks []int, cases []*gen.Case) [][]res {
+	out := make([][]res, len(ks))
 	done := make(chan int)
-	for i, im := range cfg.impls {
+	for i, k := range ks {
 		go func() {
-			out[i] = runImpl(cfg, im, cases)
+			out[i] = runImpl(cfg, cfg.impls[k], cases)
 			done <- i
 		}()
 	}
-	for range cfg.impls {
+	for range ks {
 		<-done
 	}
 	return out
@@ -290,37 +363,16 @@ func runAll(cfg *config, cases []*gen.Case) [][]res {
 // signature names a difference: for each pair of implementations, the
 // first field where their lines differ. It is "" when all agree.
 func signature(cfg *config, rs []res) string {
-	var parts []string
-	any := false
-	for i := range rs {
-		for j := i + 1; j < len(rs); j++ {
-			d := ""
-			switch {
-			case rs[i].fail != "" || rs[j].fail != "":
-				if rs[i].fail != "" {
-					d = "fail:" + failKind(rs[i].fail)
-				}
-				if rs[j].fail != "" {
-					d += "/fail:" + failKind(rs[j].fail)
-				}
-			default:
-				d = outcome.Diff(rs[i].line, rs[j].line)
-			}
-			if d != "" {
-				any = true
-			}
-			parts = append(parts, cfg.impls[i].Name+"-"+cfg.impls[j].Name+"="+d)
-		}
+	names := make([]string, len(cfg.impls))
+	for i, im := range cfg.impls {
+		names[i] = im.Name
 	}
-	if !any {
-		return ""
-	}
-	return strings.Join(parts, " ")
+	return signatureOf(names, rs)
 }
 
 func failKind(f string) string {
 	switch {
-	case f == "timeout", f == "missing line":
+	case f == "timeout", f == "missing line", f == "memory", f == "output":
 		return f
 	case strings.HasPrefix(f, "bad line"):
 		return "bad-line"
@@ -420,7 +472,12 @@ func fuzz(cfg *config) int {
 		fmt.Fprintln(os.Stderr, "fuzz:", err)
 		return 2
 	}
+	start := time.Now()
 	for round := range cfg.rounds {
+		if cfg.until > 0 && time.Since(start) > cfg.until {
+			fmt.Printf("stopped after %v, before round %d\n", cfg.until.Round(time.Second), round)
+			break
+		}
 		cases := generateRound(cfg, round)
 		if len(cases) == 0 {
 			continue
@@ -468,22 +525,7 @@ func fuzz(cfg *config) int {
 			}
 			small := c
 			if cfg.shrink {
-				small = shrink.Shrink(c, sig, func(cands []*gen.Case) []string {
-					for j, k := range cands {
-						k.Name = fmt.Sprintf("s%d", j)
-					}
-					rr := runAll(cfg, cands)
-					out := make([]string, len(cands))
-					for j := range cands {
-						row := make([]res, len(cfg.impls))
-						for k := range cfg.impls {
-							row[k] = rr[k][j]
-						}
-						out[j] = signature(cfg, row)
-					}
-					return out
-				}, shrink.Options{})
-				small.Name = c.Name
+				small = shrinkDiff(cfg, c, sig, allImpls(cfg))
 			}
 			final := runAll(cfg, []*gen.Case{small})
 			row := make([]res, len(cfg.impls))
@@ -491,7 +533,7 @@ func fuzz(cfg *config) int {
 				row[k] = final[k][0]
 			}
 			path := filepath.Join(cfg.out, fmt.Sprintf("%d-%d.json", cfg.seed, findings))
-			writeFinding(cfg, path, round, i, c, small, row, sig)
+			writeFinding(cfg, path, round, i, c, small, row, sig, nil)
 			fmt.Printf("finding %s: %s %s: %s\n", path, c.Mode, oneLine(small.Text(), 60), key)
 		}
 		if cfg.verbose {
@@ -545,6 +587,44 @@ func fuzz(cfg *config) int {
 	return 0
 }
 
+// sigTest runs a batch of candidates in the implementations whose index ks
+// gives, and gives each one's signature over those implementations.
+func sigTest(cfg *config, ks []int) shrink.Test {
+	names := make([]string, len(ks))
+	for i, k := range ks {
+		names[i] = cfg.impls[k].Name
+	}
+	return func(cands []*gen.Case) []string {
+		for j, k := range cands {
+			k.Name = fmt.Sprintf("s%d", j)
+		}
+		rr := runSome(cfg, ks, cands)
+		out := make([]string, len(cands))
+		for j := range cands {
+			row := make([]res, len(ks))
+			for i := range ks {
+				row[i] = rr[i][j]
+			}
+			out[j] = signatureOf(names, row)
+		}
+		return out
+	}
+}
+
+// shrinkDiff makes a case smaller while it shows the difference sig among
+// the implementations whose index ks gives (sig was signed over them). A
+// scaled case is shrunk by its sizes first, since its text may be a
+// mebibyte; then a text under 4,096 code points is shrunk as a tree or text.
+func shrinkDiff(cfg *config, c *gen.Case, sig string, ks []int) *gen.Case {
+	test := sigTest(cfg, ks)
+	small := shrink.Sizes(c, func(k *gen.Case) bool { return test([]*gen.Case{k})[0] == sig }, 40, 0)
+	if utf8.RuneCountInString(small.Text()) <= 4096 {
+		small = shrink.Shrink(small, sig, test, shrink.Options{})
+	}
+	small.Name = c.Name
+	return small
+}
+
 func oneLine(s string, n int) string {
 	s = strings.Join(strings.Fields(s), " ")
 	if r := []rune(s); len(r) > n {
@@ -579,12 +659,19 @@ func printStats(cfg *config, st stats) {
 	}
 }
 
-func writeFinding(cfg *config, path string, round, index int, orig, small *gen.Case, rs []res, sig string) {
+// writeFinding writes a finding of a difference. compared, when not nil,
+// names the implementations the difference was signed over, when it is not
+// all of them.
+func writeFinding(cfg *config, path string, round, index int, orig, small *gen.Case, rs []res, sig string, compared []string) {
 	var b bytes.Buffer
 	b.WriteString("{\n")
 	fmt.Fprintf(&b, "  \"seed\": %d,\n  \"round\": %d,\n  \"index\": %d,\n  \"mode\": %q,\n", cfg.seed, round, index, orig.Mode)
 	sj, _ := json.Marshal(sig)
 	fmt.Fprintf(&b, "  \"difference\": %s,\n", sj)
+	if compared != nil {
+		cj, _ := json.Marshal(compared)
+		fmt.Fprintf(&b, "  \"compared\": %s,\n", cj)
+	}
 	fmt.Fprintf(&b, "  \"case\": %s,\n", small.JSON())
 	b.WriteString("  \"lines\": {\n")
 	for i, r := range rs {
@@ -608,6 +695,71 @@ func writeFinding(cfg *config, path string, round, index int, orig, small *gen.C
 	}
 }
 
+// checkScaled checks that the generator of scaled shapes, when it is used,
+// has a family to draw from that needs nothing the switches leave out, and
+// that no family named by -families needs what they leave out. It gives the
+// status to exit with, or 0.
+func checkScaled(cfg *config) int {
+	if cfg.opts.ScaledShare <= 0 {
+		return 0
+	}
+	if _, err := gen.ScaledPool(cfg.opts); err != nil {
+		fmt.Fprintln(os.Stderr, "fuzz: scaled shapes:", err)
+		return 2
+	}
+	return 0
+}
+
+// needsBuild says whether im is to be built before the run, and with
+// -nobuild sets how the Go program runs. The Go program is built into the
+// temporary directory tmp; with -nobuild it runs from source with go run,
+// unless -cmd named another program. The cost mode measures the outcome
+// process itself, and go run is a launcher whose child the guards do not
+// see, so there the Go program is built even with -nobuild.
+func needsBuild(im *impl.Impl, noBuild, cost bool, tmp string) bool {
+	if !noBuild {
+		return true
+	}
+	if im.Name != "go" || len(im.Cmd) == 0 || im.Cmd[0] != filepath.Join(tmp, "outcome-go") {
+		return false
+	}
+	if cost {
+		return true
+	}
+	im.Cmd = []string{"go", "run", "./cmd/outcome"}
+	return false
+}
+
+// launcher names the program of a command that runs the outcome program as
+// a child of its own (go run, cargo run, npx), or "".
+func launcher(cmd []string) string {
+	if len(cmd) == 0 {
+		return ""
+	}
+	base := filepath.Base(cmd[0])
+	switch {
+	case (base == "go" || base == "cargo") && len(cmd) > 1 && cmd[1] == "run":
+		return base + " run"
+	case base == "npx" || base == "npm" || base == "pnpm" || base == "yarn":
+		return base
+	}
+	return ""
+}
+
+// replayCase gives the case of a finding to replay, or nil for a case file:
+// the shrunk case; or, for a finding of the cost mode whose shrunk case was
+// not confirmed, the case as generated, with a note that says so.
+func replayCase(data []byte) (json.RawMessage, string) {
+	var probe map[string]json.RawMessage
+	if json.Unmarshal(data, &probe) != nil || probe["case"] == nil {
+		return nil, ""
+	}
+	if string(probe["confirmed"]) == "false" && probe["original"] != nil {
+		return probe["original"], "the shrunk case was not confirmed: running the case as generated"
+	}
+	return probe["case"], ""
+}
+
 // replayFile runs a finding's case, or a whole case file, in each
 // implementation and prints each line.
 func replayFile(cfg *config, path string) int {
@@ -616,11 +768,13 @@ func replayFile(cfg *config, path string) int {
 		fmt.Fprintln(os.Stderr, "fuzz:", err)
 		return 2
 	}
-	var probe map[string]json.RawMessage
 	file := path
-	if json.Unmarshal(data, &probe) == nil && probe["case"] != nil {
+	if c, note := replayCase(data); c != nil {
+		if note != "" {
+			fmt.Println(note)
+		}
 		file = filepath.Join(cfg.tmp, "replay.json")
-		_ = os.WriteFile(file, append(append([]byte("["), probe["case"]...), ']'), 0o644)
+		_ = os.WriteFile(file, append(append([]byte("["), c...), ']'), 0o644)
 	}
 	status := 0
 	var all [][]*outcome.Line
@@ -630,7 +784,7 @@ func replayFile(cfg *config, path string) int {
 			fmt.Fprintln(os.Stderr, "fuzz:", err)
 			return 2
 		}
-		fmt.Printf("== %s\n%s", im.Name, r.Stdout)
+		fmt.Printf("== %s (%.2fs, %dMB)\n%s", im.Name, r.Wall.Seconds(), r.PeakRSS>>20, r.Stdout)
 		if r.Failed() {
 			fmt.Printf("(%s)\n", r.Describe())
 			status = 1

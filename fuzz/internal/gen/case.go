@@ -14,11 +14,13 @@ import (
 // Mode is how a case was made.
 type Mode string
 
-// The three modes.
+// The modes. Scaled cases come from the generator of scaled shapes
+// (scaled.go), which the cost mode uses most.
 const (
 	Typed   Mode = "typed"
 	Loose   Mode = "loose"
 	Mangled Mode = "mangled"
+	Scaled  Mode = "scaled"
 )
 
 // Var is one variable of a case: declared in env with a type, and supplied in
@@ -121,6 +123,13 @@ type Case struct {
 	EntryWantType   string
 	EntryInputType  string
 	EntryParamTypes []string
+	// JSONLimit is the case field jsonLimit of package F6
+	// (f06-groups.md 11.2 item 6): the text limit the outcome command gives
+	// the JSON text of the value. Nil: not given.
+	JSONLimit *int
+	// Shape is the recipe of a scaled case (scaled.go); its Source is built
+	// from it. It is not written to the case file.
+	Shape *Shape
 }
 
 // Text gives the program text: the printed tree, or the mangled source.
@@ -173,6 +182,13 @@ func (c *Case) Clone() *Case {
 		}
 	}
 	d.EntryParamTypes = append([]string(nil), c.EntryParamTypes...)
+	if c.JSONLimit != nil {
+		n := *c.JSONLimit
+		d.JSONLimit = &n
+	}
+	if c.Shape != nil {
+		d.Shape = c.Shape.Clone()
+	}
 	return &d
 }
 
@@ -406,6 +422,9 @@ func (c *Case) JSON() []byte {
 	}
 	if c.Broken {
 		o.field("precondition", []byte("false"))
+	}
+	if c.JSONLimit != nil {
+		o.field("jsonLimit", []byte(strconv.Itoa(*c.JSONLimit)))
 	}
 	if l := c.Limits; l != nil && (l.Steps != nil || l.Allocation != nil || l.Depth != nil) {
 		var lo obj
