@@ -201,7 +201,7 @@ func TestPickClassesMatchFlat(t *testing.T) {
 				}
 			default: // a record put in between, then one less
 				i := g.rng.Intn(n)
-				tag := tagSet(x.uni.Variants[i], "k")[0] + "m"
+				tag := tagSet(nil, x.uni.Variants[i], "k")[0] + "m"
 				fs := []Field{{Key: "k", Type: Lit(tag)}}
 				if g.rng.Intn(4) != 0 {
 					fs = append(fs, Field{Key: "v", Type: g.fieldType()})
@@ -511,6 +511,11 @@ func TestLitLessStops(t *testing.T) {
 	assert.True(t, stops(func() { withoutLits(stopped(), b, base[:4000]) })) // copied
 	assert.True(t, stops(func() { eqLits(stopped(), b, &Type{str: strLits, lit0: base[10:]}) }))
 	assert.True(t, b.less.whole.Load() == nil)
+	// A tag set taken from a larger one, made whole by the union rules.
+	r := &Record{Fields: []Field{{Key: "k", Type: b}}}
+	assert.True(t, stops(func() { tagSet(stopped(), r, "k") }))
+	assert.True(t, stops(func() { tagLits(stopped(), RecType(r), "k") }))
+	assert.True(t, b.less.whole.Load() == nil)
 	assert.Equal(t, b.lits(), base[10:])
 	assert.Equal(t, litText(nil, b), litText(nil, &Type{str: strLits, lit0: base[10:]}))
 }
@@ -519,4 +524,51 @@ func TestLitLessStops(t *testing.T) {
 // and whose text is not known.
 func unreadCopy(x *Type) *Type {
 	return &Type{str: strLits, less: &litLess{base: x.less.base, drop: x.less.drop}}
+}
+
+// A union whose tag is the empty key keeps no classes for its tag, as a
+// union of any other tag: the flat tells a tagged union from an untagged
+// one by its tag type, not by the tag's name. With classes for the tag, a
+// pick kept the class of each variant gone.
+func TestPickEmptyKeyTag(t *testing.T) {
+	var vs []*Record
+	for _, s := range []string{"a", "b", "c", "d"} {
+		vs = append(vs, &Record{Fields: []Field{{Key: "", Type: Lit(s)}, {Key: "v", Type: Int}}, Rest: Never})
+	}
+	vs[1].Fields[1].Type = String
+	x := MapOfVariants(vs)
+	assert.True(t, x.uni != nil && x.uni.Tag == "" && x.uni.stats != nil)
+	assert.True(t, x.uni.stats[0].cls == nil) // "" sorts first
+	assert.Equal(t, statsOK(x), "")
+	for _, keep := range [][]int{{0, 2}, {0, 2, 3}, {1, 3}, {0, 1}} {
+		var left []*Record
+		for _, i := range keep {
+			left = append(left, vs[i])
+		}
+		got := (*Meter)(nil).pick(x, keep)
+		assert.Equal(t, sameShape(got, MapOfVariants(left)), "", keep)
+		assert.Equal(t, statsOK(got), "", keep)
+	}
+}
+
+// statsOK refuses classes that leave a variant out or count it twice,
+// though each class's count and their sum agree.
+func TestStatsOKClasses(t *testing.T) {
+	x := MapOfVariants([]*Record{
+		{Fields: []Field{{Key: "k", Type: Lit("a")}, {Key: "v", Type: Int}}, Rest: Never},
+		{Fields: []Field{{Key: "k", Type: Lit("b")}, {Key: "v", Type: String}}, Rest: Never},
+	})
+	assert.Equal(t, statsOK(x), "")
+	st := x.uni.stats[1]
+	assert.True(t, st.cls != nil)
+	for _, cls := range [][]tclass{
+		{{t: Int, n: 1}, {t: Int, n: 1}},       // the string variant in none
+		{{t: String, n: 1}, {t: String, n: 1}}, // the int variant in none
+	} {
+		u := *x.uni
+		u.stats = append([]keyStat(nil), x.uni.stats...)
+		u.stats[1].cls = cls
+		y := &Type{rec: x.rec, uni: &u}
+		assert.True(t, statsOK(y) != "", cls)
+	}
 }

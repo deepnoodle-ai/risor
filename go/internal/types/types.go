@@ -1872,7 +1872,7 @@ func (t *Type) writeText(w *textBuf) {
 			w.str("string")
 		}
 	case strLits:
-		for _, l := range t.lits() {
+		for _, l := range t.litsM(w.m) {
 			if !sep() {
 				return
 			}

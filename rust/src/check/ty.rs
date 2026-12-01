@@ -3432,6 +3432,106 @@ mod tests {
         }
     }
 
+    /// The comparison of records that the trees of `fold` make, which tests
+    /// the check clock (20.8), says what `==` says: of records alike but
+    /// not shared, of records that differ in one part, and of records of
+    /// two shapes. A stop in a comparison of many fields ends it.
+    #[test]
+    fn the_metered_comparison_of_records_is_equality() {
+        use crate::check::clock::stop_after;
+        let make = |seed: u64| {
+            let mut g = Gen(seed);
+            let r = rand_rec(&mut g, 2, Some((seed % 5) as usize));
+            let mut r = enrich(&mut g, r);
+            if g.next(4) == 0 {
+                let vs = vec![
+                    Arc::new(simple_variant(&mut g, 0, 2)),
+                    Arc::new(simple_variant(&mut g, 1, 2)),
+                ];
+                let u = Ty::of_variants(vs).unwrap_or_else(Ty::int);
+                let optional = g.next(2) == 0;
+                r.fields.insert(
+                    "u".into(),
+                    Field {
+                        ty: u,
+                        optional,
+                        doc: Default::default(),
+                    },
+                );
+            }
+            r
+        };
+        let change = |g: &mut Gen, r: &Rec| {
+            let mut r = r.clone();
+            let keys: Vec<String> = r.fields.keys().cloned().collect();
+            let key = (!keys.is_empty()).then(|| keys[g.next(keys.len())].clone());
+            match (g.next(6), key) {
+                (0, _) => r.closable = !r.closable,
+                (1, Some(k)) => {
+                    let mut f = r.fields.get(&k).unwrap().clone();
+                    f.optional = !f.optional;
+                    r.fields.insert(k, f);
+                }
+                (2, Some(k)) => {
+                    let mut f = r.fields.get(&k).unwrap().clone();
+                    f.ty = rand_ty(g, 1);
+                    r.fields.insert(k, f);
+                }
+                (3, Some(k)) => {
+                    let mut f = r.fields.get(&k).unwrap().clone();
+                    f.doc = Doc(Some(Arc::from("another")));
+                    r.fields.insert(k, f);
+                }
+                (4, _) => r.rest = [Ty::never(), Ty::any(), Ty::int()][g.next(3)].clone(),
+                _ => {
+                    r.fields.insert(
+                        "zz".into(),
+                        Field {
+                            ty: Ty::int(),
+                            optional: false,
+                            doc: Default::default(),
+                        },
+                    );
+                }
+            }
+            r
+        };
+        let (mut equal, mut unequal) = (0, 0);
+        for seed in 0..800u64 {
+            let a = make(seed);
+            let b = make(seed);
+            let c = make(seed + 1000);
+            let d = change(&mut Gen(seed ^ 0x5eed), &a);
+            for (x, y) in [(&a, &b), (&a, &c), (&a, &d), (&d, &b), (&c, &d)] {
+                assert_eq!(fold::same_rec(x, y), Some(x == y), "seed {seed}");
+                assert_eq!(fold::same_rec(y, x), Some(x == y), "seed {seed}");
+                if x == y {
+                    equal += 1;
+                } else {
+                    unequal += 1;
+                }
+            }
+        }
+        assert!(equal > 800 && unequal > 1600, "{equal} {unequal}");
+        let wide = || {
+            let fields: BTreeMap<String, Field> = (0..2048)
+                .map(|i| {
+                    let f = Field {
+                        ty: Ty::lits(["x", "y"].into_iter()),
+                        optional: false,
+                        doc: Default::default(),
+                    };
+                    (format!("k{i}"), f)
+                })
+                .collect();
+            Rec::new(fields, Ty::never())
+        };
+        let (x, y) = (wide(), wide());
+        assert_eq!(fold::same_rec(&x, &y), Some(true));
+        let _c = stop_after(1000);
+        assert_eq!(fold::same_rec(&x, &y), None);
+    }
+
     /// A stop in the last Join of `flat_scalar`, which has no test after
     /// it, still ends it before the fields are built (review of #766).
     #[test]

@@ -134,7 +134,7 @@ func (m *Meter) WithoutType(x, t *Type) *Type {
 	var drop []int
 	byTag := false
 	if u := x.uni; u != nil && u.ordered && !plainOnly {
-		if ls, ok := tagLits(t, u.Tag); ok {
+		if ls, ok := tagLits(m, t, u.Tag); ok {
 			byTag = true
 			for _, i := range variantsOf(m, u, ls) {
 				if m.SurelyFitsFact(u.Variants[i].altType(), t) {
@@ -197,7 +197,7 @@ func (m *Meter) WithoutType(x, t *Type) *Type {
 // t is not any, has no reference at the top, and each record of its map
 // alternative requires tag with a literal set: the strings of those sets,
 // sorted, or none when t has no map alternative. Otherwise false.
-func tagLits(t *Type, tag string) ([]string, bool) {
+func tagLits(m *Meter, t *Type, tag string) ([]string, bool) {
 	if t.any || len(t.refs) > 0 {
 		return nil, false
 	}
@@ -205,7 +205,7 @@ func tagLits(t *Type, tag string) ([]string, bool) {
 		return nil, true
 	}
 	if t.uni != nil && t.uni.Tag == tag {
-		return t.uni.tagType.lits(), true
+		return t.uni.tagType.litsM(m), true
 	}
 	var ls []string
 	for _, r := range ownVariants(t) {
@@ -213,7 +213,7 @@ func tagLits(t *Type, tag string) ([]string, bool) {
 		if !ok || f.Optional || !litOnly(f.Type) {
 			return nil, false
 		}
-		ls = append(ls, f.Type.lits()...)
+		ls = append(ls, f.Type.litsM(m)...)
 	}
 	if len(ownVariants(t)) > 1 {
 		ls = Lit(ls...).lits()
@@ -235,7 +235,7 @@ func variantsOf(m *Meter, u *Union, ls []string) []int {
 		return out
 	}
 	for i, v := range u.Variants {
-		for _, s := range tagSet(v, u.Tag) {
+		for _, s := range tagSet(m, v, u.Tag) {
 			m.Tick()
 			if contains(ls, s) {
 				out = append(out, i)

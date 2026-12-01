@@ -634,12 +634,44 @@ fn editor_tools_on_hostile_text() {
 
 /// F12 3.3: a repaired program whose tree has a chain of more than 256
 /// links (`01-language.md` 13.3) is not a program, so completion and hover
-/// give their empty result there; one link fewer, they give theirs.
+/// give their empty result there, and completion gives no fallback (3.5
+/// item 1) either; one link fewer, they give theirs.
 #[test]
 fn completion_and_hover_past_the_limit_of_a_chain() {
-    let env = Env::builder().var("s", "string").build().unwrap();
+    let env = Env::builder()
+        .var("s", "string")
+        .var("target", "string")
+        .build()
+        .unwrap();
     let exp = Expected::default();
     for (calls, empty) in [(255, false), (256, true)] {
+        // The hole is the argument of the last call, after `(`: where the
+        // repair fails, the fallback would list the names of the
+        // environment.
+        let text = format!("s{}.startsWith(ta", ".trim()".repeat(calls));
+        let end = text.len() as u32 + 1;
+        let c = env.complete(
+            &text,
+            Pos {
+                line: 1,
+                column: end,
+            },
+            &exp,
+        );
+        let labels: Vec<&str> = c.items.iter().map(|i| i.label.as_str()).collect();
+        if empty {
+            assert!(
+                labels.is_empty(),
+                "completion after {calls} calls: {labels:?}"
+            );
+        } else {
+            assert_eq!(labels, ["target"], "completion after {calls} calls");
+        }
+        assert_eq!(
+            (c.span.start.column, c.span.end.column),
+            (end - 2, end),
+            "the prefix span after {calls} calls"
+        );
         // The hole after the last `.` is one step more.
         let text = format!("s{}.", ".trim()".repeat(calls));
         let at = Pos {

@@ -3493,6 +3493,30 @@ function hasClosable(t: Type): boolean {
   return out;
 }
 
+const fillMemo = new WeakMap<object, boolean>();
+
+/** Whether a field that carries a fill (f01 4.4) stands anywhere in a type with no reference. */
+function hasFill(t: Type): boolean {
+  if (isAny(t) || (t.list === undefined && t.map === undefined)) return false;
+  const m = fillMemo.get(t);
+  if (m !== undefined) return m;
+  let out = t.list !== undefined && hasFill(t.list);
+  for (const r of out ? [] : variantsOf(t)) {
+    tick();
+    if (hasFill(r.rest)) out = true;
+    else for (const f of r.fields.values()) {
+      tick();
+      if (f.fill !== undefined || hasFill(f.type)) {
+        out = true;
+        break;
+      }
+    }
+    if (out) break;
+  }
+  fillMemo.set(t, out);
+  return out;
+}
+
 /** The Taken of a union, as the root of a Simple when it is one; null when it is none. */
 function takenOf(u: Union): Taken | null {
   const known = takenMemo.get(u);
@@ -3584,7 +3608,9 @@ function simpleRoot(u: Union): Taken | null {
       tick();
       const f = vs[i].fields.get(k);
       if (f === undefined) continue;
-      if (hasDesc(f.type) || hasClosable(f.type)) return null;
+      // A fill at any depth is left to the plain rule: Equal does not see it, and a Join of the group's first
+      // type in place of its members would lose another member's fill, and with it a field's flag (f01 4.4).
+      if (hasDesc(f.type) || hasClosable(f.type) || hasFill(f.type)) return null;
       const h = mix(typeHash(f.type), f.optional ? 1 : 0);
       const same = byHash.get(h);
       let g = same?.find((j) => optional[j] === f.optional && typeEqual(types[j], f.type));

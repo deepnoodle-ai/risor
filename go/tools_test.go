@@ -231,3 +231,31 @@ func TestHoverParameterTakesTheFirstCheck(t *testing.T) {
 		assert.Equal(t, *h.Type, c.want, c.text)
 	}
 }
+
+// A repaired program with a chain of more than 256 links is no program
+// (F12 3.3): completion gives an empty list with the span of the prefix,
+// not the fallback's names, and hover gives nothing. A repair that fails
+// otherwise keeps the fallback.
+func TestAssistLongChain(t *testing.T) {
+	env, err := risor.NewEnv(risor.VarRecord("{s: string, target: string}"))
+	assert.NoError(t, err)
+	for _, trims := range []int{255, 256} {
+		pre := "s" + strings.Repeat(".trim()", trims) + ".startsWith("
+		c := env.Complete(pre+"ta", risor.Pos{Line: 1, Column: len(pre) + 3})
+		assert.Equal(t, c.Span.String(), (risor.Span{Start: risor.Pos{Line: 1, Column: len(pre) + 1}, End: risor.Pos{Line: 1, Column: len(pre) + 3}}).String())
+		h := env.Hover(pre+"target)", risor.Pos{Line: 1, Column: len(pre) + 1})
+		if trims == 255 { // 256 links
+			assert.Equal(t, len(c.Items), 1)
+			assert.Equal(t, c.Items[0].Label, "target")
+			assert.NotNil(t, h)
+			continue
+		}
+		assert.Equal(t, len(c.Items), 0)
+		assert.Nil(t, h)
+	}
+	// The fallback, for a repair that fails for another reason, lists the
+	// names.
+	c := env.Complete("const a = 1 1; ta", risor.Pos{Line: 1, Column: 18})
+	assert.Equal(t, len(c.Items), 1)
+	assert.Equal(t, c.Items[0].Label, "target")
+}

@@ -257,7 +257,12 @@ func (e *Env) Complete(source string, pos Pos, opts ...CheckOption) (out Complet
 	out.Span = a.span(prefixStart, cut)
 	all := make([]syntax.Token, 0, len(toks)+1)
 	all = append(append(append(all, toks[:end]...), hole), toks[end:]...)
-	prog := syntax.Repair(all, end+1, pre)
+	prog, long := syntax.Repair(all, end+1, pre)
+	if long {
+		// A repaired program with a chain of more than 256 links is no
+		// program: the empty result, not the fallback (3.3).
+		return out
+	}
 	var items []Candidate
 	if prog == nil {
 		// The fallback (3.5 item 1).
@@ -1288,13 +1293,15 @@ func (e *Env) Hover(source string, pos Pos, opts ...CheckOption) (h *Hover) {
 	return a.hover(syntax.Span{Start: ws, End: we})
 }
 
-// repairAt is the repaired program of the text before a cut, or nil.
+// repairAt is the repaired program of the text before a cut, or nil: as
+// well when the repaired program has a chain of more than 256 links (3.3).
 func (a *assist) repairAt(cut int) *syntax.Program {
 	toks, end, lerr := syntax.CutLex(a.src[:cut])
 	if lerr != nil {
 		return nil
 	}
-	return syntax.Repair(toks, end, a.src[:cut])
+	prog, _ := syntax.Repair(toks, end, a.src[:cut])
+	return prog
 }
 
 // hover finds the word in the tree and gives its record (3.13 item 3).

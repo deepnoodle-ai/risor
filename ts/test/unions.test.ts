@@ -102,10 +102,34 @@ describe("the fast paths of tagged unions against the plain rules (random)", asy
     return T.record(fields);
   }
 
+  /** A field that carries a fill (f01 4.4): required, its type Join(base, fill). */
+  const filled = (base: Type, fill: Type): import("../src/types/type.ts").Field => ({ type: T.join(base, fill), optional: false, base, fill });
+
+  /**
+   * The fills of a type at any depth, each with its place, its base and its fill: what typeEqual and the printed
+   * text do not show, and what a later Join reads (f01 4.4 item 3).
+   */
+  function fillsOf(t: Type, at = ""): string[] {
+    if (T.isAny(t)) return [];
+    const out: string[] = [];
+    if (t.list !== undefined) out.push(...fillsOf(t.list, at + "[]"));
+    const rec = (r: Rec, where: string) => {
+      out.push(...fillsOf(r.rest, where + "..."));
+      for (const [k, f] of r.fields) {
+        if (f.fill !== undefined) out.push(`${where}.${k}: base ${T.printType(f.base!)}, fill ${T.printType(f.fill)}`);
+        out.push(...fillsOf(f.type, `${where}.${k}`));
+      }
+    };
+    if (t.union !== undefined) t.union.variants.forEach((v, i) => rec(v, `${at}|${i}`));
+    else if (t.map !== undefined) rec(t.map, at);
+    return out;
+  }
+
   /**
    * A variant whose keys other than the tag have several types across a union (a mixed key of a Simple, src/types/
    * type.ts): v of four shapes, optional now and then; w in some; a record, a list, a literal and a union of
-   * records among the types.
+   * records among the types; and records whose field carries a fill, beside the same record with none and an
+   * empty record, where a Join of the fill and a Join of the field alone differ in the field's flag.
    */
   function mixedVariant(r: () => number, i: number): Alts {
     const fields: [string, import("../src/types/type.ts").Field][] = [];
@@ -120,10 +144,13 @@ describe("the fast paths of tagged unions against the plain rules (random)", asy
       () => T.record([["w", { type: T.STRING, optional: false }], ["q", { type: T.INT, optional: true }]]),
       () => T.unite(variant(r, 50 + (i % 2)), variant(r, 52)),
       () => T.join(T.INT, T.NULL),
+      () => T.record([["w", filled(T.INT, T.NULL)]]),
+      () => T.record([["w", { type: T.join(T.INT, T.NULL), optional: false }]]),
+      () => T.record([]),
     ];
     const pick = () => shapes[Math.floor(r() * shapes.length)]();
     fields.push(["v", { type: r() < 0.5 ? shapes[i % 4]() : pick(), optional: r() < 0.15 }]);
-    if (r() < 0.5) fields.push(["w", { type: r() < 0.6 ? T.INT : pick(), optional: r() < 0.3 }]);
+    if (r() < 0.5) fields.push(["w", r() < 0.03 ? filled(T.INT, T.NULL) : { type: r() < 0.6 ? T.INT : pick(), optional: r() < 0.3 }]);
     if (r() < 0.5) fields.push([`own${i}`, { type: r() < 0.5 ? T.STRING : T.lit(`s${i}`), optional: r() < 0.3 }]);
     if (r() < 0.05) fields.push(["a", { type: T.INT, optional: false }]);
     return T.record(fields);
@@ -261,6 +288,7 @@ describe("the fast paths of tagged unions against the plain rules (random)", asy
           for (const [k, pf] of plain.map.fields) {
             const gf = ff.fields.get(k);
             assert.ok(gf !== undefined && gf.optional === pf.optional && T.typeEqual(gf.type, pf.type), `the flat's field ${k}`);
+            assert.deepEqual(fillsOf({ map: { fields: new Map([[k, gf]]), rest: T.NEVER } }), fillsOf({ map: { fields: new Map([[k, pf]]), rest: T.NEVER } }), `the fills of the flat's field ${k}`);
           }
           for (const k of ["v", "w", "a", "some", "own0", "own1", "zz"]) if (!plain.map.fields.has(k)) assert.equal(ff.fields.get(k), undefined, `no field ${k}`);
           checkSize({ map: ff }, "the flat");

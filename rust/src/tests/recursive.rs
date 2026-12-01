@@ -570,6 +570,43 @@ fn depth_is_tested_before_size() {
     }
 }
 
+/// F5 2.6 item 4: a type a host builds is tested for the count of a union's
+/// variants after the depth and before the size, so a union of 257 variants
+/// over the size limit says why by its variants; with 256 it says the size.
+#[test]
+fn a_built_union_is_tested_for_its_variants_before_its_size() {
+    use crate::typ::{exact_record_type, literal_type, tagged_union_type, FieldType, Type};
+    let field = |key: String, ty: Type| FieldType {
+        key,
+        ty,
+        optional: false,
+    };
+    // A part of size over 400, so 256 variants that hold it pass 100,000.
+    let wide = exact_record_type(
+        &(0..500)
+            .map(|i| field(format!("f{i}"), Type::INT))
+            .collect::<Vec<_>>(),
+    );
+    assert!(wide.err().is_none());
+    let union = |n: usize| {
+        let variants: Vec<Type> = (0..n)
+            .map(|i| {
+                exact_record_type(&[
+                    field("k".into(), literal_type(&[&format!("a{i}")])),
+                    field("v".into(), wide.clone()),
+                ])
+            })
+            .collect();
+        let e = tagged_union_type(&variants)
+            .err()
+            .expect("an invalid union");
+        e.diagnostics[0].message.clone()
+    };
+    assert_eq!(union(257), crate::check::ty::VARIANTS_MESSAGE);
+    let m = union(256);
+    assert!(m.contains("larger than"), "{m}");
+}
+
 /// F5 6 (R319): a map literal with no entry that surely gives the tag of a
 /// union is `missing`, with the tag as its key, at a result and at an
 /// argument alike.

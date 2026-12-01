@@ -178,7 +178,8 @@ impl Lits {
         self.0.as_ref().map_or(0, |n| n.height)
     }
 
-    fn same(&self, o: &Lits) -> bool {
+    /// Whether the two share one tree.
+    pub(super) fn same(&self, o: &Lits) -> bool {
         match (&self.0, &o.0) {
             (Some(a), Some(b)) => Arc::ptr_eq(a, b),
             (None, None) => true,

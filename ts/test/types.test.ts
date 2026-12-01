@@ -328,6 +328,17 @@ describe("a test of the check deadline inside a shared structure (05 20.8)", () 
       return [printType(x), printType(y)];
     };
     const want = narrow(uOf());
+    // The reads of the signal in a whole narrowing of a new union: a stop at any of them must end it.
+    let total = 0;
+    const counted = uOf();
+    const count = {
+      get aborted() {
+        total++;
+        return false;
+      },
+    } as unknown as AbortSignal;
+    withCheckBudget(null, count, () => narrow(counted));
+    assert.ok(total >= 12, `${total} reads of the signal`);
     for (let k = 1; k <= 12; k++) {
       // A getter that narrows the same union another way at the kth read.
       const u = uOf();
@@ -347,11 +358,14 @@ describe("a test of the check deadline inside a shared structure (05 20.8)", () 
           return ++stops >= k;
         },
       } as unknown as AbortSignal;
+      let threw = false;
       try {
         withCheckBudget(null, stop, () => narrow(v));
       } catch (e) {
         assert.ok(e instanceof CheckStop, String(e));
+        threw = true;
       }
+      assert.ok(threw, `a stop at read ${k} of ${total} ends the narrowing`);
       assert.deepEqual(narrow(v), want, `stopped at read ${k}`);
     }
   });

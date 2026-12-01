@@ -79,6 +79,22 @@ describe("the binding's calls (f12 1.2)", () => {
     // One link fewer is a program.
     assert.equal(code(() => apiParse(over.slice(0, -".trim()".length))), "none");
   });
+  test("a repaired program with a chain of 257 links gives nothing, not the fallback (f12 3.3)", () => {
+    const env2 = createEnv({ varRecord: "{s: string, target: string}" });
+    const at = (t: string) => ({ line: 1, column: t.length + 1 });
+    const chain = (n: number) => "s" + ".trim()".repeat(n) + ".startsWith(";
+    // 256 links with the call the repair closes: the argument completes.
+    const ok = chain(255) + "ta";
+    assert.deepEqual(env2.complete(ok, at(ok)).items.map((i) => i.label), ["target"]);
+    // 257: the empty list, with the prefix's span.
+    const over = chain(256) + "ta";
+    assert.deepEqual(env2.complete(over, at(over)), { span: { start: { line: 1, column: over.length - 1 }, end: { line: 1, column: over.length + 1 } }, items: [] });
+    // Hover on a word whose repaired program is over the limit: none. At the limit: the variable.
+    assert.equal(env2.hover(chain(256) + "target", { line: 1, column: chain(256).length + 1 }), null);
+    assert.equal(env2.hover(chain(255) + "target", { line: 1, column: chain(255).length + 1 })?.kind, "variable");
+    // A repair that fails for another reason keeps the fallback: the names of the environment.
+    assert.deepEqual(env2.complete("1 2 ta", at("1 2 ta")).items.map((i) => i.label), ["target"]);
+  });
 });
 
 describe("the clarifications of f12 3.2 and 3.12", () => {

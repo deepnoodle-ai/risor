@@ -283,12 +283,133 @@ fn leaf(v: &Rec, tag: &str) -> Option<Rec> {
 
 /// The record that stands for `j`: the one of `others` that is the same,
 /// shared, so that a node made again finds its children's Joins unchanged
-/// by their identity.
-fn shared(j: Rec, others: &[&Arc<Rec>]) -> Arc<Rec> {
-    match others.iter().find(|o| ****o == j) {
-        Some(o) => Arc::clone(o),
-        None => Arc::new(j),
+/// by their identity. `None` past the check deadline.
+fn shared(j: Rec, others: &[&Arc<Rec>]) -> Option<Arc<Rec>> {
+    for o in others {
+        if same_rec(o, &j)? {
+            return Some(Arc::clone(o));
+        }
     }
+    Some(Arc::new(j))
+}
+
+/// Whether two records are the same, as `==` says (descriptions not read),
+/// with the check clock tested at each field and each part of a type
+/// (`05-types.md` 20.8): the records of a tree can have as many fields as
+/// the size limit allows. Parts held in common are the same at once.
+/// `None` past the check deadline.
+pub(super) fn same_rec(a: &Rec, b: &Rec) -> Option<bool> {
+    if std::ptr::eq(a, b) {
+        return Some(true);
+    }
+    if tick() {
+        return None;
+    }
+    if a.closable != b.closable
+        || a.fields.len() != b.fields.len()
+        || a.fills.len() != b.fills.len()
+        || !same_ty(&a.rest, &b.rest)?
+    {
+        return Some(false);
+    }
+    for ((ka, (ba, fa)), (kb, (bb, fb))) in a.fills.iter().zip(&b.fills) {
+        if ka != kb || !same_ty(ba, bb)? || !same_ty(fa, fb)? {
+            return Some(false);
+        }
+    }
+    if a.fields.same(&b.fields) {
+        return Some(true);
+    }
+    for ((ka, fa), (kb, fb)) in a.fields.iter().zip(b.fields.iter()) {
+        if tick() {
+            return None;
+        }
+        if ka != kb || fa.optional != fb.optional || !same_ty(&fa.ty, &fb.ty)? {
+            return Some(false);
+        }
+    }
+    Some(true)
+}
+
+/// Whether two types are the same, as `==` says, with the clock tested as
+/// in [`same_rec`]. `None` past the check deadline.
+fn same_ty(a: &Ty, b: &Ty) -> Option<bool> {
+    if std::ptr::eq(a, b) {
+        return Some(true);
+    }
+    if tick() {
+        return None;
+    }
+    if a.any != b.any
+        || a.null != b.null
+        || a.boolean != b.boolean
+        || a.num != b.num
+        || a.list.is_some() != b.list.is_some()
+        || a.map.is_some() != b.map.is_some()
+        || a.variants.is_some() != b.variants.is_some()
+        || a.opaque.len() != b.opaque.len()
+        || a.refs.len() != b.refs.len()
+    {
+        return Some(false);
+    }
+    match (&a.str, &b.str) {
+        (None, None) | (Some(Strs::All), Some(Strs::All)) => {}
+        (Some(Strs::Lits(x)), Some(Strs::Lits(y))) => {
+            if !x.same(y) {
+                if x.len() != y.len() {
+                    return Some(false);
+                }
+                for (p, q) in x.iter().zip(y.iter()) {
+                    if tick() {
+                        return None;
+                    }
+                    if p != q {
+                        return Some(false);
+                    }
+                }
+            }
+        }
+        _ => return Some(false),
+    }
+    for (p, q) in a.opaque.iter().zip(&b.opaque) {
+        if tick() {
+            return None;
+        }
+        if p != q {
+            return Some(false);
+        }
+    }
+    for (p, q) in a.refs.iter().zip(&b.refs) {
+        if tick() {
+            return None;
+        }
+        if p != q {
+            return Some(false);
+        }
+    }
+    if let (Some(x), Some(y)) = (&a.list, &b.list) {
+        if !Arc::ptr_eq(x, y) && !same_ty(x, y)? {
+            return Some(false);
+        }
+    }
+    if let (Some(x), Some(y)) = (&a.variants, &b.variants) {
+        if !Arc::ptr_eq(x, y) {
+            if x.len() != y.len() {
+                return Some(false);
+            }
+            for (p, q) in x.iter().zip(y.iter()) {
+                if !Arc::ptr_eq(p, q) && !same_rec(p, q)? {
+                    return Some(false);
+                }
+            }
+        }
+    }
+    if let (Some(x), Some(y)) = (&a.map, &b.map) {
+        if !Arc::ptr_eq(x, y) && !same_rec(x, y)? {
+            return Some(false);
+        }
+    }
+    Some(true)
 }
 
 /// The tree of the places `lo` to `hi` of `vs`, each kept. `None` past the
@@ -308,7 +429,7 @@ fn build(vs: &[Arc<Rec>], tag: &str, lo: u32, hi: u32) -> Option<Seg> {
     let left = build(vs, tag, lo, mid)?;
     let right = build(vs, tag, mid, hi)?;
     let (l, r) = (&left.0.as_ref()?.join, &right.0.as_ref()?.join);
-    let join = shared(join_rec(l, r), &[l, r]);
+    let join = shared(join_rec(l, r), &[l, r])?;
     Some(Seg(Some(Arc::new(Node { join, left, right }))))
 }
 
@@ -339,10 +460,15 @@ fn emptied(t: &Seg, lo: u32, hi: u32, del: &[u32]) -> Option<Seg> {
     };
     let join = match (&left.0, &right.0) {
         (None, None) => return Some(Seg(None)),
-        (Some(a), None) | (None, Some(a)) if *a.join == *n.join => n.join.clone(),
-        (Some(a), None) | (None, Some(a)) => a.join.clone(),
+        (Some(a), None) | (None, Some(a)) => {
+            if same_rec(&a.join, &n.join)? {
+                n.join.clone()
+            } else {
+                a.join.clone()
+            }
+        }
         (Some(_), Some(_)) if same(&left, &n.left) && same(&right, &n.right) => n.join.clone(),
-        (Some(a), Some(b)) => shared(join_rec(&a.join, &b.join), &[&n.join, &a.join, &b.join]),
+        (Some(a), Some(b)) => shared(join_rec(&a.join, &b.join), &[&n.join, &a.join, &b.join])?,
     };
     Some(Seg(Some(Arc::new(Node { join, left, right }))))
 }

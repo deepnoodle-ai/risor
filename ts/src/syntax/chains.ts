@@ -213,8 +213,14 @@ function pushChildren(n: A.Node, push: (n: A.Node | null | undefined) => void): 
   }
 }
 
+/**
+ * The diagnostic of a chain of more than 256 links: a text that parsed, whose
+ * tree is refused. The repair of f12 3.3 tells it from any other.
+ */
+export class ChainError extends ParseError {}
+
 /** Throws `nesting-exceeded`, template `chain`, when a chain of the trees has more than 256 links (01 13.3). */
 export function checkChains(roots: readonly A.Node[]): void {
   const n = overChain(roots);
-  if (n !== null) throw new ParseError("nesting-exceeded", { start: n.span.start, end: n.span.end }, parseMessage("nesting-exceeded", "chain"));
+  if (n !== null) throw new ChainError("nesting-exceeded", { start: n.span.start, end: n.span.end }, parseMessage("nesting-exceeded", "chain"));
 }

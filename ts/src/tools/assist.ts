@@ -8,6 +8,7 @@ import type * as A from "../syntax/ast.ts";
 import type { Env, Expected } from "../host/api.ts";
 import { envAssistCheck, envCheckDeadlineMs, envDocOf, envExpectedType, envOf, printSignature } from "../host/api.ts";
 import { CheckStop, tickNode, withCheckBudget } from "../types/budget.ts";
+import { ChainError } from "../syntax/chains.ts";
 import { ParseError } from "../syntax/diagnostic.ts";
 import { lexCut } from "../syntax/lexer.ts";
 import { parse, parseTokens } from "../syntax/parser.ts";
@@ -100,8 +101,15 @@ const INSERTS: [Token["kind"], string][] = [
   ["punct", "=>"], ["punct", "="], ["punct", "{"], ["word", "else"], ["word", "catch"], ["punct", ">"],
 ];
 
-/** The repair (f12 3.3): the program, or null when it fails. */
-function repair(tokens: Token[], src: Source): A.Program | null {
+/** A repair that made a program whose tree has a chain of more than 256 links (f12 3.3). */
+const CHAIN = Symbol("chain");
+
+/**
+ * The repair (f12 3.3): the program, or null when it fails. A program it makes
+ * with a chain of more than 256 links is no program: the repair fails, as
+ * CHAIN, and completion and hover give their empty result, not the fallback.
+ */
+function repair(tokens: Token[], src: Source): A.Program | null | typeof CHAIN {
   // The ends of the text: the end of the program and of each open interpolation.
   let k = 0;
   for (const list of allLists(tokens)) {
@@ -120,6 +128,7 @@ function repair(tokens: Token[], src: Source): A.Program | null {
     try {
       return parseTokens(tokens, src);
     } catch (e) {
+      if (e instanceof ChainError) return CHAIN;
       if (!(e instanceof ParseError)) throw e;
       err = e;
     }
@@ -157,6 +166,8 @@ function repair(tokens: Token[], src: Source): A.Program | null {
         parseTokens(tokens, src);
         accepted = true;
       } catch (e) {
+        // The token completed the program, and its tree has a chain too long.
+        if (e instanceof ChainError) return CHAIN;
         if (!(e instanceof ParseError)) throw e;
         const s = e.diagnostic.span?.start ?? -1;
         accepted = s >= FAR;
@@ -528,6 +539,8 @@ function complete0(env: Env, text: string, pos: Position, returns?: Expected): C
     // f12 3.2 item 5: a `\` before the cut, unless the context is strings; checked below.
   }
   const prog = repair(tokens, before);
+  // f12 3.3: a repaired program with a chain of more than 256 links gives the empty list, not the fallback.
+  if (prog === CHAIN) return result([]);
   if (prog === null) {
     // The fallback (f12 3.5 item 1).
     if (holeString !== null) return result([]);
@@ -995,7 +1008,10 @@ function hover0(env: Env, text: string, pos: Position, returns?: Expected): Hove
     } catch {
       return null;
     }
-    prog = repair(ts, progSrc);
+    const r = repair(ts, progSrc);
+    // f12 3.3: a repaired program with a chain of more than 256 links gives no hover.
+    if (r === CHAIN) return null;
+    prog = r;
   }
   if (prog === null) return null;
   const { resolution, check } = assistCheck(env, prog, returns, progSrc.length);

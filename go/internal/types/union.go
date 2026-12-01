@@ -178,12 +178,12 @@ func joinClasses(m *Meter, cls []tclass) *Type {
 		f := c.t
 		switch {
 		case lits != nil && litSet(f):
-			lits = append(lits, f.lits()...)
+			lits = append(lits, f.litsM(m)...)
 		case lits != nil:
 			t = m.Join(&Type{str: strLits, lit0: sortedSet(m, lits)}, f)
 			lits = nil
 		case t != f && litSet(t) && litSet(f):
-			lits = append(append([]string(nil), t.lits()...), f.lits()...)
+			lits = append(append([]string(nil), t.litsM(m)...), f.litsM(m)...)
 		default:
 			t = m.Join(t, f)
 		}
@@ -258,7 +258,7 @@ func tagOf(m *Meter, recs []*Record, k string) bool {
 		if !has || g.Optional || g.Fill != nil || !litOnly(g.Type) {
 			return false
 		}
-		ls := g.Type.lits() // sorted, each once
+		ls := g.Type.litsM(m) // sorted, each once
 		if i > 0 && ls[0] <= last {
 			inOrder = false
 		}
@@ -272,7 +272,7 @@ func tagOf(m *Meter, recs []*Record, k string) bool {
 	for _, r := range recs {
 		m.Tick()
 		g, _ := r.field(k)
-		all = append(all, g.Type.lits()...)
+		all = append(all, g.Type.litsM(m)...)
 	}
 	sortStrings(m, all)
 	for i := 1; i < len(all); i++ {
@@ -286,10 +286,11 @@ func tagOf(m *Meter, recs []*Record, k string) bool {
 	return true
 }
 
-// tagSet is the tag set of a variant.
-func tagSet(r *Record, tag string) []string {
+// tagSet is the tag set of a variant. A set taken from a larger one is
+// made whole once, a test of m in each 1,024 strings.
+func tagSet(m *Meter, r *Record, tag string) []string {
 	f, _ := r.field(tag)
-	return f.Type.lits()
+	return f.Type.litsM(m)
 }
 
 // newUnion makes the union of records that form one, or false.
@@ -305,7 +306,7 @@ func newUnion(m *Meter, recs []*Record) (*Union, bool) {
 	prev := ""
 	for i, r := range recs {
 		m.Tick()
-		set := tagSet(r, tag)
+		set := tagSet(m, r, tag)
 		if i > 0 && set[0] < prev {
 			inOrder = false
 		}
@@ -323,7 +324,7 @@ func newUnion(m *Meter, recs []*Record) (*Union, bool) {
 			if i&1023 == 0 {
 				m.Tick()
 			}
-			byTag[i] = variant{r, tagSet(r, tag)}
+			byTag[i] = variant{r, tagSet(m, r, tag)}
 		}
 		slices.SortFunc(byTag, func(a, b variant) int { m.Tick(); return strings.Compare(a.set[0], b.set[0]) })
 		for i, v := range byTag {
@@ -335,7 +336,7 @@ func newUnion(m *Meter, recs []*Record) (*Union, bool) {
 	disjoint := true // each set's strings after those of the set before
 	for i, v := range vs {
 		m.Tick()
-		set := tagSet(v, tag)
+		set := tagSet(m, v, tag)
 		if i > 0 && set[0] < all[len(all)-1] {
 			disjoint = false
 		}
@@ -352,11 +353,13 @@ func newUnion(m *Meter, recs []*Record) (*Union, bool) {
 }
 
 // findVariant is the index of the variant of an ordered union whose tag
-// set holds s, or -1.
+// set holds s, or -1. It reads each tag set through firstLit and hasLit, which do not make a
+// set taken from a larger one whole.
 func findVariant(u *Union, s string) int {
 	vs := u.Variants
-	i := sort.Search(len(vs), func(i int) bool { return tagSet(vs[i], u.Tag)[0] > s }) - 1
-	if i >= 0 && contains(tagSet(vs[i], u.Tag), s) {
+	set := func(i int) *Type { f, _ := vs[i].field(u.Tag); return f.Type }
+	i := sort.Search(len(vs), func(i int) bool { return firstLit(set(i)) > s }) - 1
+	if i >= 0 && hasLit(set(i), s) {
 		return i
 	}
 	return -1
@@ -403,7 +406,9 @@ func flatOfTag(m *Meter, vs []*Record, tag string, tagType *Type) *Record {
 func flatPlain(m *Meter, vs []*Record) (*Record, bool) { return flatPlainTag(m, vs, "", nil) }
 
 // flatPlainTag is flatPlain, given the tag of the variants and its type,
-// the Join of the tag sets, when they form a union; else tag is "".
+// the Join of the tag sets, when they form a union; else tagType is nil.
+// The tag type, not the tag, tells the two apart: a tag may be the empty
+// key.
 func flatPlainTag(m *Meter, vs []*Record, tag string, tagType *Type) (*Record, bool) {
 	r, _, ok := flatPlainStats(m, vs, tag, tagType)
 	return r, ok
@@ -475,7 +480,7 @@ func flatPlainStats(m *Meter, vs []*Record, tag string, tagType *Type) (*Record,
 				if f.Optional {
 					a.nopt = 1
 				}
-				if tag != "" && f.Key == tag {
+				if tagType != nil && f.Key == tag {
 					a.t = tagType
 					a.noCls = true
 				} else {
@@ -495,20 +500,20 @@ func flatPlainStats(m *Meter, vs []*Record, tag string, tagType *Type) (*Record,
 				a.nopt++
 			}
 			a.same = a.same && f.Type == a.first
-			if tag != "" && f.Key == tag {
+			if tagType != nil && f.Key == tag {
 				// Each variant requires the tag with a set of its own.
 				continue
 			}
 			class(a, f.Type)
 			switch {
 			case a.lits != nil && lit(f.Type):
-				a.lits = append(a.lits, f.Type.lits()...)
+				a.lits = append(a.lits, f.Type.litsM(m)...)
 			case a.lits != nil:
 				a.t = m.Join(&Type{str: strLits, lit0: sortedSet(m, a.lits)}, f.Type)
 				a.lits = nil
 			case a.t != f.Type && lit(a.t) && lit(f.Type):
 				// Two types, so the Join is a new set, not either one.
-				a.lits = append(append([]string(nil), a.t.lits()...), f.Type.lits()...)
+				a.lits = append(append([]string(nil), a.t.litsM(m)...), f.Type.litsM(m)...)
 			default:
 				a.t = m.Join(a.t, f.Type)
 			}
@@ -589,13 +594,13 @@ func (m *Meter) pick(x *Type, keep []int) *Type {
 	switch {
 	case u.ordered && run && u.tagType.less == nil:
 		// The sets of a run of variants are a run of the tag type's strings.
-		ls := u.tagType.lits()
+		ls := u.tagType.litsM(m)
 		start, end := 0, len(ls)
 		if lo > 0 {
-			start = sort.SearchStrings(ls, tagSet(vs[lo], u.Tag)[0])
+			start = sort.SearchStrings(ls, tagSet(m, vs[lo], u.Tag)[0])
 		}
 		if hi < len(vs) {
-			end = sort.SearchStrings(ls, tagSet(vs[hi], u.Tag)[0])
+			end = sort.SearchStrings(ls, tagSet(m, vs[hi], u.Tag)[0])
 		}
 		nu.tagType = &Type{str: strLits, lit0: ls[start:end:end]}
 	case u.ordered:
@@ -604,12 +609,12 @@ func (m *Meter) pick(x *Type, keep []int) *Type {
 		n := 0
 		for _, v := range left {
 			m.Tick()
-			n += len(tagSet(v, u.Tag))
+			n += len(tagSet(m, v, u.Tag))
 		}
 		all := make([]string, 0, n)
 		for _, v := range left {
 			m.Tick()
-			all = append(all, tagSet(v, u.Tag)...)
+			all = append(all, tagSet(m, v, u.Tag)...)
 		}
 		nu.tagType = m.lit(all)
 	}
@@ -637,7 +642,7 @@ func orderedTags(m *Meter, u *Union, gone []*Record) *Type {
 	var drop []string // sorted: the sets are disjoint and in order
 	for _, g := range gone {
 		m.Tick()
-		drop = append(drop, tagSet(g, u.Tag)...)
+		drop = append(drop, tagSet(m, g, u.Tag)...)
 	}
 	return withoutLits(m, u.tagType, drop)
 }
@@ -959,15 +964,15 @@ func uniteInsert(m *Meter, j, a, b *Type) (*Type, bool) {
 	if !ok || g.Optional || !litOnly(g.Type) || litLen(g.Type) == 0 {
 		return nil, false
 	}
-	set := g.Type.lits()
+	set := g.Type.litsM(m)
 	vs := u.Variants
-	p := sort.Search(len(vs), func(i int) bool { return tagSet(vs[i], u.Tag)[0] > set[0] })
+	p := sort.Search(len(vs), func(i int) bool { return tagSet(m, vs[i], u.Tag)[0] > set[0] })
 	if p > 0 {
-		if prev := tagSet(vs[p-1], u.Tag); prev[len(prev)-1] >= set[0] {
+		if prev := tagSet(m, vs[p-1], u.Tag); prev[len(prev)-1] >= set[0] {
 			return nil, false
 		}
 	}
-	if p < len(vs) && tagSet(vs[p], u.Tag)[0] <= set[len(set)-1] {
+	if p < len(vs) && tagSet(m, vs[p], u.Tag)[0] <= set[len(set)-1] {
 		return nil, false
 	}
 	// The stats of j's record, whose keys are those of a's flat and of v.
@@ -1017,7 +1022,7 @@ func uniteInsert(m *Meter, j, a, b *Type) (*Type, bool) {
 	}
 	nvs := make([]*Record, 0, len(vs)+1)
 	nvs = append(append(append(nvs, vs[:p]...), v), vs[p:]...)
-	ls := u.tagType.lits()
+	ls := u.tagType.litsM(m)
 	q := sort.SearchStrings(ls, set[0])
 	lits := make([]string, 0, len(ls)+len(set))
 	lits = append(append(append(lits, ls[:q]...), set...), ls[q:]...)
@@ -1063,7 +1068,7 @@ func (m *Meter) HitAll(t *Type, f string, s []string) (hit, all *Type) {
 		sort.Ints(hi)
 		for _, i := range hi {
 			in := true
-			for _, l := range tagSet(u.Variants[i], f) {
+			for _, l := range tagSet(m, u.Variants[i], f) {
 				m.Tick()
 				if !contains(ss, l) {
 					in = false
@@ -1112,7 +1117,7 @@ func VariantOf(u *Union, s string) *Record { return (*Meter)(nil).VariantOf(u, s
 func (m *Meter) VariantOf(u *Union, s string) *Record {
 	for _, v := range u.Variants {
 		m.Tick()
-		if contains(tagSet(v, u.Tag), s) {
+		if contains(tagSet(m, v, u.Tag), s) {
 			return v
 		}
 	}

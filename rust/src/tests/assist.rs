@@ -78,17 +78,24 @@ fn positions_outside_the_text() {
     assert!(hover(&env(), "us", &Expected::Nothing, 9, ParseOptions::default()).is_none());
 }
 
+/// A long text is helped. One chain of 2,001 `+` links is not: its repaired
+/// program has a chain of more than 256 links (`01-language.md` 13.3), so
+/// completion gives the empty result, not the fallback (F12 3.3).
 #[test]
 fn a_long_text_is_helped() {
+    let at = |text: &str| {
+        complete(
+            &env(),
+            text,
+            &Expected::Nothing,
+            text.chars().count(),
+            ParseOptions::default(),
+        )
+    };
+    let text = format!("[{}us", "n + n, ".repeat(2000));
+    assert_eq!(at(&text).items.len(), 1);
     let text = format!("{}us", "n + ".repeat(2000));
-    let c = complete(
-        &env(),
-        &text,
-        &Expected::Nothing,
-        text.chars().count(),
-        ParseOptions::default(),
-    );
-    assert_eq!(c.items.len(), 1);
+    assert!(at(&text).items.is_empty());
 }
 
 /// F12 3.12: a lambda checked more than once, as a `const` lambda is at
