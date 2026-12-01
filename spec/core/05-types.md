@@ -1851,8 +1851,8 @@ fixes both numbers, and a host cannot change them.
 4. Without a type checker the count is not tested: the static rules (22) have
    no Merge.
 5. The flat forms of `01-language.md` 13.1 have a limit of their own, which
-   the parser applies: a chain has at most 256 links (`01-language.md`
-   13.3).
+   the parse applies: a chain of the tree has at most 256 links
+   (`01-language.md` 13.3).
 
 ## 21. Worked examples
 

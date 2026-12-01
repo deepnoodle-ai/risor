@@ -548,7 +548,7 @@ one template, its name is `default`.
 |  | `space` | `the line has a space where the indentation has a tab` | The first code point that differs is a space, and the indentation has a tab there |
 |  | `default` | `the line does not start with the indentation of the closing delimiter` | Every other difference |
 | `nesting-exceeded` | `default` | `{token} opens a level past the limit of 100 levels of nesting` |  |
-|  | `chain` | `{token} makes this chain longer than the limit of 256 links` | 01-language.md 13.3 |
+|  | `chain` | `this chain has more than the limit of 256 links` | 01-language.md 13.3 |
 | `chained-comparison` | `default` | `comparisons do not chain: put one comparison in parentheses before {token}, or join the two with &&` | token is the second comparison operator (01-language.md 3.4 rule 13) |
 | `bad-type-text` | `value` | `{token} is a value, not a type; compare with == to test a value` | Where a type is expected: a number, true, false or - |
 |  | `number-word` | `number is not a type; write int or float` | Where a type is expected: the word number |

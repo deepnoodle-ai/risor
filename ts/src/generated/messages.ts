@@ -411,7 +411,7 @@ export const CATALOG: CatalogEntry[] = [
     },
     "templates": {
       "default": "{token} opens a level past the limit of 100 levels of nesting",
-      "chain": "{token} makes this chain longer than the limit of 256 links"
+      "chain": "this chain has more than the limit of 256 links"
     }
   },
   {

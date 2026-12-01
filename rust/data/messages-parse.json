@@ -1171,7 +1171,7 @@
     },
     "templates": {
       "default": "{token} opens a level past the limit of 100 levels of nesting",
-      "chain": "{token} makes this chain longer than the limit of 256 links"
+      "chain": "this chain has more than the limit of 256 links"
     },
     "cases": [
       {
@@ -1184,11 +1184,11 @@
               "code": "nesting-exceeded",
               "span": [
                 1,
-                1027,
                 1,
-                1028
+                1,
+                1030
               ],
-              "message": "+ makes this chain longer than the limit of 256 links"
+              "message": "this chain has more than the limit of 256 links"
             }
           ]
         }
