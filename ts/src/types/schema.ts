@@ -9,7 +9,7 @@
 // gets a reference, whose definition is set when the mapping ends.
 
 import {
-  ANY, BOOL, FLOAT, INT, NEVER, NULL, STRING, SIZE_LIMIT, TypeAcc, fits, isAny, isNever, join, lit, listOf, nonnull, record, typeSize,
+  ANY, BOOL, FLOAT, INT, NEVER, NULL, STRING, SIZE_LIMIT, TypeAcc, fits, isAny, isNever, join, lit, listOf, nonnull, record, typeSize, withFillJoins,
   mapAlt, variantsOf, variantsOver, withoutMap, IncompleteRef, PairLimit, kindsOf, mergeKinds, newRef, refType, withoutRefs, unfold,
 } from "./type.ts";
 import { compareText } from "../value/value.ts";
@@ -604,7 +604,8 @@ function percentDecode(s: string): string {
  */
 export function typeOfSchema(schema: unknown, options: Iterable<SchemaOption> = [], rootName = "Root"): Type {
   try {
-    return new Mapper(schema, new Set(options), rootName).run();
+    // f01 4.4 item 3: the Joins of a mapping keep fills apart; a program's keep none (R430).
+    return withFillJoins(() => new Mapper(schema, new Set(options), rootName).run());
   } catch (e) {
     // f17 12.4 item 4: a rule that looks into a reference of the schema while it is mapped.
     if (e instanceof IncompleteRef) fail("a rule looks into a recursive type while the schema is mapped");

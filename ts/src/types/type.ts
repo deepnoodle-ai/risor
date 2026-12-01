@@ -610,34 +610,83 @@ function recHasDesc(r: Rec): boolean {
   }
 }
 
-/** A key in both records of a Join; a fill is kept apart (f01 4.4 item 3). */
+/**
+ * Whether a Join keeps fills apart (f01 4.4 item 3, R430): only the Joins made
+ * while a schema is mapped do, where the host fills by the mapped record. A
+ * Join of the types of two expressions of a program takes each field as its
+ * type, Join(base, fill), and keeps no fill: a key that one record lacks is
+ * optional. False but while withFillJoins runs.
+ */
+let keepFills = false;
+
+/** Run f, the mapping of a schema, with Joins that keep fills apart (f01 4.4 item 3). */
+export function withFillJoins<T>(f: () => T): T {
+  const was = keepFills;
+  keepFills = true;
+  try {
+    return f();
+  } finally {
+    keepFills = was;
+  }
+}
+
+/** Run f with the Joins of a program, which keep no fill: the flat of a union, made while a schema is mapped too. */
+function withProgramJoins<T>(f: () => T): T {
+  if (!keepFills) return f();
+  keepFills = false;
+  try {
+    return f();
+  } finally {
+    keepFills = true;
+  }
+}
+
+/** A key in both records of a Join; while a schema is mapped, a fill is kept apart (f01 4.4 item 3). */
 function joinField(fa: Field, fb: Field): Field {
   const type = join(fa.type, fb.type);
-  if (fa.fill === undefined && fb.fill === undefined) return { type, optional: fa.optional || fb.optional };
+  if (!keepFills || (fa.fill === undefined && fb.fill === undefined)) return { type, optional: fa.optional || fb.optional };
   const fill = fa.fill === undefined ? fb.fill! : fb.fill === undefined ? fa.fill : join(fa.fill, fb.fill);
   return { type, optional: false, base: join(fa.base ?? fa.type, fb.base ?? fb.type), fill };
 }
 
-/** A key in one record of a Join only: its base joined with the other's rest; it keeps its fill. */
+/**
+ * A key in one record of a Join only: its type joined with the other's rest,
+ * optional. While a schema is mapped, its base is joined and it keeps its fill.
+ */
 function oneSide(f: Field, rest: Type): Field {
   const type = isNever(rest) ? f.type : join(f.type, rest);
-  if (f.fill === undefined) return { type, optional: true };
+  if (!keepFills || f.fill === undefined) return { type, optional: true };
   return { type, optional: false, base: isNever(rest) ? f.base! : join(f.base!, rest), fill: f.fill };
 }
 
 // ---- Records of a chain of Joins (05 20.7) ------------------------------------------
 
-/** A field that a Join with a record lacking its key, of rest never, gives back unchanged (oneSide). */
+/**
+ * A field that a Join with a record lacking its key, of rest never, gives back
+ * unchanged (oneSide): optional with no fill; while a schema is mapped, a
+ * field that carries a fill too (f01 4.4 item 3).
+ */
 function settled(f: Field): boolean {
-  return f.desc === undefined && (f.fill === undefined ? f.optional : !f.optional);
+  return f.desc === undefined && (f.fill === undefined ? f.optional : keepFills && !f.optional);
+}
+
+/** A field that only the Joins of a mapping give back unchanged: it carries a fill (settled while keepFills). */
+function filledSettled(f: Field): boolean {
+  return f.desc === undefined && f.fill !== undefined && !f.optional;
 }
 
 /** Counts kept for each field of a line, summed over a range at once. */
 interface Measure {
   /** The field's part of the size of its record (recSize): its key's text and its type. */
   size: number;
-  /** 1 when the field is not settled. */
+  /**
+   * 1 when the field is not settled by the Joins of a program. A line outlives
+   * the mode it was made in, so its counts hold for both modes: a mapping's
+   * Joins settle the fields `filled` counts as well (f01 4.4 item 3).
+   */
   open: number;
+  /** 1 when the field is settled by the Joins of a mapping only (filledSettled). */
+  filled: number;
   /** 1 when the field is not optional (Falsy reads it). */
   required: number;
   /** 1 when the field's type has a reference at some depth (recHasRef). */
@@ -664,7 +713,8 @@ class Sums {
 }
 
 function measure(k: string, f: Field): Measure {
-  return { size: textSize(k) + typeSize(f.type), open: settled(f) ? 0 : 1, required: f.optional ? 0 : 1, ref: hasRefDeep(f.type) ? 1 : 0 };
+  const program = f.desc === undefined && f.fill === undefined && f.optional;
+  return { size: textSize(k) + typeSize(f.type), open: program ? 0 : 1, filled: filledSettled(f) ? 1 : 0, required: f.optional ? 0 : 1, ref: hasRefDeep(f.type) ? 1 : 0 };
 }
 
 /**
@@ -686,6 +736,7 @@ class FieldLine {
   readonly index = new Map<string, number>();
   readonly size = new Sums();
   readonly open = new Sums();
+  readonly filled = new Sums();
   readonly required = new Sums();
   readonly ref = new Sums();
 
@@ -728,11 +779,13 @@ class FieldLine {
     if (front) {
       this.size.pushFront(m.size);
       this.open.pushFront(m.open);
+      this.filled.pushFront(m.filled);
       this.required.pushFront(m.required);
       this.ref.pushFront(m.ref);
     } else {
       this.size.pushBack(m.size);
       this.open.pushBack(m.open);
+      this.filled.pushBack(m.filled);
       this.required.pushBack(m.required);
       this.ref.pushBack(m.ref);
     }
@@ -809,13 +862,16 @@ class FieldView implements ReadonlyMap<string, Field> {
 /** Records of at least this many fields are kept in a line when a Join extends them. */
 const LINE_MIN = 32;
 
-/** A count of the fields of r: from the line of a view at once, else one by one. */
-function fieldCount(r: Rec, s: (line: FieldLine) => Sums, test: (f: Field) => boolean): number {
-  if (r.fields instanceof FieldView) return r.fields.count(s(r.fields.line));
+/** The fields of r that are not settled in the mode in force (settled): from the line's counts at once, else one by one. */
+function openCount(r: Rec): number {
+  if (r.fields instanceof FieldView) {
+    const v = r.fields;
+    return v.count(v.line.open) - (keepFills ? v.count(v.line.filled) : 0);
+  }
   let n = 0;
   for (const f of r.fields.values()) {
     tick();
-    if (test(f)) n++;
+    if (!settled(f)) n++;
   }
   return n;
 }
@@ -855,7 +911,7 @@ function joinRecAfter(a: Rec, b: Rec): Rec | null {
     if (join(fa.type, fb.type) !== fa.type) return null;
     if (!settled(fa)) sharedOpen++;
   }
-  if (fieldCount(a, (l) => l.open, (f) => !settled(f)) !== sharedOpen) return null;
+  if (openCount(a) !== sharedOpen) return null;
   const rest = join(a.rest, b.rest);
   let fields: FieldView;
   if (add.length === 0) fields = av ?? FieldView.of(a.fields);
@@ -888,7 +944,7 @@ function joinRecBefore(a: Rec, b: Rec): Rec | null {
     // A line holds a key once: b's line must not hold it at all.
     if (bv !== null ? bv.line.index.has(k) : b.fields.has(k)) return null;
   }
-  if (fieldCount(b, (l) => l.open, (f) => !settled(f)) !== 0) return null;
+  if (openCount(b) !== 0) return null;
   const add: [string, Field][] = [];
   for (const [k, fa] of a.fields) {
     tick();
@@ -1234,7 +1290,8 @@ export function join(a: Type, b: Type): Type {
   if (hasRefDeep(a) || hasRefDeep(b)) return compute((c) => joinG(c, a, b));
   // A type is held with shared parts: the Join of two is kept, so joining
   // two records that share parts does no work twice (05 20.7: no work grows with the expansion of a type).
-  if ((a.list || a.map) && (b.list || b.map)) {
+  // The Joins of a mapping keep fills, so they are not kept with a program's.
+  if ((a.list || a.map) && (b.list || b.map) && !keepFills) {
     let m = joinMemo.get(a);
     const hit = m?.get(b);
     if (hit !== undefined) return hit;
@@ -1368,7 +1425,7 @@ function* joinRecG(c: Comp, a: Rec, b: Rec): G<Rec> {
     const fb = b.fields.get(k);
     if (fa !== undefined && fb !== undefined) {
       const type = (yield joinG(c, fa.type, fb.type)) as Type;
-      if (fa.fill === undefined && fb.fill === undefined) fields.set(k, { type, optional: fa.optional || fb.optional });
+      if (!keepFills || (fa.fill === undefined && fb.fill === undefined)) fields.set(k, { type, optional: fa.optional || fb.optional });
       else {
         const fill = fa.fill === undefined ? fb.fill! : fb.fill === undefined ? fa.fill : ((yield joinG(c, fa.fill, fb.fill)) as Type);
         const base = (yield joinG(c, fa.base ?? fa.type, fb.base ?? fb.type)) as Type;
@@ -1378,7 +1435,7 @@ function* joinRecG(c: Comp, a: Rec, b: Rec): G<Rec> {
       const f = (fa ?? fb)!;
       const rest = fa !== undefined ? b.rest : a.rest;
       const type = isNever(rest) ? f.type : ((yield joinG(c, f.type, rest)) as Type);
-      if (f.fill === undefined) fields.set(k, { type, optional: true });
+      if (!keepFills || f.fill === undefined) fields.set(k, { type, optional: true });
       else fields.set(k, { type, optional: false, base: isNever(rest) ? f.base! : ((yield joinG(c, f.base!, rest)) as Type), fill: f.fill });
     }
   }
@@ -3263,12 +3320,15 @@ const flatMemo = new WeakMap<Union, Rec>();
 /**
  * flat(U) (f05 2.3): the Join of the variants folded from the left, each Join
  * of the fold one computation (f17 12.5 items 1 and 9). It is made once, when
- * the union is, and is a part of the type from then on.
+ * the union is, and is a part of the type from then on. Its Joins are a
+ * program's, which keep no fill, even for a union made while a schema is
+ * mapped: the host fills a value by its variant (f05 8.2 item 4), so a key
+ * that another variant fills may be absent from it (f01 4.4 item 3).
  */
 function flatOf(u: Union): Rec {
   let f = flatMemo.get(u);
   if (f === undefined) {
-    f = joinRecs(u.variants);
+    f = withProgramJoins(() => joinRecs(u.variants));
     flatMemo.set(u, f);
   }
   return f;
@@ -3282,7 +3342,8 @@ function flatOf(u: Union): Rec {
  * count the pairs of each apart (f17 12.5 item 7, R417).
  */
 function joinRecs(recs: readonly Rec[]): Rec {
-  if (recs.length > 2 && recs.every((r) => !recHasRef(r) && noFill(r))) return joinRecsFold(recs);
+  // The fold reads each field's type and flag only, as the Joins of a program do (f01 4.4 item 3).
+  if (recs.length > 2 && recs.every((r) => !recHasRef(r) && (!keepFills || noFill(r)))) return joinRecsFold(recs);
   return recs.reduce((x, y) => {
     tick();
     return recHasRef(x) || recHasRef(y) ? compute((c) => joinRecG(c, x, y)) : joinRec(x, y);
@@ -3608,8 +3669,8 @@ function simpleRoot(u: Union): Taken | null {
       tick();
       const f = vs[i].fields.get(k);
       if (f === undefined) continue;
-      // A fill at any depth is left to the plain rule: Equal does not see it, and a Join of the group's first
-      // type in place of its members would lose another member's fill, and with it a field's flag (f01 4.4).
+      // A fill at any depth is left to the plain rule. Equal does not see it, and the group's first type would
+      // stand with its own fills where the fold's Joins, a program's, keep none (f01 4.4 item 3).
       if (hasDesc(f.type) || hasClosable(f.type) || hasFill(f.type)) return null;
       const h = mix(typeHash(f.type), f.optional ? 1 : 0);
       const same = byHash.get(h);
