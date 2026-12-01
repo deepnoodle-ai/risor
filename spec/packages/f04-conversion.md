@@ -270,8 +270,11 @@ These rows join the table of `01-language.md` 13.1.
    100th `[` is `nesting-exceeded`.
 4. The left operand of `as` or `is` is not inside its level, as for every
    binary operator. So `x as any as any` is flat, and the rule of
-   `01-language.md` 13.2 item 6 holds for it: a chain of 10,000 `as` parses,
-   is checked and runs, and its length costs an implementation no stack.
+   `01-language.md` 13.2 item 6 holds for it: its length costs an
+   implementation no stack. Each `as` and each `is` is a link of the chain
+   of its `Rel` (`01-language.md` 13.3), so `x as any as any ...` may hold
+   256 of them, and the `as` or `is` that is link 257 is
+   `nesting-exceeded`.
 
 ## 3. Named types
 

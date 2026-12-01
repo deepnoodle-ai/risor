@@ -1850,11 +1850,9 @@ fixes both numbers, and a host cannot change them.
    type (7.4).
 4. Without a type checker the count is not tested: the static rules (22) have
    no Merge.
-5. The flat forms of `01-language.md` 13.1 have no limit of length here. A
-   sum, a chain of calls, a `? :` chain and an `if` with many `else if`
-   parts are bounded by the size of the source text (`01-language.md` 2.1),
-   and the work of the check on them is to be in proportion to it
-   (`15-build-rulings.md` R428).
+5. The flat forms of `01-language.md` 13.1 have a limit of their own, which
+   the parser applies: a chain has at most 256 links (`01-language.md`
+   13.3).
 
 ## 21. Worked examples
 

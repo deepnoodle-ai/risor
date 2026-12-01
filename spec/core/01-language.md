@@ -1316,9 +1316,10 @@ Nothing else opens a level. In particular these do not:
 5. The **nesting depth** of an expression is the number of levels open at its
    first token. `02-evaluation.md` uses it for the depth limit.
 6. What does not open a level must not cost an implementation stack. A sum of
-   10,000 terms, a chain of 10,000 calls, a `? :` with 10,000 `else`
-   branches, an `if` with 10,000 `else if` parts and a block of 10,000 `const`
-   lines each parse, and each runs within the limits of `02-evaluation.md`.
+   257 terms, a chain of 256 calls, a `? :` with 256 `else` branches and an
+   `if` with 256 `else if` parts, which are the longest that 13.3 allows, and
+   a block of 10,000 `const` lines each parse, and each runs within the
+   limits of `02-evaluation.md`.
    This binds every part of an implementation that reads a program: the
    parser, the static rules, the checker, the evaluator, analysis, the
    formatter, completion and hover. None of them overflows its stack because
@@ -1339,6 +1340,49 @@ Nothing else opens a level. In particular these do not:
 | `if (a) { 1 } else if (b) { 2 } else { x }` | 1: the braces of the last branch |
 | `match x { 1 => 2 }` | 1: the word `match` |
 | `match y { _ => x }` | 1: the `{` of the arms. The level of `match` has closed. So after 99 `(`, the subject `y` is inside level 100, and the `{` opens level 100 |
+
+### 13.3 Chains
+
+The forms that 13.1 leaves flat have a limit of length. A **chain** is one of
+the runs below, and each thing counted is a **link**.
+
+| Chain | A link | The token of a link |
+| --- | --- | --- |
+| The operators of one `Coal`, `Or`, `And`, `Equal`, `Rel`, `Add` or `Mul` (3.1): the operators that one use of the production joins its operands with. `a + b * c - d` has an `Add` of two links and a `Mul` of one | Each operator | The operator: `not in` from `not` to the end of `in` |
+| The steps of one `Chain` (3.1) | Each `.name`, `?.name`, `[e]` and `?.[e]`, with its arguments when it is a method call: `x.f(1)[0]` has two links | The `.`, `?.`, `[` or `?.[` |
+| A run of `? :`: a conditional, the conditional that is its `else` operand with no bracket between, and so on | Each `? :` | Its `?` |
+| The `else if` parts of one `If` (3.1) | Each `else if` | The `else` |
+
+1. **A chain has at most 256 links.** The token of link 257 is
+   `nesting-exceeded`, template `chain`, of phase `parse`. Its span is that
+   token.
+2. Parsing ends at that token, as in 13.2 item 3, and items 4 and 5 of 13.2
+   hold: the number is fixed.
+3. Each chain is counted alone. An operand, an argument, an index and a
+   branch start chains of their own, and the chains of the seven productions
+   of operators are counted apart: `a * b + c` has two chains of one link.
+   So a sum may have 257 terms, an `if` may have 257 tests and 258 branches,
+   and a run of `? :` may have 257 results.
+4. These have no limit of count: the `const` lines of a program, a block or
+   a branch; the items of a list; the entries of a map; the arguments of a
+   call; the parameters of a lambda; the arms of a `match` and the literals
+   of an arm; the parts of a template. They are lists, not chains, and a
+   list of data may be long. The size of a source text bounds them (2.1).
+5. A production that a package adds to, or a chain that it adds, is counted
+   the same way, and the package says so.
+6. The limit is there for cost. Work that grows as the square of the length
+   of a chain has been found in each part of an implementation that reads
+   one; with the limit, such work is at most 256 times the length of the
+   source (`15-build-rulings.md` R429).
+
+| Text | Result |
+| --- | --- |
+| `1 + 1 + ... + 1`, 257 terms | Parses: 256 links |
+| `1 + 1 + ... + 1`, 258 terms | `nesting-exceeded` at the 257th `+` |
+| `1 + (1 + 1 + ... )`, 257 terms in each sum | Parses: two chains |
+| `x.a.a ... .a`, 257 steps | `nesting-exceeded` at the 257th `.` |
+| `c ? 1 : c ? 1 : ... : 1`, 257 `?` | `nesting-exceeded` at the 257th `?` |
+| An `if` with 257 `else if` parts | `nesting-exceeded` at the 257th `else` that an `if` follows |
 
 ## 14. Diagnostics of the language
 
@@ -1378,7 +1422,7 @@ Core has 16 `parse` codes: the 15 general codes and `reserved-word`.
 | `line-continuation` | A `\` directly before a line end in a template (2.8) | The `\` |
 | `bad-number` | A number token that does not match `Number` (2.5) | The number token |
 | `literal-range` | A number literal that is not in range (2.5) | The number token |
-| `nesting-exceeded` | A token would open level 101 (13.2) | That token: `not in` from `not` to the end of `in`, a `${` its two code points |
+| `nesting-exceeded` | A token would open level 101 (13.2), or is link 257 of a chain (13.3) | That token: `not in` from `not` to the end of `in`, a `${` its two code points |
 | `chained-comparison` | A comparison is an operand of a comparison operator without parentheses (3.4 rule 13) | The second comparison operator |
 | `text-block-open` | Not reported in Core | |
 | `text-block-close` | Not reported in Core | |

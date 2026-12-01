@@ -186,9 +186,10 @@ This row joins the table of `01-language.md` 13.1.
    at the top of a program, and the `[` of the 101st is `nesting-exceeded`.
 5. A chain of projections, each ended by a method call, is flat by item 3:
    `xs[*].map(x => x)[*].map(x => x)` holds one level at each star, and none
-   at its end. So the rule of `01-language.md` 13.2 item 6 holds for it: a
-   chain of 10,000 such links parses, is checked and runs, and its length
-   costs an implementation no stack.
+   at its end. So the rule of `01-language.md` 13.2 item 6 holds for it: its
+   length costs an implementation no stack. A star is a step of its `Chain`
+   and one link (`01-language.md` 13.3): the `[` or `?.[` of a star that is
+   link 257 is `nesting-exceeded`.
 
 | Text | Levels open at `x` |
 | --- | --- |
