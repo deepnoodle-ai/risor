@@ -1751,7 +1751,8 @@
     "phase": "check",
     "since": "3.0",
     "params": {
-      "name": "word"
+      "name": "word",
+      "limit": "number"
     },
     "templates": {
       "nesting": "checking this use of {name} passes 100 levels of expanded nesting",
@@ -1761,8 +1762,9 @@
       "size": "the type here has more than 100000 parts",
       "deadline": "the check passed its deadline",
       "cancelled": "the host cancelled the check",
-      "merges": "this map literal has more than 32 spreads and computed keys",
-      "variants": "the union here has more than 256 variants"
+      "merges": "this map literal has more than {limit} spreads and computed keys",
+      "variants": "the union here has more than {limit} variants",
+      "chain": "this chain has more than {limit} links"
     },
     "when": {
       "nesting": "05-types.md 20.2",
@@ -1772,8 +1774,9 @@
       "size": "05-types.md 20.7; a program type (F4 6.1)",
       "deadline": "05-types.md 20.8: the check passed the check deadline of its environment. The diagnostic has no span, and no case holds it",
       "cancelled": "05-types.md 20.8: the host cancelled the check. The diagnostic has no span, and no case holds it",
-      "merges": "05-types.md 20.9: a map literal with more than 32 entries that are a spread or a computed key",
-      "variants": "Package F5 2.6: a union of more than 256 variants in a program type (F4 6.1). Its cases are in suite/unions/unions-variants.json"
+      "merges": "05-types.md 20.9: a map literal with more entries that are a spread or a computed key than the environment's limit, 32 by default",
+      "variants": "Package F5 2.6: a union of more variants than the environment's limit, 256 by default, in a program type (F4 6.1). Its cases are in suite/unions/unions-variants.json",
+      "chain": "05-types.md 20.9: a chain with more links than a lower limit the host set (03-host.md 3.6.1). Past 256 the parse refuses the text instead. Its cases are in suite/core-check/check-host-caps.json"
     },
     "cases": [
       {

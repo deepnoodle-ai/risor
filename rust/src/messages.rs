@@ -340,7 +340,8 @@ mod tests {
     /// 89 templates, and 113 codes in all. `05-types.md` 20.8 adds the
     /// templates `deadline` and `cancelled` of `check-limit`, 20.9 and F5
     /// 2.6 the templates `merges` and `variants`, and `01-language.md` 13.3
-    /// the template `chain` of `nesting-exceeded`.
+    /// the template `chain` of `nesting-exceeded`; `03-host.md` 3.6.1 the
+    /// template `chain` of `check-limit`, for a host's lower chain length.
     #[test]
     fn the_feedback_catalog_adds_two_parse_codes_and_nine_templates() {
         let c = catalog();
@@ -349,7 +350,7 @@ mod tests {
             (es.len(), es.iter().map(|e| e.templates.len()).sum())
         };
         assert_eq!(of("parse"), (62, 104));
-        assert_eq!(of("check"), (33, 97));
+        assert_eq!(of("check"), (33, 98));
         assert_eq!(
             c.entries
                 .iter()
@@ -367,7 +368,7 @@ mod tests {
     }
 
     #[test]
-    fn the_check_catalog_has_33_codes_and_97_templates() {
+    fn the_check_catalog_has_33_codes_and_98_templates() {
         let count = |text: &str| {
             let d = json::parse(text).expect("valid JSON");
             let es = d.as_arr().unwrap_or_default().to_vec();
@@ -381,7 +382,7 @@ mod tests {
                 .sum();
             (es.len(), t)
         };
-        assert_eq!(count(CHECK_SOURCE), (30, 77));
+        assert_eq!(count(CHECK_SOURCE), (30, 78));
         assert_eq!(count(PARSE_SOURCE), (60, 100));
         assert_eq!(count(ENTRY_POINTS_SOURCE), (2, 5));
         assert_eq!(count(RECURSION_SOURCE), (6, 10));
@@ -391,8 +392,9 @@ mod tests {
         // F19 adds five templates (`f19-author-feedback.md` 7 item 1);
         // F16 slice D2 adds `bad-export` with four (`f16-entry-points.md` 12.9);
         // the check deadline adds two of `check-limit` (`05-types.md` 20.8),
-        // and the counts two more (20.9, F5 2.6).
-        assert_eq!(check.iter().map(|e| e.templates.len()).sum::<usize>(), 97);
+        // the counts two more (20.9, F5 2.6), and a host's lower chain
+        // length one (`03-host.md` 3.6.1).
+        assert_eq!(check.iter().map(|e| e.templates.len()).sum::<usize>(), 98);
         assert_eq!(
             build("circular-type", "direct", &[("name", "Loop".into())]),
             "Loop refers to itself outside any list, map or record"

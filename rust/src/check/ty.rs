@@ -98,14 +98,60 @@ pub const VARIANT_LIMIT: usize = 256;
 /// The message of `bad-type` for a union over [`VARIANT_LIMIT`].
 pub const VARIANTS_MESSAGE: &str = "a union in the type has more than 256 variants";
 
+/// The entries of one map literal that are a spread or a computed key at
+/// most (`05-types.md` 20.9).
+pub const MERGE_LIMIT: usize = 32;
+
+thread_local! {
+    /// The limits of variants and of merges a check holds the program to:
+    /// the host's (`03-host.md` 3.6.1 item 7) while a check runs, the
+    /// defaults otherwise, so a compile without a check, completion and
+    /// hover read the defaults (`05-types.md` 20.9 items 4 and 6).
+    static CAPS: std::cell::Cell<(usize, usize)> =
+        const { std::cell::Cell::new((VARIANT_LIMIT, MERGE_LIMIT)) };
+}
+
+/// Holds the program's limits of variants and merges for as long as it
+/// lives (`caps`).
+pub struct Caps((usize, usize));
+
+impl Drop for Caps {
+    fn drop(&mut self) {
+        CAPS.with(|c| c.set(self.0));
+    }
+}
+
+/// Hold the program to `variants` variants in a union and `merges` merges
+/// in a map literal until the guard drops.
+pub fn caps(variants: usize, merges: usize) -> Caps {
+    Caps(CAPS.with(|c| c.replace((variants, merges))))
+}
+
+/// The variants of one union a program type, or the Unite of two facts,
+/// may have (F5 2.6 items 3 and 5).
+pub fn variant_cap() -> usize {
+    CAPS.with(|c| c.get().0)
+}
+
+/// The merges one map literal may have (`05-types.md` 20.9).
+pub fn merge_cap() -> usize {
+    CAPS.with(|c| c.get().1)
+}
+
 /// Whether a union in the type, at any depth, has more than 256 variants
-/// (F5 2.6 items 3 and 4). Each union is counted alone. A reference is not
+/// (F5 2.6 items 3 and 4): the limit of declared type text and schemas.
+pub fn too_many_variants(t: &Ty) -> bool {
+    too_many_variants_over(t, VARIANT_LIMIT)
+}
+
+/// Whether a union in the type, at any depth, has more than `limit`
+/// variants (F5 2.6 items 3 and 4). Each union is counted alone. A reference is not
 /// followed: its definition is a type of its own, tested where it is
 /// declared. A list or a record shared at many places in the type is looked
 /// at once, so the work is in the parts of the type as held, not as
 /// written out. Past the check deadline (20.8 item 3) it says no; the check
 /// then ends, and nothing reads it.
-pub fn too_many_variants(t: &Ty) -> bool {
+pub fn too_many_variants_over(t: &Ty, limit: usize) -> bool {
     let mut seen: std::collections::HashSet<usize> = Default::default();
     let mut stack: Vec<&Ty> = vec![t];
     let mut recs: Vec<&Rec> = Vec::new();
@@ -142,7 +188,7 @@ pub fn too_many_variants(t: &Ty) -> bool {
         }
         match (&t.variants, &t.map) {
             (Some(vs), _) => {
-                if vs.len() > VARIANT_LIMIT {
+                if vs.len() > limit {
                     return true;
                 }
                 for v in vs.iter() {
@@ -1413,9 +1459,9 @@ fn unite_steps(a: &Ty, b: &Ty, w: &pairs::Watch) -> Option<Ty> {
     // alternative; the flat is F5 2.3's, each Join of its fold a
     // computation of its own.
     if vs.len() >= 2 {
-        // F5 5.4 item 4: a union of more than 256 variants gives no fact,
-        // as a Unite past its bound does.
-        if vs.len() > VARIANT_LIMIT {
+        // F5 5.4 item 4: a union of more variants than the program's
+        // limit (2.6 item 5) gives no fact, as a Unite past its bound does.
+        if vs.len() > variant_cap() {
             let refs: Vec<&Rec> = vs.iter().map(|v| &**v).collect();
             if find_tag(&refs).is_some() {
                 return None;
@@ -1762,7 +1808,7 @@ fn unite_onto(a: &Ty, b: &Ty, j: &Ty) -> Option<Ty> {
     })?;
     // One more variant may pass the limit of variants (F5 5.4 item 4): the
     // whole rule decides.
-    if vs.len() >= VARIANT_LIMIT || !simple_rec(r) {
+    if vs.len() >= variant_cap() || !simple_rec(r) {
         return None;
     }
     let f = r.fields.get(&tag)?;

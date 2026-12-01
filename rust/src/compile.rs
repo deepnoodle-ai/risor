@@ -1044,8 +1044,14 @@ impl Resolver<'_> {
             self.diag("check-limit", pt.span, "depth", &[]);
             return None;
         }
-        if crate::check::ty::too_many_variants(&t) {
-            self.diag("check-limit", pt.span, "variants", &[]);
+        let cap = crate::check::ty::variant_cap();
+        if crate::check::ty::too_many_variants_over(&t, cap) {
+            self.diag(
+                "check-limit",
+                pt.span,
+                "variants",
+                &[("limit", cap.to_string())],
+            );
             return None;
         }
         if t.too_big() {
@@ -1281,16 +1287,22 @@ impl Resolver<'_> {
                         .unwrap_or_default();
                     // F4 3.5: depth (step 5) before size (step 6); F5 2.6
                     // item 4: the count of variants between them.
+                    let cap = crate::check::ty::variant_cap();
                     let template = if top.depth() > 64 {
                         "depth"
-                    } else if crate::check::ty::too_many_variants(&top) {
+                    } else if crate::check::ty::too_many_variants_over(&top, cap) {
                         "variants"
                     } else if top.too_big() {
                         "size"
                     } else {
                         continue;
                     };
-                    self.diag("check-limit", types[i].ty.span, template, &[]);
+                    self.diag(
+                        "check-limit",
+                        types[i].ty.span,
+                        template,
+                        &[("limit", cap.to_string())],
+                    );
                     text_bad = true;
                 }
             }

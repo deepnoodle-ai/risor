@@ -108,7 +108,7 @@ fn the_text_of_the_chapter_example() {
         .unwrap();
     assert_eq!(
         env.description_text(),
-        r#"{"functions":{"rate":"(code: string) => float !"},"limits":{"allocation":1000000,"depth":200,"steps":1000000},"opaque":{},"reject":["constant-condition"],"removed":[],"variables":{"order":"{a: string, ...}"},"version":"3.0"}"#
+        r#"{"functions":{"rate":"(code: string) => float !"},"limits":{"allocation":1000000,"chain":256,"depth":200,"merges":32,"steps":1000000,"variants":256},"opaque":{},"reject":["constant-condition"],"removed":[],"variables":{"order":"{a: string, ...}"},"version":"3.0"}"#
     );
 }
 
@@ -121,17 +121,29 @@ fn limits_that_are_off_are_null() {
             depth: 7,
             deadline: Some(std::time::Duration::from_secs(1)),
             check_deadline: Some(std::time::Duration::from_secs(1)),
+            chain: 9,
+            variants: 5,
+            merges: 0,
         })
         .build()
         .unwrap();
     let d = env.description();
     assert_eq!(
         json::to_text(d.get("limits").unwrap()),
-        r#"{"allocation":null,"depth":7,"steps":null}"#
+        r#"{"allocation":null,"chain":9,"depth":7,"merges":0,"steps":null,"variants":5}"#
     );
     let e2 = Env::from_description(&env.description_text()).unwrap();
     assert_eq!(e2.data().limits.steps, None);
     assert_eq!(e2.data().limits.depth, 7);
+    // `03-host.md` 3.6.1: the three counts are read back.
+    assert_eq!(
+        (
+            e2.data().limits.chain,
+            e2.data().limits.variants,
+            e2.data().limits.merges
+        ),
+        (9, 5, 0)
+    );
     // Neither deadline is described (F1 5.1 item 2), so each takes its
     // default: the run's off, the check's one second (`05-types.md` 20.8).
     assert_eq!(e2.data().limits.deadline, None);
@@ -145,7 +157,7 @@ fn limits_that_are_off_are_null() {
 fn a_description_holds_a_type_of_depth_64() {
     let deep = format!("int{}", "[]".repeat(64));
     let text = format!(
-        r#"{{"version":"3.0","variables":{{"v":"{deep}"}},"functions":{{}},"opaque":{{}},"removed":[],"reject":[],"limits":{{"steps":null,"allocation":null,"depth":200}}}}"#
+        r#"{{"version":"3.0","variables":{{"v":"{deep}"}},"functions":{{}},"opaque":{{}},"removed":[],"reject":[],"limits":{{"steps":null,"allocation":null,"depth":200,"chain":256,"variants":256,"merges":32}}}}"#
     );
     let env = Env::from_description(&text).unwrap();
     assert_eq!(check_text(&env, "v", None), format!("{deep} |  | "));
@@ -173,7 +185,7 @@ fn with(key: &str, value: &str) -> String {
         ("reject".into(), "[]".into()),
         (
             "limits".into(),
-            r#"{"steps":1,"allocation":1,"depth":1}"#.into(),
+            r#"{"steps":1,"allocation":1,"depth":1,"chain":256,"variants":256,"merges":32}"#.into(),
         ),
     ];
     for e in d.iter_mut() {
@@ -213,13 +225,21 @@ fn errors_of_a_description() {
     assert_eq!(declare_codes(&with("reject", r#"["nope"]"#)), ["bad-class"]);
     // `f01-host-types.md` 5.4 item 2: a negative or fractional limit is `bad-limit`.
     for l in [
-        r#"{"steps":-1,"allocation":1,"depth":1}"#,
-        r#"{"steps":1,"allocation":1.5,"depth":1}"#,
-        r#"{"steps":1,"allocation":1,"depth":0}"#,
-        r#"{"steps":1,"allocation":1,"depth":1001}"#,
-        r#"{"steps":1,"allocation":1,"depth":2.5}"#,
-        r#"{"steps":9007199254740992,"allocation":1,"depth":1}"#,
-        r#"{"steps":1,"allocation":9007199254740992,"depth":1}"#,
+        r#"{"steps":-1,"allocation":1,"depth":1,"chain":256,"variants":256,"merges":32}"#,
+        r#"{"steps":1,"allocation":1.5,"depth":1,"chain":256,"variants":256,"merges":32}"#,
+        r#"{"steps":1,"allocation":1,"depth":0,"chain":256,"variants":256,"merges":32}"#,
+        r#"{"steps":1,"allocation":1,"depth":1001,"chain":256,"variants":256,"merges":32}"#,
+        r#"{"steps":1,"allocation":1,"depth":2.5,"chain":256,"variants":256,"merges":32}"#,
+        r#"{"steps":9007199254740992,"allocation":1,"depth":1,"chain":256,"variants":256,"merges":32}"#,
+        r#"{"steps":1,"allocation":9007199254740992,"depth":1,"chain":256,"variants":256,"merges":32}"#,
+        // `03-host.md` 3.6.1: the three counts may be lowered, not raised.
+        r#"{"steps":1,"allocation":1,"depth":1,"chain":0,"variants":256,"merges":32}"#,
+        r#"{"steps":1,"allocation":1,"depth":1,"chain":257,"variants":256,"merges":32}"#,
+        r#"{"steps":1,"allocation":1,"depth":1,"chain":256,"variants":0,"merges":32}"#,
+        r#"{"steps":1,"allocation":1,"depth":1,"chain":256,"variants":257,"merges":32}"#,
+        r#"{"steps":1,"allocation":1,"depth":1,"chain":256,"variants":256,"merges":33}"#,
+        r#"{"steps":1,"allocation":1,"depth":1,"chain":256,"variants":256,"merges":-1}"#,
+        r#"{"steps":1,"allocation":1,"depth":1,"chain":1.5,"variants":256,"merges":32}"#,
     ] {
         assert_eq!(declare_codes(&with("limits", l)), ["bad-limit"], "{l}");
     }
@@ -238,9 +258,23 @@ fn errors_of_a_description() {
     }
     // A wrong JSON kind or a missing key is the binding's own error.
     for (k, v) in [
-        ("limits", r#"{"steps":"1","allocation":1,"depth":1}"#),
-        ("limits", r#"{"steps":1,"depth":1}"#),
-        ("limits", r#"{"steps":1,"allocation":1,"depth":null}"#),
+        (
+            "limits",
+            r#"{"steps":"1","allocation":1,"depth":1,"chain":256,"variants":256,"merges":32}"#,
+        ),
+        (
+            "limits",
+            r#"{"steps":1,"depth":1,"chain":256,"variants":256,"merges":32}"#,
+        ),
+        ("limits", r#"{"steps":1,"allocation":1,"depth":1}"#),
+        (
+            "limits",
+            r#"{"steps":1,"allocation":1,"depth":1,"chain":256,"variants":256,"merges":32,"x":1}"#,
+        ),
+        (
+            "limits",
+            r#"{"steps":1,"allocation":1,"depth":null,"chain":256,"variants":256,"merges":32}"#,
+        ),
         ("variables", r#"{"v":5}"#),
         ("reject", r#""dynamic""#),
         ("opaque", r#"{"Time":[]}"#),

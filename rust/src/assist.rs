@@ -259,7 +259,7 @@ enum NoRepair {
 /// from `lex_before`, and nothing else.
 fn repair(src: &Source, pre: &[Token], post: &[Token], at: usize) -> Result<Ast, NoRepair> {
     let a = repair_tree(src, pre, post, at).ok_or(NoRepair::Failed)?;
-    if crate::syntax::chains::too_long(&a, &[a.root]).is_some() {
+    if crate::syntax::chains::too_long(&a, &[a.root], crate::syntax::chains::MAX_LINKS).is_some() {
         return Err(NoRepair::Chain);
     }
     Ok(a)

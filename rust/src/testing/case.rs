@@ -43,6 +43,10 @@ pub struct Limits {
     pub steps: Option<u64>,
     pub allocation: Option<u64>,
     pub depth: Option<u64>,
+    /// The chain length, union variant and map merge limits (3.6.1).
+    pub chain: Option<u64>,
+    pub variants: Option<u64>,
+    pub merges: Option<u64>,
     /// The source limit of the parse (`03-host.md` 3.10.3), not a
     /// declaration of the environment.
     pub source: Option<u64>,
@@ -844,6 +848,18 @@ fn merge(header: &[(String, Json)], case: &[(String, Json)], dir: &Path, lax: bo
                 .map(|v| v as u64),
             depth: l
                 .get("depth")
+                .and_then(|v| v.as_integer())
+                .map(|v| v as u64),
+            chain: l
+                .get("chain")
+                .and_then(|v| v.as_integer())
+                .map(|v| v as u64),
+            variants: l
+                .get("variants")
+                .and_then(|v| v.as_integer())
+                .map(|v| v as u64),
+            merges: l
+                .get("merges")
                 .and_then(|v| v.as_integer())
                 .map(|v| v as u64),
             source: l
@@ -2209,9 +2225,10 @@ fn check_field(k: &str, v: &Json) -> V<()> {
                     "steps" | "allocation" if n >= 0.0 => {}
                     "depth" if (1.0..=400.0).contains(&n) => {}
                     "source" if (0.0..=1_048_576.0).contains(&n) => {}
-                    "steps" | "allocation" | "depth" | "source" => {
-                        return Err(format!("limits.{lk} is out of range"))
-                    }
+                    "chain" | "variants" if (1.0..=256.0).contains(&n) => {}
+                    "merges" if (0.0..=32.0).contains(&n) => {}
+                    "steps" | "allocation" | "depth" | "source" | "chain" | "variants"
+                    | "merges" => return Err(format!("limits.{lk} is out of range")),
                     _ => return Err(format!("limits has the field {lk:?}")),
                 }
             }

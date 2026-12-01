@@ -128,10 +128,17 @@ pub fn check_with_entries(
     // The unions a check narrows keep what their narrowings share for as
     // long as it runs (`ty::fold`).
     let _unions = ty::scope();
+    // `03-host.md` 3.6.1 item 7: the host's limits of variants and merges
+    // hold for this check alone.
+    let limits = &env.data().limits;
+    let _caps = ty::caps(limits.variants as usize, limits.merges as usize);
     let r = if clock::read() {
         None
     } else {
-        Some(check_timed(env, parsed, expected, entry_expected))
+        Some(
+            chain_over(env, parsed)
+                .unwrap_or_else(|| check_timed(env, parsed, expected, entry_expected)),
+        )
     };
     // 20.8 item 4: a stop that came while the result was made, or after the
     // last test, still fails the check.
@@ -139,6 +146,32 @@ pub fn check_with_entries(
         (None, Some(r)) => r,
         (why, _) => stopped(why.unwrap_or(clock::Stop::Deadline)),
     }
+}
+
+/// 20.9: a chain past the host's lower chain length is `check-limit`,
+/// template `chain`, at the node that is the link one past the limit,
+/// picked as `01-language.md` 13.3 item 2 picks. It is tested before any
+/// other rule of the check and is its only diagnostic: no site, no type.
+fn chain_over(env: &Env, parsed: &Expr) -> Option<Checked> {
+    let max = env.data().limits.chain;
+    if max >= crate::syntax::chains::MAX_LINKS {
+        // The parse has applied 256 (13.3).
+        return None;
+    }
+    let span = crate::syntax::chains::too_long(&parsed.ast, &[parsed.ast.root], max)?;
+    let msg = crate::messages::build("check-limit", "chain", &[("limit", max.to_string())]);
+    Some(Checked {
+        ty: None,
+        sites: Vec::new(),
+        diagnostics: vec![Diagnostic::at(
+            Phase::Check,
+            "check-limit",
+            &parsed.source,
+            span,
+            msg,
+        )],
+        entries: Vec::new(),
+    })
 }
 
 fn check_timed(
@@ -443,10 +476,6 @@ fn takes_any(t: &Ty) -> bool {
 
 /// 20.3: the code points of lambda text a program may check.
 const TEXT_LIMIT: u64 = 4_194_304;
-
-/// 20.9: the entries of one map literal that are a spread or a computed key
-/// at most.
-const MERGE_LIMIT: usize = 32;
 
 fn whole(v: f64) -> bool {
     crate::value::is_whole(v)
@@ -2054,7 +2083,8 @@ impl<'a> Checker<'a> {
     }
 
     fn map(&mut self, id: NodeId, entries: &'a [NodeId]) -> Ty {
-        // 20.9: at most 32 entries that are a spread or a computed key, as
+        // 20.9: at most 32 entries that are a spread or a computed key, or
+        // the host's lower limit, as
         // written, counted before any entry is checked. Over the count the
         // map has type `never` and nothing inside it is checked.
         let merges = entries
@@ -2070,9 +2100,10 @@ impl<'a> Checker<'a> {
                 )
             })
             .count();
-        if merges > MERGE_LIMIT {
+        let cap = ty::merge_cap();
+        if merges > cap {
             let s = self.span(id);
-            self.diag("check-limit", s, "merges", &[]);
+            self.diag("check-limit", s, "merges", &[("limit", cap.to_string())]);
             return Ty::never();
         }
         let mut rec = Rec {
