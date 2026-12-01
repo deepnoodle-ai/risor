@@ -18,7 +18,8 @@ export function answer(m: Request): Response {
   try {
     switch (m.op) {
       case "open":
-        engine.open(m.env, m.description);
+        // A client that sends no check deadline gets the default one.
+        engine.open(m.env, m.description, m.checkTimeoutMs);
         return { id: m.id, result: null };
       case "close":
         engine.close(m.env);

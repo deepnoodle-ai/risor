@@ -11,14 +11,17 @@
 // one interior mutability is its table's `OnceLock`, which they do not read.
 #![allow(clippy::mutable_key_type)]
 
+use crate::check::clock::tick;
 use crate::types::text::{self, Rest};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
+mod fields;
 mod lits;
 mod pairs;
 mod refs;
 
+pub use fields::Fields;
 pub use lits::Lits;
 
 pub use pairs::{fits_looking, passed, watch};
@@ -69,7 +72,7 @@ impl std::fmt::Debug for Doc {
 /// A record: fields and a rest (2.2). A rest of `never` makes it exact.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Rec {
-    pub fields: BTreeMap<String, Field>,
+    pub fields: Fields,
     pub rest: Ty,
     /// The mark *closable* of F1 (`f01-host-types.md` 4.1). Only the mapping
     /// of a schema under the option `closed` sets it, and Close drops it, so
@@ -87,8 +90,9 @@ pub struct Rec {
 /// The type size limit (`05-types.md` 20.7).
 pub const SIZE_LIMIT: u64 = 100_000;
 
-/// A record's size (`05-types.md` 20.7), its depth (2.5) and whether it is
-/// plain, each kept with it once asked for, so that a record shared at many
+/// A record's size (`05-types.md` 20.7), its depth (2.5), whether it is
+/// plain or scalar (`scalar_rec`) and its hash (`hash_of`), each kept with
+/// it once asked for, so that a record shared at many
 /// places in a type is looked at once. A clone starts empty, since a cloned
 /// record may then be changed; equality ignores it.
 #[derive(Default)]
@@ -96,6 +100,8 @@ pub struct Cache {
     size: std::sync::OnceLock<u64>,
     depth: std::sync::OnceLock<usize>,
     plain: std::sync::OnceLock<bool>,
+    hash: std::sync::OnceLock<u64>,
+    scalar: std::sync::OnceLock<bool>,
 }
 
 impl Clone for Cache {
@@ -119,17 +125,13 @@ impl std::fmt::Debug for Cache {
 }
 
 impl Rec {
-    /// The size of the record: 1, plus each field's type, plus the rest (a
-    /// rest of `never` counts 0). Saturates just above the limit.
+    /// The size of the record: 1, plus for each field the size of its key as
+    /// a string and the size of its type, plus the rest (a rest of `never`
+    /// counts 0). Saturates just above the limit. The fields keep their
+    /// sum, so this is constant work.
     pub fn size(&self) -> u64 {
         *self.cache.size.get_or_init(|| {
-            let mut n: u64 = 1;
-            for f in self.fields.values() {
-                n = n.saturating_add(f.ty.size());
-                if n > SIZE_LIMIT {
-                    return SIZE_LIMIT + 1;
-                }
-            }
+            let mut n: u64 = 1u64.saturating_add(self.fields.size());
             if !self.rest.is_never() {
                 n = n.saturating_add(self.rest.size());
             }
@@ -140,16 +142,10 @@ impl Rec {
     /// The depth of the record as a map alternative (2.5): one more than
     /// the deepest of its field types and its rest.
     pub fn depth(&self) -> usize {
-        *self.cache.depth.get_or_init(|| {
-            let inner = self
-                .fields
-                .values()
-                .map(|f| f.ty.depth())
-                .chain(std::iter::once(self.rest.depth()))
-                .max()
-                .unwrap_or(0);
-            1 + inner
-        })
+        *self
+            .cache
+            .depth
+            .get_or_init(|| 1 + self.fields.depth().max(self.rest.depth()))
     }
 
     /// Whether no reference stands anywhere in the record, definitions not
@@ -157,7 +153,7 @@ impl Rec {
     /// outcome depends on the two records alone (F17 12.5).
     pub fn plain(&self) -> bool {
         *self.cache.plain.get_or_init(|| {
-            self.fields.values().all(|f| f.ty.plain())
+            self.fields.plain()
                 && self.rest.plain()
                 && self.fills.values().all(|(b, f)| b.plain() && f.plain())
         })
@@ -165,9 +161,9 @@ impl Rec {
 }
 
 impl Rec {
-    pub fn new(fields: BTreeMap<String, Field>, rest: Ty) -> Rec {
+    pub fn new(fields: impl Into<Fields>, rest: Ty) -> Rec {
         Rec {
-            fields,
+            fields: fields.into(),
             rest,
             closable: false,
             cache: Cache::default(),
@@ -198,6 +194,86 @@ pub struct Ty {
     pub refs: BTreeSet<Ref>,
 }
 
+/// A hash of a type that equal types share: of the parts that equality
+/// reads, but descriptions and fills, which can only make two types that
+/// differ hash alike. A record keeps its hash, so a record shared at many
+/// places in a type is hashed once.
+pub fn hash_of(t: &Ty) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    hash_ty(t, &mut h);
+    std::hash::Hasher::finish(&h)
+}
+
+fn hash_ty(t: &Ty, h: &mut std::collections::hash_map::DefaultHasher) {
+    use std::hash::Hash;
+    (t.any, t.null, t.boolean, t.num.map(|n| n as u8)).hash(h);
+    match &t.str {
+        None => 0u8.hash(h),
+        Some(Strs::All) => 1u8.hash(h),
+        Some(Strs::Lits(l)) => {
+            (2u8, l.len()).hash(h);
+            for s in l.iter() {
+                if tick() {
+                    break;
+                }
+                s.hash(h);
+            }
+        }
+    }
+    match &t.list {
+        None => 0u8.hash(h),
+        Some(e) => {
+            1u8.hash(h);
+            hash_ty(e, h);
+        }
+    }
+    match &t.map {
+        None => 0u8.hash(h),
+        Some(r) => (1u8, r.hash_code()).hash(h),
+    }
+    match &t.variants {
+        None => 0u8.hash(h),
+        Some(vs) => {
+            (1u8, vs.len()).hash(h);
+            for v in vs.iter() {
+                if tick() {
+                    break;
+                }
+                v.hash_code().hash(h);
+            }
+        }
+    }
+    t.opaque.hash(h);
+    t.refs.hash(h);
+}
+
+impl Rec {
+    /// The hash of the record (`hash_of`).
+    /// A hash that a stopped check (`05-types.md` 20.8) cut short is not
+    /// kept: the record may outlive the check, in the environment.
+    pub fn hash_code(&self) -> u64 {
+        if let Some(h) = self.cache.hash.get() {
+            return *h;
+        }
+        use std::hash::Hash;
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        for (k, f) in &self.fields {
+            if tick() {
+                break;
+            }
+            (k, f.optional).hash(&mut h);
+            hash_ty(&f.ty, &mut h);
+        }
+        hash_ty(&self.rest, &mut h);
+        self.closable.hash(&mut h);
+        let h = std::hash::Hasher::finish(&h);
+        if !crate::check::clock::stopped() {
+            let _ = self.cache.hash.set(h);
+        }
+        h
+    }
+}
+
 /// The type of a key in a record: its field's type, else the rest (F4 6.2).
 pub fn key_ty(r: &Rec, k: &str) -> Ty {
     r.fields
@@ -213,8 +289,13 @@ pub fn find_tag(recs: &[&Rec]) -> Option<String> {
         return None;
     }
     'keys: for k in recs[0].fields.keys() {
-        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        let mut seen: std::collections::HashSet<&str> =
+            std::collections::HashSet::with_capacity(recs.len());
         for r in recs {
+            // `05-types.md` 20.8 item 3: a test in each loop over parts.
+            if tick() {
+                return None;
+            }
             let Some(f) = r.fields.get(k) else {
                 continue 'keys;
             };
@@ -252,8 +333,8 @@ enum UnionOf {
     None,
     /// The record, and the variants of a union (two or more) or none.
     Map(Arc<Rec>, Option<Vec<Arc<Rec>>>),
-    /// Two or more records that form no tagged union.
-    NoTag,
+    /// Two or more records that form no tagged union, given back.
+    NoTag(Vec<Arc<Rec>>),
 }
 
 /// The Join of two records or more, folded from the left, each Join a
@@ -261,19 +342,29 @@ enum UnionOf {
 fn flat_of(recs: &[Arc<Rec>]) -> Rec {
     let mut flat = join_rec(&recs[0], &recs[1]);
     for v in &recs[2..] {
+        if tick() {
+            break;
+        }
         flat = join_rec(&flat, v);
     }
     flat
 }
 
 fn union_of(recs: Vec<Arc<Rec>>) -> UnionOf {
+    union_within(recs, None)
+}
+
+/// `union_of`, for records that are some of the variants of the union `of`
+/// when given.
+fn union_within(recs: Vec<Arc<Rec>>, of: Option<&Ty>) -> UnionOf {
     match recs.len() {
         0 => UnionOf::None,
         1 => UnionOf::Map(recs.into_iter().next().expect("one record"), None),
         _ => {
             let refs: Vec<&Rec> = recs.iter().map(|r| &**r).collect();
             let Some(tag) = find_tag(&refs) else {
-                return UnionOf::NoTag;
+                drop(refs);
+                return UnionOf::NoTag(recs);
             };
             let mut vs = recs;
             vs.sort_by(|a, b| {
@@ -281,7 +372,14 @@ fn union_of(recs: Vec<Arc<Rec>>) -> UnionOf {
                 let y = tag_set(b, &tag).first();
                 x.cmp(&y)
             });
-            let flat = flat_of(&vs);
+            let scalar = vs.iter().all(|v| !tick() && scalar_rec(v));
+            let flat = scalar
+                .then(|| {
+                    let tag = of.and_then(|u| narrowed_tag(u, &vs));
+                    flat_scalar(&vs, tag.as_ref().map(|(k, f)| (k, f.clone())))
+                })
+                .flatten()
+                .unwrap_or_else(|| flat_of(&vs));
             UnionOf::Map(Arc::new(flat), Some(vs))
         }
     }
@@ -292,7 +390,7 @@ impl Ty {
     /// form no union.
     pub fn of_variants(recs: Vec<Arc<Rec>>) -> Option<Ty> {
         match union_of(recs) {
-            UnionOf::NoTag => None,
+            UnionOf::NoTag(_) => None,
             UnionOf::None => Some(Ty::never()),
             UnionOf::Map(r, vs) => Some(Ty {
                 map: Some(r),
@@ -331,16 +429,22 @@ impl Ty {
     /// This type with its map alternative replaced by a list of variants
     /// (F5 4.5 item 2); a list that forms no union falls back to its Join.
     pub fn with_variants(&self, recs: Vec<Arc<Rec>>) -> Ty {
+        self.with_variants_within(recs, None)
+    }
+
+    /// `with_variants`, for some of the variants of the union `of` when
+    /// given.
+    pub fn with_variants_within(&self, recs: Vec<Arc<Rec>>, of: Option<&Ty>) -> Ty {
         let mut t = self.clone();
         t.variants = None;
         t.map = None;
-        match union_of(recs.clone()) {
+        match union_within(recs, of) {
             UnionOf::Map(r, vs) => {
                 t.map = Some(r);
                 t.variants = vs.map(Arc::new);
             }
             UnionOf::None => {}
-            UnionOf::NoTag => {
+            UnionOf::NoTag(recs) => {
                 t.map = Some(Arc::new(flat_of(&recs)));
             }
         }
@@ -412,7 +516,7 @@ impl Ty {
     /// `map<T>`
     pub fn map_of(t: Ty) -> Ty {
         Ty::rec(Rec {
-            fields: BTreeMap::new(),
+            fields: Fields::new(),
             rest: t,
             closable: false,
             cache: Default::default(),
@@ -451,14 +555,21 @@ impl Ty {
             return 1;
         }
         let mut n: u64 = self.null as u64 + self.boolean as u64 + self.num.is_some() as u64;
-        n += match &self.str {
+        // 20.7 with R422: a string of a literal set, an opaque name and a
+        // reference's name each add their size as a string, which is 0 for
+        // a weight under 64. A literal set keeps the sum with its tree.
+        n = n.saturating_add(match &self.str {
             Some(Strs::All) => 1,
-            Some(Strs::Lits(l)) => l.len() as u64,
+            Some(Strs::Lits(l)) => (l.len() as u64).saturating_add(l.text_size()),
             None => 0,
-        };
-        n += self.opaque.len() as u64;
-        // F17 12.6 item 2: a reference has size 1.
-        n += self.refs.len() as u64;
+        });
+        for o in &self.opaque {
+            n = n.saturating_add(1 + crate::value::size(o));
+        }
+        // F17 12.6 item 2: a reference has size 1, plus its name's.
+        for r in &self.refs {
+            n = n.saturating_add(1 + crate::value::size(r.name()));
+        }
         if let Some(e) = &self.list {
             n = n.saturating_add(1 + e.size());
         }
@@ -588,6 +699,9 @@ pub fn join_rec(a: &Rec, b: &Rec) -> Rec {
 pub fn join_all<'a>(ts: impl Iterator<Item = &'a Ty>) -> Ty {
     let mut acc = Ty::never();
     for t in ts {
+        if tick() {
+            break;
+        }
         join_into(&mut acc, t);
     }
     acc
@@ -667,8 +781,20 @@ pub fn merge(r: &Rec, m: Option<&Rec>) -> Rec {
             fills: Default::default(),
         };
     };
-    let mut fields = BTreeMap::new();
+    // With a right rest of `never`, each field of the left that the right
+    // lacks stays as it is, so the right's fields are put in the left's map,
+    // which shares the rest: a literal of n spreads of a small map costs n
+    // log n, not n squared (issue #752).
+    let onto = m.rest.is_never() && m.fields.len() <= r.fields.len();
+    let mut fields = if onto {
+        r.fields.clone()
+    } else {
+        Fields::new()
+    };
     for (k, fm) in &m.fields {
+        if tick() {
+            break;
+        }
         let f = if !fm.optional {
             fm.clone()
         } else {
@@ -693,6 +819,9 @@ pub fn merge(r: &Rec, m: Option<&Rec>) -> Rec {
         fields.insert(k.clone(), f);
     }
     for (k, fr) in &r.fields {
+        if onto || tick() {
+            break;
+        }
         if !m.fields.contains_key(k) {
             let f = if m.rest.is_never() {
                 fr.clone()
@@ -745,6 +874,9 @@ fn truthy_core(t: &Ty) -> Ty {
         boolean: t.boolean,
         num: t.num,
         str: match &t.str {
+            // The empty string is the one falsy string: a set without it
+            // stays as it is, at no cost (issue #752).
+            Some(Strs::Lits(l)) if !l.contains("") => Some(Strs::Lits(l.clone())),
             Some(Strs::Lits(l)) => {
                 let l = l.filter(|s| !s.is_empty());
                 if l.is_empty() {
@@ -790,7 +922,7 @@ pub fn falsy(t: &Ty) -> Ty {
             .filter(|r| r.fields.values().all(|f| f.optional))
             .map(|_| {
                 Arc::new(Rec {
-                    fields: BTreeMap::new(),
+                    fields: Fields::new(),
                     rest: Ty::never(),
                     closable: false,
                     cache: Default::default(),
@@ -849,6 +981,9 @@ fn deep_any(t: &Ty, p: impl Fn(&Ty) -> bool, _stop_at_any: bool) -> bool {
     let mut keep: Vec<Ty> = Vec::new();
     let mut stack: Vec<Ty> = vec![t.clone()];
     while let Some(t) = stack.pop() {
+        if tick() {
+            return false;
+        }
         if p(&t) {
             return true;
         }
@@ -963,11 +1098,21 @@ pub fn without(x: &Ty, t: &Ty) -> Ty {
     }
     if out.map.is_some() {
         // F5 4.5: the map alternative loses each variant that surely fits T.
+        // A variant that gives a key of T's record a literal set with no
+        // string of T's set for it fits no more than the key does: it
+        // stays, with no test (issue #752).
+        let probe = lits_key(t);
         let left: Vec<Arc<Rec>> = x
             .variant_arcs()
             .into_iter()
             .filter(|v| {
-                !sure(Ty {
+                // 20.8 item 3; past the deadline, the variants stay.
+                if tick() {
+                    return true;
+                }
+                probe.is_some_and(|(k, set)| {
+                    v.plain() && lits_of(v.fields.get(k)).is_some_and(|l| l.is_disjoint(set))
+                }) || !sure(Ty {
                     map: Some(v.clone()),
                     ..Ty::default()
                 })
@@ -975,7 +1120,7 @@ pub fn without(x: &Ty, t: &Ty) -> Ty {
             .collect();
         if left.len() != x.variants().len() {
             let w = pairs::watch();
-            let narrowed = out.with_variants(left);
+            let narrowed = out.with_variants_within(left, Some(x));
             if w.passed() {
                 return input.clone();
             }
@@ -990,6 +1135,34 @@ pub fn without(x: &Ty, t: &Ty) -> Ty {
         .collect();
     out.opaque = opaque;
     out
+}
+
+/// The literal set of a field typed by a nonempty literal set and nothing
+/// else, with no reference.
+fn lits_of(f: Option<&Field>) -> Option<&Lits> {
+    let f = f?;
+    match &f.ty.str {
+        Some(Strs::Lits(l))
+            if !f.ty.any && f.ty.kinds() == 1 && f.ty.refs.is_empty() && !l.is_empty() =>
+        {
+            Some(l)
+        }
+        _ => None,
+    }
+}
+
+/// A key of the record of a plain type with one record and no union, whose
+/// field is typed by a literal set alone (`lits_of`), and the set. A record
+/// that gives the key a literal set with no string of it does not fit the
+/// type (F1 3.6): its field does not fit the field.
+fn lits_key(t: &Ty) -> Option<(&String, &Lits)> {
+    let r = t.map.as_ref()?;
+    if !t.refs.is_empty() || t.variants.is_some() || !r.plain() {
+        return None;
+    }
+    r.fields
+        .iter()
+        .find_map(|(k, f)| lits_of(Some(f)).map(|l| (k, l)))
 }
 
 /// Unite(A, B) (F5 4.5, F17 12.5 item 9): the Join, but variants of the two
@@ -1024,6 +1197,11 @@ fn unite_steps(a: &Ty, b: &Ty, w: &pairs::Watch) -> Option<Ty> {
     }
     if j.any {
         return Some(j);
+    }
+    if !refs {
+        if let Some(out) = unite_onto(a, b, &j) {
+            return Some(out);
+        }
     }
     // Step 2: the sides whose variants are taken. With a reference, only a
     // Join that step 8 decided, with the references unfolded that it
@@ -1091,10 +1269,279 @@ fn unite_steps(a: &Ty, b: &Ty, w: &pairs::Watch) -> Option<Ty> {
             let mut out = j;
             out.map = t.map;
             out.variants = t.variants;
+            if !refs {
+                keep_united(&out, None);
+            }
             return Some(out);
         }
     }
     Some(j)
+}
+
+/// The last union that Unite made of records of scalar types
+/// (`scalar_rec`), by the identity of its variants and its flat, and its
+/// tag. A Unite of it with one more record of the kind can add the record
+/// in place of making the union anew (`unite_onto`).
+struct United {
+    variants: std::sync::Weak<Vec<Arc<Rec>>>,
+    map: std::sync::Weak<Rec>,
+    tag: String,
+}
+
+thread_local! {
+    static UNITED: std::cell::RefCell<Option<United>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Whether a type has no part that a Join can make depend on the order of
+/// its operands: `any`, or no list, record, union or reference.
+fn scalar_ty(t: &Ty) -> bool {
+    t.any || (t.list.is_none() && t.map.is_none() && t.variants.is_none() && t.refs.is_empty())
+}
+
+/// Whether a record has no fill and only scalar types. The Join of records
+/// of scalar types is the same whatever their order: each field is the
+/// Join, which on scalar types is a union of parts, of what each record
+/// gives the key, its mark is required when each has the key required, and
+/// a record is closable when one is and each is closable or exact. So the
+/// flat of a union of them (F5 2.3), a fold from the left in the order of
+/// the tags, is the flat of any of its variants joined with the rest.
+fn scalar_rec(r: &Rec) -> bool {
+    if let Some(s) = r.cache.scalar.get() {
+        return *s;
+    }
+    let s = r.fills.is_empty()
+        && scalar_ty(&r.rest)
+        && r.fields.values().all(|f| !tick() && scalar_ty(&f.ty));
+    // A stopped check (20.8) cut it short: not kept.
+    if !crate::check::clock::stopped() {
+        let _ = r.cache.scalar.set(s);
+    }
+    s
+}
+
+/// The Join of scalar types (`scalar_ty`), all at once: the union of their
+/// parts, `any` when one is. It is what a fold of Join gives, in any order.
+fn join_scalars<'a>(ts: impl Iterator<Item = &'a Ty>) -> Ty {
+    let mut out = Ty::never();
+    let mut all = false;
+    let mut lits: Option<Vec<&'a Lits>> = None;
+    for t in ts {
+        if tick() {
+            break;
+        }
+        if t.any {
+            return Ty::any();
+        }
+        out.null |= t.null;
+        out.boolean |= t.boolean;
+        out.num = out.num.max(t.num);
+        match &t.str {
+            Some(Strs::All) => all = true,
+            Some(Strs::Lits(l)) => lits.get_or_insert_with(Vec::new).push(l),
+            None => {}
+        }
+        if !t.opaque.is_empty() {
+            out.opaque.extend(t.opaque.iter().cloned());
+        }
+    }
+    out.str = if all {
+        Some(Strs::All)
+    } else {
+        lits.map(|v| match v.as_slice() {
+            [one] => Strs::Lits((*one).clone()),
+            _ => Strs::Lits(Lits::union_all(v.into_iter())),
+        })
+    };
+    out
+}
+
+/// The field of the flat of some of the variants of a union of exact
+/// records of scalar types, for a key that each variant of the union lists
+/// as required, typed by a literal set alone, with no string in two of the
+/// sets, as a tag (F5 2.1); with its key. The flat of the union has the
+/// union of the sets for the key, so the field of the variants kept is that
+/// set without the strings of the variants left out: it shares all but a
+/// few paths of its tree with the union's, and a chain of tests that
+/// narrows a union of n variants one at a time makes no n squared new
+/// strings (issue #752). `None` when the union is not of that kind.
+fn narrowed_tag(of: &Ty, kept: &[Arc<Rec>]) -> Option<(String, Field)> {
+    let (Some(vs), Some(flat)) = (&of.variants, &of.map) else {
+        return None;
+    };
+    if !of.refs.is_empty()
+        || !flat.rest.is_never()
+        || !vs
+            .iter()
+            .all(|v| !tick() && scalar_rec(v) && v.rest.is_never())
+    {
+        return None;
+    }
+    let (key, set) = flat.fields.iter().find_map(|(k, f)| {
+        (!f.optional)
+            .then(|| lits_of(Some(f)).map(|l| (k, l)))
+            .flatten()
+    })?;
+    let mut total = 0usize;
+    for v in vs.iter() {
+        if tick() {
+            return None;
+        }
+        let f = v.fields.get(key)?;
+        total += lits_of(Some(f)).filter(|_| !f.optional)?.len();
+    }
+    if total != set.len() {
+        return None;
+    }
+    let ids: std::collections::HashSet<*const Rec> = kept.iter().map(Arc::as_ptr).collect();
+    let mut set = set.clone();
+    let mut found = 0;
+    for v in vs.iter() {
+        if tick() {
+            return None;
+        }
+        if ids.contains(&Arc::as_ptr(v)) {
+            found += 1;
+            continue;
+        }
+        for s in lits_of(v.fields.get(key))?.iter() {
+            set.remove(s);
+        }
+    }
+    if found != kept.len() {
+        return None;
+    }
+    let field = Field {
+        ty: Ty {
+            str: Some(Strs::Lits(set)),
+            ..Ty::default()
+        },
+        optional: false,
+        doc: Default::default(),
+    };
+    Some((key.clone(), field))
+}
+
+/// The flat (F5 2.3) of exact records (a rest of `never`) of scalar types,
+/// all at once: the fold of Join from the left gives the same, in any order
+/// (`scalar_rec`). Each key has the Join of the types of the records that
+/// list it, and is optional when one record lacks it or has it optional.
+/// The work follows the fields of the records, not their number times
+/// their keys. `given` is a key whose field is known, and is not computed.
+/// `None` when a record is not exact.
+fn flat_scalar(recs: &[Arc<Rec>], given: Option<(&String, Field)>) -> Option<Rec> {
+    if !recs.iter().all(|r| r.rest.is_never()) {
+        return None;
+    }
+    let mut keys: BTreeMap<&String, (Vec<&Ty>, bool)> = BTreeMap::new();
+    for r in recs {
+        for (k, f) in &r.fields {
+            if tick() {
+                break;
+            }
+            if given.as_ref().is_some_and(|g| g.0 == k) {
+                continue;
+            }
+            let e = keys.entry(k).or_default();
+            e.0.push(&f.ty);
+            e.1 |= f.optional;
+        }
+    }
+    let fields: Fields = keys
+        .into_iter()
+        .map(|(k, (tys, optional))| {
+            let field = Field {
+                optional: optional || tys.len() < recs.len(),
+                ty: join_scalars(tys.into_iter()),
+                doc: Default::default(),
+            };
+            (k.clone(), field)
+        })
+        .chain(given.map(|(k, f)| (k.clone(), f)))
+        .collect();
+    Some(Rec {
+        fields,
+        rest: Ty::never(),
+        closable: recs.iter().any(|r| r.closable),
+        cache: Default::default(),
+        fills: Default::default(),
+    })
+}
+
+/// Keep a union that Unite made as the last (`United`), when its variants
+/// are of scalar types. `tag` is its tag when known, and then its variants
+/// are known to be of scalar types.
+fn keep_united(t: &Ty, tag: Option<String>) {
+    let (Some(vs), Some(m)) = (&t.variants, &t.map) else {
+        return;
+    };
+    let kept = if crate::check::clock::stopped() {
+        None
+    } else if tag.is_some() || vs.iter().all(|v| !tick() && scalar_rec(v)) {
+        tag.or_else(|| t.tag()).map(|tag| United {
+            variants: Arc::downgrade(vs),
+            map: Arc::downgrade(m),
+            tag,
+        })
+    } else {
+        None
+    };
+    UNITED.with(|u| *u.borrow_mut() = kept);
+}
+
+/// Unite(A, B) by adding B's record to the union A that Unite made last,
+/// when the outcome is surely that of steps 2 to 4 (issue #752): A's
+/// variants and B's record are of scalar types and B's record has A's tag,
+/// required, with a literal set that no variant of A has a string of. Then
+/// B's record is Equal to no variant of A, A's tag stays the tag (a key
+/// before it is no tag of A's variants, so none of theirs and B's), the
+/// variants in the order of their tags are A's with B's record put in its
+/// place, and their flat is J's map: the Join of A's flat and B's record.
+/// The work is a copy of A's list of variants, not their Joins, so a chain
+/// of n `is` tests joined by `||` costs n squared copies of a pointer, not
+/// n squared Joins.
+fn unite_onto(a: &Ty, b: &Ty, j: &Ty) -> Option<Ty> {
+    let (Some(vs), Some(flat), None, Some(r)) = (&a.variants, &a.map, &b.variants, &b.map) else {
+        return None;
+    };
+    let tag = UNITED.with(|u| {
+        let u = u.borrow();
+        let u = u.as_ref()?;
+        (std::sync::Weak::as_ptr(&u.variants) == Arc::as_ptr(vs)
+            && std::sync::Weak::as_ptr(&u.map) == Arc::as_ptr(flat))
+        .then(|| u.tag.clone())
+    })?;
+    if !scalar_rec(r) {
+        return None;
+    }
+    let f = r.fields.get(&tag)?;
+    let Some(Strs::Lits(set)) = &f.ty.str else {
+        return None;
+    };
+    if f.optional || f.ty.any || f.ty.kinds() != 1 || set.is_empty() {
+        return None;
+    }
+    if !set.is_disjoint(tag_set(flat, &tag)) {
+        return None;
+    }
+    let key = set.first();
+    let at = vs.partition_point(|v| tag_set(v, &tag).first() < key);
+    let mut nv: Vec<Arc<Rec>> = Vec::with_capacity(vs.len() + 1);
+    for (i, v) in vs.iter().enumerate() {
+        if tick() {
+            return None;
+        }
+        if i == at {
+            nv.push(r.clone());
+        }
+        nv.push(v.clone());
+    }
+    if at == vs.len() {
+        nv.push(r.clone());
+    }
+    let mut out = j.clone();
+    out.variants = Some(Arc::new(nv));
+    keep_united(&out, Some(tag));
+    Some(out)
 }
 
 /// Equal of two records (F5 2.5, F17 12.5 item 5): one computation.
@@ -1105,31 +1552,46 @@ fn equal_rec(a: &Rec, b: &Rec) -> bool {
 /// hit(M, f, S) (F5 4.5): the variants in which the type of f is not
 /// disjoint from the literal set of S.
 pub fn hit(t: &Ty, f: &str, s: &BTreeSet<String>) -> Vec<Arc<Rec>> {
+    let set: Lits = s.iter().collect();
     let lits = Ty {
-        str: Some(Strs::Lits(s.iter().collect())),
+        str: Some(Strs::Lits(set.clone())),
         ..Ty::default()
     };
+    // A field typed by a literal set alone is disjoint from the set when
+    // they share no string, with no computation (issue #752).
     t.view()
         .variant_arcs()
         .into_iter()
-        .filter(|v| !disjoint(&key_ty(v, f), &lits))
+        .take_while(|_| !tick())
+        .filter(|v| match lits_of(v.fields.get(f)) {
+            Some(l) => !l.is_disjoint(&set),
+            None => !disjoint(&key_ty(v, f), &lits),
+        })
         .collect()
 }
 
 /// all(M, f, S) (F5 4.5): the variants that list f as required with a type
 /// that surely fits the literal set of S.
 pub fn all_of(t: &Ty, f: &str, s: &BTreeSet<String>) -> Vec<Arc<Rec>> {
+    let set: Lits = s.iter().collect();
     let lits = Ty {
-        str: Some(Strs::Lits(s.iter().collect())),
+        str: Some(Strs::Lits(set.clone())),
         ..Ty::default()
     };
+    // A field typed by a literal set alone surely fits the set when each
+    // of its strings is in it, with no computation (issue #752).
     t.view()
         .variant_arcs()
         .into_iter()
+        .take_while(|_| !tick())
         .filter(|v| {
-            v.fields
-                .get(f)
-                .is_some_and(|fl| !fl.optional && fits(&fl.ty, &lits) == Some(false))
+            v.fields.get(f).is_some_and(|fl| {
+                !fl.optional
+                    && match lits_of(Some(fl)) {
+                        Some(l) => l.is_subset(&set),
+                        None => fits(&fl.ty, &lits) == Some(false),
+                    }
+            })
         })
         .collect()
 }
@@ -1156,6 +1618,9 @@ pub fn union_of_alts(ts: &[Ty]) -> Option<Ty> {
         Vec::new()
     };
     for (i, t) in ts.iter().enumerate() {
+        if tick() {
+            break;
+        }
         let mut t = std::borrow::Cow::Borrowed(t);
         if t.has_refs() {
             let mut x = t.without_refs();
@@ -1248,7 +1713,12 @@ struct Text {
 type Put = Result<(), ()>;
 
 impl Text {
+    /// A write; it fails once the text is full, and past the check deadline
+    /// (`05-types.md` 20.8 item 3), so printing stops there.
     fn put(&mut self, x: &str) -> Put {
+        if tick() {
+            return Err(());
+        }
         let Some(left) = &mut self.left else {
             self.s.push_str(x);
             return Ok(());
@@ -1268,6 +1738,9 @@ impl Text {
         self.put("\"")?;
         if self.left.is_none() {
             for c in x.chars() {
+                if tick() {
+                    return Err(());
+                }
                 crate::messages::push_json_char(&mut self.s, c);
             }
         } else {
@@ -1749,5 +2222,193 @@ mod tests {
         assert!(e.is_err());
         let e = from_text(&parse_type("{x: {a: int, a: int}}").unwrap(), &[], None);
         assert!(e.is_err());
+    }
+
+    /// A small generator of numbers for the tests of the shortcuts below.
+    struct Gen(u64);
+
+    impl Gen {
+        fn next(&mut self, n: usize) -> usize {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((self.0 >> 33) % n as u64) as usize
+        }
+    }
+
+    const SCALARS: [&str; 9] = [
+        "int",
+        "float",
+        "\"x\"",
+        "\"y\" | null",
+        "bool",
+        "string",
+        "any",
+        "never",
+        "Time",
+    ];
+
+    /// A record of scalar types: up to `max` of `keys` keys, some optional
+    /// or described (all optional and none described when `loose`), exact
+    /// or with a rest when `open`.
+    fn scalar_rec(g: &mut Gen, keys: usize, max: usize, open: bool, loose: bool) -> Rec {
+        let mut fields = BTreeMap::new();
+        for _ in 0..g.next(max + 1) {
+            let doc = (!loose && g.next(4) == 0).then(|| Arc::from("d"));
+            fields.insert(
+                format!("k{}", g.next(keys)),
+                Field {
+                    ty: ty(SCALARS[g.next(SCALARS.len())]),
+                    optional: loose || g.next(2) == 0,
+                    doc: Doc(doc),
+                },
+            );
+        }
+        let rest = if open && g.next(2) == 0 {
+            ty(SCALARS[g.next(SCALARS.len())])
+        } else {
+            Ty::never()
+        };
+        let mut r = Rec::new(fields, rest);
+        r.closable = g.next(2) == 0;
+        r
+    }
+
+    /// The Join of two records with no fills, by F1 4.4 with no shortcut.
+    fn join_rec_by_rule(a: &Rec, b: &Rec) -> Rec {
+        let keys: BTreeSet<&String> = a.fields.keys().chain(b.fields.keys()).collect();
+        let fields: BTreeMap<String, Field> = keys
+            .into_iter()
+            .map(|k| {
+                let f = match (a.fields.get(k), b.fields.get(k)) {
+                    (Some(x), Some(y)) => (join(&x.ty, &y.ty), x.optional || y.optional),
+                    (Some(x), None) => (join(&x.ty, &b.rest), true),
+                    (None, Some(y)) => (join(&y.ty, &a.rest), true),
+                    (None, None) => unreachable!(),
+                };
+                let field = Field {
+                    ty: f.0,
+                    optional: f.1,
+                    doc: Default::default(),
+                };
+                (k.clone(), field)
+            })
+            .collect();
+        let mut r = Rec::new(fields, join(&a.rest, &b.rest));
+        r.closable = (a.closable || b.closable)
+            && (a.closable || a.rest.is_never())
+            && (b.closable || b.rest.is_never());
+        r
+    }
+
+    /// Merge(R, M) by 4.3, with no shortcut.
+    fn merge_by_rule(r: &Rec, m: &Rec) -> Rec {
+        let mut fields = BTreeMap::new();
+        for (k, fm) in &m.fields {
+            let f = if !fm.optional {
+                fm.clone()
+            } else {
+                let (rt, req) = match r.fields.get(k) {
+                    Some(fr) => (&fr.ty, !fr.optional),
+                    None => (&r.rest, false),
+                };
+                let alone = !r.fields.contains_key(k) && r.rest.is_never();
+                Field {
+                    ty: join(&fm.ty, rt),
+                    optional: !req,
+                    doc: if alone {
+                        fm.doc.clone()
+                    } else {
+                        Default::default()
+                    },
+                }
+            };
+            fields.insert(k.clone(), f);
+        }
+        for (k, fr) in &r.fields {
+            if !m.fields.contains_key(k) {
+                let f = if m.rest.is_never() {
+                    fr.clone()
+                } else {
+                    Field {
+                        ty: join(&fr.ty, &m.rest),
+                        optional: fr.optional,
+                        doc: Default::default(),
+                    }
+                };
+                fields.insert(k.clone(), f);
+            }
+        }
+        Rec::new(fields, join(&r.rest, &m.rest))
+    }
+
+    /// The Join of a large record and a small one, which shares the large
+    /// one's fields, and Merge of a small map over a large record, which
+    /// does too, give what the rules give (issue #752).
+    #[test]
+    fn shortcuts_of_join_and_merge_keep_the_rules() {
+        let mut g = Gen(11);
+        for i in 0..3000 {
+            let big = scalar_rec(&mut g, 24, 20, true, i % 2 == 0);
+            let small = scalar_rec(&mut g, 24, 3, true, false);
+            assert_eq!(join_rec(&big, &small), join_rec_by_rule(&big, &small));
+            assert_eq!(join_rec(&small, &big), join_rec_by_rule(&small, &big));
+            assert_eq!(merge(&big, Some(&small)), merge_by_rule(&big, &small));
+            assert_eq!(merge(&small, Some(&big)), merge_by_rule(&small, &big));
+        }
+    }
+
+    /// The flat of records of scalar types, taken at once, is the fold of
+    /// Join from the left, in any order (issue #752).
+    #[test]
+    fn the_flat_of_scalar_records_is_the_fold() {
+        let mut g = Gen(5);
+        for _ in 0..2000 {
+            let recs: Vec<Arc<Rec>> = (0..2 + g.next(6))
+                .map(|_| Arc::new(scalar_rec(&mut g, 6, 4, false, false)))
+                .collect();
+            let fold = flat_of(&recs);
+            assert_eq!(flat_scalar(&recs, None).unwrap(), fold);
+            let mut back = recs.clone();
+            back.reverse();
+            assert_eq!(flat_of(&back), fold);
+        }
+    }
+
+    /// Unite of a union with one record at a time, and without of one
+    /// variant at a time, give the union of the variants as made at once
+    /// (issue #752).
+    #[test]
+    fn unite_and_without_one_at_a_time_keep_the_union() {
+        let variant = |i: usize| {
+            let extra = match i % 3 {
+                0 => ", v: int",
+                1 => ", v?: float, w: \"s\" | null",
+                _ => "",
+            };
+            ty(&format!("{{tag: \"t{i}\"{extra}}}"))
+        };
+        let n = 60;
+        let ts: Vec<Ty> = (0..n).map(variant).collect();
+        let recs: Vec<Arc<Rec>> = ts.iter().map(|t| t.map.clone().unwrap()).collect();
+        let mut acc = ts[0].clone();
+        for (i, t) in ts.iter().enumerate().skip(1) {
+            acc = unite(&acc, t).unwrap();
+            assert_eq!(acc, Ty::of_variants(recs[..=i].to_vec()).unwrap(), "{i}");
+        }
+        let mut g = Gen(3);
+        let mut left = recs.clone();
+        let mut t = acc;
+        while left.len() > 1 {
+            let j = g.next(left.len());
+            let tag = match &left[j].fields.get("tag").unwrap().ty.str {
+                Some(Strs::Lits(l)) => l.first().unwrap().to_string(),
+                _ => unreachable!(),
+            };
+            t = without(&t, &ty(&format!("{{tag: \"{tag}\", ...}}")));
+            left.remove(j);
+            assert_eq!(t, Ty::of_variants(left.clone()).unwrap(), "{tag}");
+        }
     }
 }

@@ -421,7 +421,7 @@ func SetDefs(ns []*Named, defs []*Type) (*Named, Fault) {
 			if SharesKind(d, p) && bad == nil {
 				bad = r
 			}
-			p = mergeKinds(p, d)
+			p = mergeKinds(nil, p, d)
 		}
 		out[i] = withRefs(p, kept)
 		state[i] = 2

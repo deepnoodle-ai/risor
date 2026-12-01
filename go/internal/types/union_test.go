@@ -63,12 +63,12 @@ func TestFillsThroughJoin(t *testing.T) {
 	// A fill is kept apart through a Join, and the field is required.
 	a := &Record{Fields: []Field{{Key: "a", Type: Join(String, Null), Base: String, Fill: Null}}, Rest: Never}
 	b := &Record{Fields: []Field{{Key: "b", Type: Int}}, Rest: Never}
-	j := joinRec(a, b)
+	j := joinRec(nil, a, b)
 	f, _ := j.field("a")
 	assert.False(t, f.Optional)
 	assert.Equal(t, f.Fill.String(), "null")
 	assert.Equal(t, f.Type.String(), "string | null")
 	// A closable record joined with an exact one stays closable.
 	a.Closable = true
-	assert.True(t, joinRec(a, b).Closable)
+	assert.True(t, joinRec(nil, a, b).Closable)
 }

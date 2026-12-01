@@ -332,12 +332,13 @@ mod tests {
     }
 
     /// F8 3.1, F16 9.1 and F17 9 and 13.5: `messages-check.json` has 30 codes
-    /// and 73 templates, `messages-parse.json` 60 codes and 99 templates;
+    /// and 75 templates, `messages-parse.json` 60 codes and 99 templates;
     /// F16's file adds the code `name-clash`; F17's adds the code
     /// `circular-type`, with four templates, a template of `check-limit`, and
     /// five templates of four existing codes: 32 check codes and 84 templates.
     /// F19 7 item 1: 62 parse codes with 103 templates, 32 check codes with
-    /// 89 templates, and 113 codes in all.
+    /// 89 templates, and 113 codes in all. `05-types.md` 20.8 adds the
+    /// templates `deadline` and `cancelled` of `check-limit`.
     #[test]
     fn the_feedback_catalog_adds_two_parse_codes_and_nine_templates() {
         let c = catalog();
@@ -346,7 +347,7 @@ mod tests {
             (es.len(), es.iter().map(|e| e.templates.len()).sum())
         };
         assert_eq!(of("parse"), (62, 103));
-        assert_eq!(of("check"), (33, 93));
+        assert_eq!(of("check"), (33, 95));
         assert_eq!(
             c.entries
                 .iter()
@@ -364,7 +365,7 @@ mod tests {
     }
 
     #[test]
-    fn the_check_catalog_has_33_codes_and_93_templates() {
+    fn the_check_catalog_has_33_codes_and_95_templates() {
         let count = |text: &str| {
             let d = json::parse(text).expect("valid JSON");
             let es = d.as_arr().unwrap_or_default().to_vec();
@@ -378,7 +379,7 @@ mod tests {
                 .sum();
             (es.len(), t)
         };
-        assert_eq!(count(CHECK_SOURCE), (30, 73));
+        assert_eq!(count(CHECK_SOURCE), (30, 75));
         assert_eq!(count(PARSE_SOURCE), (60, 99));
         assert_eq!(count(ENTRY_POINTS_SOURCE), (2, 5));
         assert_eq!(count(RECURSION_SOURCE), (6, 10));
@@ -386,8 +387,9 @@ mod tests {
         let check: Vec<_> = c.entries.iter().filter(|e| e.phase == "check").collect();
         assert_eq!(check.len(), 33);
         // F19 adds five templates (`f19-author-feedback.md` 7 item 1);
-        // F16 slice D2 adds `bad-export` with four (`f16-entry-points.md` 12.9).
-        assert_eq!(check.iter().map(|e| e.templates.len()).sum::<usize>(), 93);
+        // F16 slice D2 adds `bad-export` with four (`f16-entry-points.md` 12.9);
+        // the check deadline adds two of `check-limit` (`05-types.md` 20.8).
+        assert_eq!(check.iter().map(|e| e.templates.len()).sum::<usize>(), 95);
         assert_eq!(
             build("circular-type", "direct", &[("name", "Loop".into())]),
             "Loop refers to itself outside any list, map or record"

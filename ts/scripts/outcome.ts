@@ -19,6 +19,8 @@ if (!file.ok) {
   process.stderr.write(`invalid case file: ${file.error}\n`);
   process.exit(2);
 }
-const out: string[] = [];
-for (const c of file.cases) out.push(outcomeLine(c));
-process.stdout.write(out.join("\n") + (out.length > 0 ? "\n" : ""));
+// Each line, then its line end: a long line is written as it is, with no copy of it made to add the end.
+for (const c of file.cases) {
+  process.stdout.write(outcomeLine(c));
+  process.stdout.write("\n");
+}

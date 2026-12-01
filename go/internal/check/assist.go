@@ -19,9 +19,9 @@ type Types struct {
 // CheckTypes is Check, and gives the types of the nodes and of the slots
 // beside the result. It takes the same path as Check, and also records the
 // first type of each node and slot, which an ordinary check does not.
-func CheckTypes(prog *syntax.Program, res *static.Result, env *Env, exp Expect) (*Result, *Types) {
+func CheckTypes(prog *syntax.Program, res *static.Result, env *Env, exp Expect, m *types.Meter) (*Result, *Types) {
 	var c checker
-	t := c.run(prog, res, env, exp, true)
+	t := c.run(prog, res, env, exp, true, m)
 	slots := make([]*types.Type, len(c.slots))
 	for i, s := range c.firstSlots {
 		if s == nil {

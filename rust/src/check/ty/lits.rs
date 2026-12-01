@@ -9,6 +9,7 @@
 //! order: the order of `BTreeSet<String>`, which is the order of printing
 //! (`05-types.md` 3.9).
 
+use crate::check::clock::tick;
 use std::cmp::Ordering;
 use std::sync::Arc;
 
@@ -21,18 +22,26 @@ struct Node {
     left: Lits,
     right: Lits,
     len: usize,
+    /// The sum of the sizes of the strings of the subtree as strings
+    /// (`02-evaluation.md` 4: weight divided by 64), which the size of a
+    /// type counts (`05-types.md` 20.7), kept so that it is constant work.
+    text: u64,
     height: u32,
 }
 
 /// A node of two subtrees whose heights differ by one at most.
 fn node(key: Arc<str>, left: Lits, right: Lits) -> Lits {
     let len = left.len() + right.len() + 1;
+    let text = crate::value::size(&key)
+        .saturating_add(left.text_size())
+        .saturating_add(right.text_size());
     let height = left.height().max(right.height()) + 1;
     Lits(Some(Arc::new(Node {
         key,
         left,
         right,
         len,
+        text,
         height,
     })))
 }
@@ -94,6 +103,35 @@ fn inserted(t: &Lits, key: &Arc<str>) -> Option<Lits> {
     }
 }
 
+/// The least key of a tree that has one, and the tree without it.
+fn take_min(n: &Node) -> (Arc<str>, Lits) {
+    match &n.left.0 {
+        None => (n.key.clone(), n.right.clone()),
+        Some(l) => {
+            let (m, rest) = take_min(l);
+            (m, balance(n.key.clone(), rest, n.right.clone()))
+        }
+    }
+}
+
+/// The set without `key`; `None` when it lacks the key. It shares all but
+/// a path of the tree with the set.
+fn removed(t: &Lits, key: &str) -> Option<Lits> {
+    let n = t.0.as_ref()?;
+    Some(match key.cmp(n.key.as_ref()) {
+        Ordering::Equal => match (&n.left.0, &n.right.0) {
+            (_, None) => n.left.clone(),
+            (None, _) => n.right.clone(),
+            (_, Some(r)) => {
+                let (m, right) = take_min(r);
+                balance(m, n.left.clone(), right)
+            }
+        },
+        Ordering::Less => balance(n.key.clone(), removed(&n.left, key)?, n.right.clone()),
+        Ordering::Greater => balance(n.key.clone(), n.left.clone(), removed(&n.right, key)?),
+    })
+}
+
 /// A balanced tree of keys sorted and distinct.
 fn build(keys: &[Arc<str>]) -> Lits {
     if keys.is_empty() {
@@ -121,6 +159,12 @@ impl Lits {
         self.0.is_none()
     }
 
+    /// The sum of the sizes of its strings as strings (`05-types.md` 20.7):
+    /// 0 when each weighs under 64. Kept with the tree.
+    pub fn text_size(&self) -> u64 {
+        self.0.as_ref().map_or(0, |n| n.text)
+    }
+
     fn height(&self) -> u32 {
         self.0.as_ref().map_or(0, |n| n.height)
     }
@@ -135,9 +179,9 @@ impl Lits {
 
     /// The strings in code point order.
     pub fn iter(&self) -> Iter<'_> {
-        let mut it = Iter { stack: Vec::new() };
-        it.push_left(self);
-        it
+        Iter {
+            walk: Walk::new(self),
+        }
     }
 
     /// The least string.
@@ -206,9 +250,14 @@ impl Lits {
         } else {
             (o, self)
         };
+        // `05-types.md` 20.8 item 3: a test in each loop over the parts of
+        // a type. Past the check deadline the set is cut short.
         if small.len() * log2(big.len()) <= big.len() + small.len() {
             let mut out = big.clone();
             for k in small.iter_arc() {
+                if tick() {
+                    break;
+                }
                 out.insert_arc(k);
             }
             return out;
@@ -216,6 +265,9 @@ impl Lits {
         let mut keys: Vec<Arc<str>> = Vec::with_capacity(big.len() + small.len());
         let (mut a, mut b) = (self.iter_arc().peekable(), o.iter_arc().peekable());
         loop {
+            if tick() {
+                break;
+            }
             match (a.peek(), b.peek()) {
                 (Some(x), Some(y)) => match x.as_ref().cmp(y.as_ref()) {
                     Ordering::Less => keys.push(a.next().expect("a key").clone()),
@@ -236,7 +288,12 @@ impl Lits {
     /// The strings that `keep` keeps, as a set; the set itself when it keeps
     /// every one.
     pub fn filter(&self, mut keep: impl FnMut(&str) -> bool) -> Lits {
-        let keys: Vec<Arc<str>> = self.iter_arc().filter(|k| keep(k)).cloned().collect();
+        let keys: Vec<Arc<str>> = self
+            .iter_arc()
+            .take_while(|_| !tick())
+            .filter(|k| keep(k))
+            .cloned()
+            .collect();
         if keys.len() == self.len() {
             return self.clone();
         }
@@ -262,11 +319,14 @@ impl Lits {
             return false;
         }
         if self.len() * log2(o.len()) <= self.len() + o.len() {
-            return self.iter().all(|k| o.contains(k));
+            return self.iter().all(|k| !tick() && o.contains(k));
         }
         let mut b = o.iter();
         'keys: for k in self.iter() {
             for y in b.by_ref() {
+                if tick() {
+                    return false;
+                }
                 match k.cmp(y) {
                     Ordering::Equal => continue 'keys,
                     Ordering::Greater => {}
@@ -290,13 +350,36 @@ impl Lits {
         } else {
             (o, self)
         };
-        !small.iter().any(|k| big.contains(k))
+        !small.iter().any(|k| tick() || big.contains(k))
+    }
+
+    /// Take a string out; whether it was in. The set made shares all but a
+    /// path of its tree with the set before.
+    pub fn remove(&mut self, key: &str) -> bool {
+        match removed(self, key) {
+            Some(t) => {
+                *self = t;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The set of the strings of several sets, which it shares with them.
+    pub fn union_all<'a>(sets: impl Iterator<Item = &'a Lits>) -> Lits {
+        let mut keys: Vec<Arc<str>> = Vec::new();
+        for l in sets {
+            keys.extend(l.iter_arc().take_while(|_| !tick()).cloned());
+        }
+        keys.sort_unstable();
+        keys.dedup();
+        build(&keys)
     }
 
     fn iter_arc(&self) -> IterArc<'_> {
-        let mut it = IterArc { stack: Vec::new() };
-        it.push_left(self);
-        it
+        IterArc {
+            walk: Walk::new(self),
+        }
     }
 }
 
@@ -339,46 +422,64 @@ impl<'a> IntoIterator for &'a Lits {
 
 /// The strings of a set in code point order.
 pub struct Iter<'a> {
-    stack: Vec<&'a Node>,
-}
-
-impl<'a> Iter<'a> {
-    fn push_left(&mut self, mut t: &'a Lits) {
-        while let Some(n) = &t.0 {
-            self.stack.push(n);
-            t = &n.left;
-        }
-    }
+    walk: Walk<'a>,
 }
 
 impl<'a> Iterator for Iter<'a> {
     type Item = &'a str;
     fn next(&mut self) -> Option<&'a str> {
-        let n = self.stack.pop()?;
+        self.walk.next().map(|n| &*n.key)
+    }
+}
+
+/// The most nodes on a path of a tree: an AVL tree of height 48 has more
+/// than 2^32 nodes.
+const STACK: usize = 48;
+
+/// The nodes of a tree in order. Its stack is held in place, so a walk of a
+/// set allocates nothing.
+struct Walk<'a> {
+    stack: [Option<&'a Node>; STACK],
+    n: usize,
+}
+
+impl<'a> Walk<'a> {
+    fn new(t: &'a Lits) -> Walk<'a> {
+        let mut w = Walk {
+            stack: [None; STACK],
+            n: 0,
+        };
+        w.push_left(t);
+        w
+    }
+
+    fn push_left(&mut self, mut t: &'a Lits) {
+        while let Some(n) = &t.0 {
+            self.stack[self.n] = Some(n);
+            self.n += 1;
+            t = &n.left;
+        }
+    }
+
+    fn next(&mut self) -> Option<&'a Node> {
+        if self.n == 0 {
+            return None;
+        }
+        self.n -= 1;
+        let n = self.stack[self.n].take()?;
         self.push_left(&n.right);
-        Some(&n.key)
+        Some(n)
     }
 }
 
 struct IterArc<'a> {
-    stack: Vec<&'a Node>,
-}
-
-impl<'a> IterArc<'a> {
-    fn push_left(&mut self, mut t: &'a Lits) {
-        while let Some(n) = &t.0 {
-            self.stack.push(n);
-            t = &n.left;
-        }
-    }
+    walk: Walk<'a>,
 }
 
 impl<'a> Iterator for IterArc<'a> {
     type Item = &'a Arc<str>;
     fn next(&mut self) -> Option<&'a Arc<str>> {
-        let n = self.stack.pop()?;
-        self.push_left(&n.right);
-        Some(&n.key)
+        self.walk.next().map(|n| &n.key)
     }
 }
 
@@ -396,6 +497,10 @@ mod tests {
                 assert!(lh.abs_diff(rh) <= 1, "unbalanced");
                 assert_eq!(n.len, ll + rl + 1);
                 assert_eq!(n.height, lh.max(rh) + 1);
+                assert_eq!(
+                    n.text,
+                    crate::value::size(&n.key) + n.left.text_size() + n.right.text_size()
+                );
                 (n.len, n.height)
             }
         }
@@ -433,5 +538,37 @@ mod tests {
         let mut e = got.clone();
         e.extend_from(&one);
         assert_eq!(e, got.union(&one));
+        let mut r = got.clone();
+        let mut wr = want.clone();
+        for i in 0..1600 {
+            let s = format!("k{}", (i * 7) % 1600);
+            assert_eq!(r.remove(&s), wr.remove(&s));
+            check(&r);
+        }
+        assert!(r.iter().eq(wr.iter().map(String::as_str)));
+        assert!(got.iter().eq(want.iter().map(String::as_str)));
+    }
+
+    /// The sizes of the strings as strings are kept with the tree, through
+    /// insertion, union and filter (`05-types.md` 20.7).
+    #[test]
+    fn keeps_the_size_of_its_text() {
+        let long = |i: usize| format!("{i:04}{}", "x".repeat(60 + i));
+        let mut s = Lits::new();
+        for i in 0..200 {
+            s.insert(&long(i));
+            s.insert(&format!("short{i}"));
+            check(&s);
+        }
+        let want: u64 = (0..200).map(|i| crate::value::size(&long(i))).sum();
+        assert_eq!(s.text_size(), want);
+        let other: Lits = (100..300).map(long).collect();
+        let u = s.union(&other);
+        check(&u);
+        let want: u64 = (0..300).map(|i| crate::value::size(&long(i))).sum();
+        assert_eq!(u.text_size(), want);
+        let f = u.filter(|k| k.starts_with("short"));
+        check(&f);
+        assert_eq!(f.text_size(), 0);
     }
 }

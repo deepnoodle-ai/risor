@@ -14,7 +14,8 @@
 //! depends on its two types alone.
 
 use super::refs::{add_alts, Kinds};
-use super::{Cache, Field, Num, Rec, Strs, Ty};
+use super::{Cache, Field, Fields, Num, Rec, Strs, Ty};
+use crate::check::clock::tick;
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{Hash, Hasher};
@@ -194,10 +195,14 @@ enum Done {
 
 /// Run one computation. `root` is the rule that begins it; it may run more
 /// than once. Past the bound the computation ends with `fallback`, and the
-/// watches see it.
+/// watches see it. Past the check deadline, or cancelled (`05-types.md`
+/// 20.8), it ends with `fallback` too, and the check ends.
 pub(super) fn run<T>(fallback: impl FnOnce() -> T, mut root: impl FnMut(&mut Cx) -> Step<T>) -> T {
     let mut cx = Cx::default();
     loop {
+        if tick() {
+            return fallback();
+        }
         if cx.frames.is_empty() {
             cx.root_pos = 0;
             if let Ok(t) = root(&mut cx) {
@@ -410,6 +415,10 @@ impl Cx {
             for sv in s.variants() {
                 let mut best: Option<bool> = None;
                 for x in &tv {
+                    // 20.8 item 3: a test in each loop over the parts.
+                    if tick() {
+                        return Ok(None);
+                    }
                     match self.fits_rec(sv, x)? {
                         Some(false) => {
                             best = Some(false);
@@ -474,6 +483,9 @@ impl Cx {
     fn fits_rec(&mut self, s: &Rec, t: &Rec) -> Step<Option<bool>> {
         let mut used = false;
         for (k, ft) in &t.fields {
+            if tick() {
+                return Ok(None);
+            }
             match s.fields.get(k) {
                 Some(fs) => {
                     if fs.optional && !ft.optional {
@@ -490,6 +502,9 @@ impl Cx {
             }
         }
         for (k, fs) in &s.fields {
+            if tick() {
+                return Ok(None);
+            }
             if !t.fields.contains_key(k) {
                 fit!(self.fits(&fs.ty, &t.rest), used);
             }
@@ -641,7 +656,7 @@ impl Cx {
             (Some(x), Some(y)) if x.len() == y.len() => {
                 let mut same = true;
                 for (p, q) in x.iter().zip(y.iter()) {
-                    if !self.equal_rec(p, q)? {
+                    if tick() || !self.equal_rec(p, q)? {
                         same = false;
                         break;
                     }
@@ -696,65 +711,23 @@ impl Cx {
     /// fills; a key in one has its base joined with the other's rest, and
     /// keeps its fill. A field that carries a fill is required.
     pub(super) fn join_rec(&mut self, a: &Rec, b: &Rec) -> Step<Rec> {
-        let mut fields = BTreeMap::new();
         let mut fills = BTreeMap::new();
-        let base =
-            |r: &Rec, k: &str, f: &Field| r.fills.get(k).map_or(f.ty.clone(), |x| x.0.clone());
-        let keys: BTreeSet<&String> = a.fields.keys().chain(b.fields.keys()).collect();
-        for k in keys {
-            let f = match (a.fields.get(k), b.fields.get(k)) {
-                (Some(fa), Some(fb)) => {
-                    let fill = match (a.fills.get(k), b.fills.get(k)) {
-                        (Some(x), Some(y)) => Some(self.join(&x.1, &y.1)?),
-                        (Some(x), None) | (None, Some(x)) => Some(x.1.clone()),
-                        (None, None) => None,
-                    };
-                    match fill {
-                        None => Field {
-                            ty: self.join(&fa.ty, &fb.ty)?,
-                            optional: fa.optional || fb.optional,
-                            doc: Default::default(),
-                        },
-                        Some(fl) => {
-                            let bs = self.join(&base(a, k, fa), &base(b, k, fb))?;
-                            let ty = self.join(&bs, &fl)?;
-                            fills.insert(k.clone(), (bs, fl));
-                            Field {
-                                ty,
-                                optional: false,
-                                doc: Default::default(),
-                            }
-                        }
+        let fields = match self.join_onto(a, b, &mut fills)? {
+            Some(f) => f,
+            None => {
+                let mut fields = Fields::new();
+                let keys: BTreeSet<&String> = a.fields.keys().chain(b.fields.keys()).collect();
+                for k in keys {
+                    if tick() {
+                        break;
+                    }
+                    if let Some(f) = self.join_field(a, b, k, &mut fills)? {
+                        fields.insert(k.clone(), f);
                     }
                 }
-                (Some(f1), None) | (None, Some(f1)) => {
-                    let (r1, r2) = if a.fields.contains_key(k) {
-                        (a, b)
-                    } else {
-                        (b, a)
-                    };
-                    match r1.fills.get(k) {
-                        None => Field {
-                            ty: self.join(&f1.ty, &r2.rest)?,
-                            optional: true,
-                            doc: Default::default(),
-                        },
-                        Some((bs, fl)) => {
-                            let bs = self.join(bs, &r2.rest)?;
-                            let ty = self.join(&bs, fl)?;
-                            fills.insert(k.clone(), (bs, fl.clone()));
-                            Field {
-                                ty,
-                                optional: false,
-                                doc: Default::default(),
-                            }
-                        }
-                    }
-                }
-                (None, None) => continue,
-            };
-            fields.insert(k.clone(), f);
-        }
+                fields
+            }
+        };
         Ok(Rec {
             fields,
             rest: self.join(&a.rest, &b.rest)?,
@@ -766,6 +739,115 @@ impl Cx {
             cache: Cache::default(),
             fills,
         })
+    }
+
+    /// The fields of the Join of two records, built on the fields of the
+    /// one with more, when the Join leaves each of its fields that the
+    /// other lacks as it is: the other's rest is `never`, and the field is
+    /// optional, with no description and no fill. Joined with `never`, its
+    /// type is itself, at no cost and with no pair. The work is then the
+    /// fields of the smaller record, each put in a map that shares the
+    /// rest, so a fold of n small records into one costs n log n, not n
+    /// squared (issue #752). `None` when the shortcut does not hold.
+    fn join_onto(
+        &mut self,
+        a: &Rec,
+        b: &Rec,
+        fills: &mut BTreeMap<String, (Ty, Ty)>,
+    ) -> Step<Option<Fields>> {
+        let (big, small) = if a.fields.len() >= b.fields.len() {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        if small.fields.len() * 2 > big.fields.len()
+            || !small.rest.is_never()
+            || !big.fills.keys().all(|k| small.fields.contains_key(k))
+        {
+            return Ok(None);
+        }
+        let shared = small
+            .fields
+            .keys()
+            .filter(|k| big.fields.is_strict(k))
+            .count();
+        if shared != big.fields.strict() {
+            return Ok(None);
+        }
+        let mut fields = big.fields.clone();
+        for k in small.fields.keys() {
+            if tick() {
+                break;
+            }
+            if let Some(f) = self.join_field(a, b, k, fills)? {
+                fields.insert(k.clone(), f);
+            }
+        }
+        Ok(Some(fields))
+    }
+
+    /// The field of `k` in the Join of two records; a fill it carries goes
+    /// in `fills`.
+    fn join_field(
+        &mut self,
+        a: &Rec,
+        b: &Rec,
+        k: &String,
+        fills: &mut BTreeMap<String, (Ty, Ty)>,
+    ) -> Step<Option<Field>> {
+        let base =
+            |r: &Rec, k: &str, f: &Field| r.fills.get(k).map_or(f.ty.clone(), |x| x.0.clone());
+        Ok(Some(match (a.fields.get(k), b.fields.get(k)) {
+            (Some(fa), Some(fb)) => {
+                let fill = match (a.fills.get(k), b.fills.get(k)) {
+                    (Some(x), Some(y)) => Some(self.join(&x.1, &y.1)?),
+                    (Some(x), None) | (None, Some(x)) => Some(x.1.clone()),
+                    (None, None) => None,
+                };
+                match fill {
+                    None => Field {
+                        ty: self.join(&fa.ty, &fb.ty)?,
+                        optional: fa.optional || fb.optional,
+                        doc: Default::default(),
+                    },
+                    Some(fl) => {
+                        let bs = self.join(&base(a, k, fa), &base(b, k, fb))?;
+                        let ty = self.join(&bs, &fl)?;
+                        fills.insert(k.clone(), (bs, fl));
+                        Field {
+                            ty,
+                            optional: false,
+                            doc: Default::default(),
+                        }
+                    }
+                }
+            }
+            (Some(f1), None) | (None, Some(f1)) => {
+                let (r1, r2) = if a.fields.contains_key(k) {
+                    (a, b)
+                } else {
+                    (b, a)
+                };
+                match r1.fills.get(k) {
+                    None => Field {
+                        ty: self.join(&f1.ty, &r2.rest)?,
+                        optional: true,
+                        doc: Default::default(),
+                    },
+                    Some((bs, fl)) => {
+                        let bs = self.join(bs, &r2.rest)?;
+                        let ty = self.join(&bs, fl)?;
+                        fills.insert(k.clone(), (bs, fl.clone()));
+                        Field {
+                            ty,
+                            optional: false,
+                            doc: Default::default(),
+                        }
+                    }
+                }
+            }
+            (None, None) => return Ok(None),
+        }))
     }
 
     // ---- Equal --------------------------------------------------------------
@@ -811,7 +893,7 @@ impl Cx {
                 return Ok(false);
             }
             for (x, y) in av.iter().zip(&bv) {
-                if !self.equal_rec(x, y)? {
+                if tick() || !self.equal_rec(x, y)? {
                     return Ok(false);
                 }
             }
@@ -838,6 +920,9 @@ impl Cx {
     pub(super) fn equal_rec(&mut self, x: &Rec, y: &Rec) -> Step<bool> {
         let (mut xs, mut ys) = (x.fields.iter().peekable(), y.fields.iter().peekable());
         loop {
+            if tick() {
+                return Ok(false);
+            }
             match (xs.peek(), ys.peek()) {
                 (None, None) => break,
                 (Some((kx, fx)), Some((ky, fy))) if kx == ky => {
@@ -902,7 +987,7 @@ impl Cx {
             let bv = b.variants();
             for x in a.variants() {
                 for y in &bv {
-                    if !self.disjoint_rec(x, y)? {
+                    if tick() || !self.disjoint_rec(x, y)? {
                         return Ok(false);
                     }
                 }
@@ -942,6 +1027,9 @@ impl Cx {
             .map(|(k, _)| k)
             .collect();
         for k in keys {
+            if tick() {
+                return Ok(false);
+            }
             if self.disjoint(&field(x, k), &field(y, k))? {
                 return Ok(true);
             }

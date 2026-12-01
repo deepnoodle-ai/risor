@@ -82,6 +82,12 @@ pub struct Limits {
     pub depth: u32,
     /// Wall-clock deadline measured from the start of a run (default `None`).
     pub deadline: Option<Duration>,
+    /// Wall-clock deadline measured from the start of each check (default
+    /// `None`; `05-types.md` 20.8). A check past it fails with the one
+    /// diagnostic `check-limit`, phase `check`, no span; completion and
+    /// hover give their empty result. A run does not read it. A host that
+    /// checks text it did not write should set it.
+    pub check_deadline: Option<Duration>,
 }
 
 impl Default for Limits {
@@ -91,6 +97,7 @@ impl Default for Limits {
             allocation: Some(1_000_000),
             depth: 200,
             deadline: None,
+            check_deadline: None,
         }
     }
 }

@@ -1,6 +1,7 @@
 package types
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/deepnoodle-ai/risor/go/v3/internal/assert"
@@ -217,6 +218,54 @@ func TestSize(t *testing.T) {
 	assert.True(t, Join(a, a) == a)
 }
 
+// The size counts the text of strings, keys and names (20.7, R422): a
+// weight of 64 UTF-16 code units or more adds the weight divided by 64.
+func TestSizeCountsText(t *testing.T) {
+	long := func(c string, n int) string { return strings.Repeat(c, n) }
+	// An opaque type's name: 1 plus its text.
+	assert.Equal(t, Size(Opaque("T"+long("x", 62))), 1)
+	assert.Equal(t, Size(Opaque("T"+long("x", 63))), 2)
+	assert.Equal(t, Size(Opaque("T"+long("x", 6399))), 101)
+	assert.Equal(t, Size(Join(Opaque("A"+long("x", 127)), Opaque("B"))), 4)
+	// A reference's name: 1 plus its text.
+	n := NewNamed("T" + long("x", 63))
+	n.SetDef(Rec([]Field{{Key: "kids", Type: List(Ref(n))}}, nil))
+	assert.Equal(t, Size(Ref(n)), 2)
+	assert.Equal(t, Size(Ref(NewNamed("T"+long("x", 62)))), 1)
+	assert.Equal(t, Size(WithNull(Ref(NewNamed("T"+long("x", 191))))), 5)
+	// A definition counts each reference in it with its name.
+	assert.Equal(t, Size(n.Def()), 1+1+2)
+	// A string of a literal set; a code point above U+FFFF weighs 2.
+	assert.Equal(t, Size(Lit(long("x", 63))), 1)
+	assert.Equal(t, Size(Lit(long("x", 64))), 2)
+	assert.Equal(t, Size(Lit(long("😀", 32))), 2)
+	assert.Equal(t, Size(Lit(long("😀", 31)+"x")), 1)
+	// A key, in a record and in each variant of a union.
+	assert.Equal(t, Size(Rec([]Field{{Key: long("k", 64), Type: Int}}, nil)), 3)
+	u := MapOfVariants([]*Record{
+		{Fields: []Field{{Key: "k", Type: Lit("a")}, {Key: long("v", 128), Type: Int}}, Rest: Never},
+		{Fields: []Field{{Key: "k", Type: Lit("b")}}, Rest: Never},
+	})
+	assert.True(t, u.Union() != nil)
+	assert.Equal(t, Size(u), (1+2+1+1)+(1+1))
+	// The text kept through a Join, Truthy and without is the text weighed
+	// afresh.
+	x, y, z := long("x", 64), long("y", 128), long("z", 640)
+	ab := Join(Lit(x, y, ""), Lit(y, z))
+	assert.Equal(t, Size(ab), Size(Lit(x, y, z, "")))
+	assert.Equal(t, Size(ab), 4+1+2+10)
+	assert.Equal(t, Size(Truthy(ab)), Size(Lit(x, y, z)))
+	assert.Equal(t, Size(WithoutType(ab, Lit(y))), Size(Lit(x, z, "")))
+	assert.Equal(t, Size(WithNull(ab)), Size(ab)+1)
+	ra := Rec([]Field{{Key: x, Type: Int}, {Key: y, Type: Int}}, nil)
+	rb := Rec([]Field{{Key: y, Type: Int}, {Key: z, Type: Int}}, nil)
+	j := Join(ra, rb)
+	assert.Equal(t, Size(j), Size(Rec(j.Record().Fields, nil)))
+	assert.Equal(t, Size(j), 1+(1+2+10)+3)
+	// A type variable counts 1.
+	assert.Equal(t, Size(Var(long("T", 640))), 1)
+}
+
 func TestJoinAll(t *testing.T) {
 	ts := []*Type{Lit("b"), Int, Lit("a", "c"), Null, List(Int), List(Float)}
 	assert.Equal(t, JoinAll(ts).String(), `int | "a" | "b" | "c" | float[] | null`)
@@ -302,10 +351,10 @@ func TestDisjointSameReference(t *testing.T) {
 	n.SetDef(Rec([]Field{{Key: "next", Type: Ref(n), Optional: true}}, nil))
 	c := &rctx{}
 	assert.False(t, c.disjoint(Ref(n), Ref(n)))
-	assert.Equal(t, c.n, 0)
+	assert.Equal(t, c.n, int32(0))
 	c = &rctx{}
 	assert.False(t, c.disjoint(List(Ref(n)), List(Ref(n))))
-	assert.Equal(t, c.n, 0)
+	assert.Equal(t, c.n, int32(0))
 }
 
 func TestWithoutTypeThroughReference(t *testing.T) {

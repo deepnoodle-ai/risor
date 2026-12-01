@@ -46,15 +46,21 @@ instead, and return the same `RunResult` shape.
 
 - **Offsets are UTF-16**, as the DOM and CodeMirror count. `line` and
   `column` in a problem count code points, as Risor's messages do.
+- **A check has a deadline**: the service option `checkTimeoutMs`
+  (`workerService({ checkTimeoutMs })`, `localService({ checkTimeoutMs })`),
+  default 2,000 ms, `null` for none. The check of a text can be slow by the
+  text's shape alone, and the service checks text it did not write. Past the
+  deadline, `check` and `validate` give one problem, `check-limit` ("the
+  check passed its deadline"), with no offsets; `run` gives it with the stage
+  `compile`; `complete` gives no items and `hover` gives `null`.
 - **A run that does not end** within its deadline (`timeoutMs`, default
-  2,000 ms) plus 1,500 ms is stopped: the worker is ended and a new one
-  starts. The result has the stage `stopped`.
+  2,000 ms), plus the check deadline when the run is checked, plus 1,500 ms,
+  is stopped: the worker is ended and a new one starts. The result has the
+  stage `stopped`.
 - **A text is at most 1,048,576 code points** (1 MiB), as for every Risor
   program. A longer text is refused before it is read: `check`, `validate`,
   `run` and `format` give one problem with the code `source-too-large` and no
-  offsets, `complete` gives no items, and `hover` gives `null`. So these
-  calls are bounded by the size of the text and need no deadline of their
-  own.
+  offsets, `complete` gives no items, and `hover` gives `null`.
 - **`check`, `complete` and `hover` drop stale calls**: a call made while an
   earlier one of the same kind waits replaces it, and the earlier one
   resolves `null`. `validate` is never replaced; await it on a form's submit.

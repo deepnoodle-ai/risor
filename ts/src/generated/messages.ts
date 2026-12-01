@@ -1193,6 +1193,8 @@ export const CATALOG: CatalogEntry[] = [
       "text": "the program checks more than 4194304 code points of lambda text",
       "depth": "the type here is more than 64 levels deep",
       "size": "the type here has more than 100000 parts",
+      "deadline": "the check passed its deadline",
+      "cancelled": "the host cancelled the check",
       "pairs": "comparing the types here takes more than 4096 pairs of types"
     }
   },

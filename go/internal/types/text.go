@@ -143,7 +143,7 @@ func unfoldShared(alts []*Type) []*Type {
 			var kept []*Named
 			for _, n := range x.refs {
 				if n.def != nil && sharesKnown(Ref(n), out, i, n) {
-					p = mergeKinds(p, n.def)
+					p = mergeKinds(nil, p, n.def)
 					changed = true
 				} else {
 					kept = append(kept, n)

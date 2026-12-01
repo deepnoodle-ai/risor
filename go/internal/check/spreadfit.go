@@ -27,7 +27,7 @@ func (c *checker) givers(e *syntax.Map) []giver {
 			gs[i].en = en
 		case *syntax.Spread:
 			gs[i].spread = en
-			m := types.Nonnull(c.tyOf(en))
+			m := c.mt.Nonnull(c.tyOf(en))
 			if m.IsAny() || (!m.IsNever() && m.Kinds() == 1 && m.Record() != nil) {
 				gs[i].m = m
 			}
@@ -73,12 +73,14 @@ func (g *giver) gives(c *checker, k string, other bool) (surely, may bool, t *ty
 func (c *checker) contributors(gs []giver, k string, other bool) []int {
 	last := -1
 	for i := range gs {
+		c.mt.Tick()
 		if s, _, _ := gs[i].gives(c, k, other); s {
 			last = i
 		}
 	}
 	var out []int
 	for i := range gs {
+		c.mt.Tick()
 		if i < last {
 			continue
 		}
@@ -108,6 +110,7 @@ type failer func(sp syntax.Span, at, w, expected *types.Type, key string)
 func (c *checker) fitMapRecord(e *syntax.Map, gs []giver, r *types.Record, want *types.Type, k formKind, fail failer) {
 	keys := map[string]bool{}
 	for _, f := range r.Fields {
+		c.mt.Tick()
 		keys[f.Key] = true
 	}
 	for _, g := range gs {
@@ -116,6 +119,7 @@ func (c *checker) fitMapRecord(e *syntax.Map, gs []giver, r *types.Record, want 
 			keys[g.en.Key] = true
 		case g.m != nil && !g.m.IsAny():
 			for _, f := range g.m.Record().Fields {
+				c.mt.Tick()
 				keys[f.Key] = true
 			}
 		}
@@ -148,7 +152,7 @@ func (c *checker) fitMapRecord(e *syntax.Map, gs []giver, r *types.Record, want 
 				continue
 			}
 			_, _, gt := g.gives(c, key, other)
-			ok, used := types.Fits(gt, rt)
+			ok, used := c.mt.Fits(gt, rt)
 			sp := g.spread.Value.Span()
 			switch {
 			case !ok || (used && k.strict()):
@@ -178,6 +182,7 @@ func (c *checker) fitMapRecord(e *syntax.Map, gs []giver, r *types.Record, want 
 		}
 		surely := false
 		for i := range gs {
+			c.mt.Tick()
 			if s, _, _ := gs[i].gives(c, f.Key, false); s {
 				surely = true
 				break
@@ -209,12 +214,12 @@ func (c *checker) fitMapUnion(e *syntax.Map, gs []giver, u *types.Union, k formK
 		_, _, t := gs[i].gives(c, u.Tag, false)
 		ts = append(ts, t)
 	}
-	j := types.JoinAll(ts)
+	j := c.mt.JoinAll(ts)
 	var v *types.Record
 	if ls := j.Lits(); ls != nil && j.Kinds() == 1 && !j.HasNull() {
-		v = types.VariantOf(u, ls[0])
+		v = c.mt.VariantOf(u, ls[0])
 		for _, l := range ls[1:] {
-			if types.VariantOf(u, l) != v {
+			if c.mt.VariantOf(u, l) != v {
 				v = nil
 			}
 		}

@@ -12,6 +12,30 @@ type Union struct {
 	Variants []*Record
 	Tag      string
 	tagType  *Type
+	// ordered is set when each tag set's strings come after those of the
+	// variant before, so the variant of a string is found by a binary
+	// search (findVariant).
+	ordered bool
+	// stats are how the variants give each field of the flat record, by
+	// index, when the flat was made key by key (flatPlainTag); else nil.
+	// A union with one variant more or fewer then makes its flat from this
+	// one's (pick, uniteInsert), not from all its variants again.
+	stats []keyStat
+}
+
+// plainOnly turns the tag paths off (uniteInsert, the tag paths of
+// WithoutType, HitAll and fitsMap), for the tests that compare them with
+// the rules they stand for.
+var plainOnly bool
+
+// keyStat is how the variants of a union give one key of its flat record.
+type keyStat struct {
+	n   int32 // the variants that have the key
+	opt int32 // of those, the ones in which it is optional
+	// same is set when each of them has one type, the same as written,
+	// with no description: the flat's type of the key, which a Join of it
+	// with itself does not change.
+	same bool
 }
 
 // Union returns the tagged union of t's map alternative, or nil.
@@ -45,7 +69,9 @@ func litOnly(t *Type) bool {
 
 // FindTag finds the tag of records (2.1): the least key that each requires
 // with a literal set and nothing else, no string in two of them.
-func FindTag(recs []*Record) (string, bool) {
+func FindTag(recs []*Record) (string, bool) { return findTag(nil, recs) }
+
+func findTag(m *Meter, recs []*Record) (string, bool) {
 	if len(recs) < 2 {
 		return "", false
 	}
@@ -53,32 +79,54 @@ func FindTag(recs []*Record) (string, bool) {
 		if f.Optional || f.Fill != nil || !litOnly(f.Type) {
 			continue
 		}
-		seen := map[string]bool{}
-		ok := true
-		for _, r := range recs {
-			// A key that any record fills is no tag (F5 8.1 item 6, 8.3
-			// item 8).
-			g, has := r.field(f.Key)
-			if !has || g.Optional || g.Fill != nil || !litOnly(g.Type) {
-				ok = false
-				break
-			}
-			for _, l := range g.Type.lits {
-				if seen[l] {
-					ok = false
-					break
-				}
-				seen[l] = true
-			}
-			if !ok {
-				break
-			}
-		}
-		if ok {
+		if tagOf(m, recs, f.Key) {
 			return f.Key, true
 		}
 	}
 	return "", false
+}
+
+// tagOf reports whether key k is a tag of recs: each requires it with a
+// literal set and nothing else, and no string is in two of the sets. While
+// the sets come in increasing order, as those of a union's variants do, no
+// string can repeat; otherwise the strings are sorted to find one that
+// does.
+func tagOf(m *Meter, recs []*Record, k string) bool {
+	inOrder, n := true, 0
+	var last string
+	for i, r := range recs {
+		m.Tick()
+		// A key that any record fills is no tag (F5 8.1 item 6, 8.3 item 8).
+		g, has := r.field(k)
+		if !has || g.Optional || g.Fill != nil || !litOnly(g.Type) {
+			return false
+		}
+		ls := g.Type.lits // sorted, each once
+		if i > 0 && ls[0] <= last {
+			inOrder = false
+		}
+		last = ls[len(ls)-1]
+		n += len(ls)
+	}
+	if inOrder {
+		return true
+	}
+	all := make([]string, 0, n)
+	for _, r := range recs {
+		m.Tick()
+		g, _ := r.field(k)
+		all = append(all, g.Type.lits...)
+	}
+	sort.Strings(all)
+	for i := 1; i < len(all); i++ {
+		if i&1023 == 0 {
+			m.Tick()
+		}
+		if all[i] == all[i-1] {
+			return false
+		}
+	}
+	return true
 }
 
 // tagSet is the tag set of a variant.
@@ -88,31 +136,95 @@ func tagSet(r *Record, tag string) []string {
 }
 
 // newUnion makes the union of records that form one, or false.
-func newUnion(recs []*Record) (*Union, bool) {
-	tag, ok := FindTag(recs)
+func newUnion(m *Meter, recs []*Record) (*Union, bool) {
+	tag, ok := findTag(m, recs)
 	if !ok {
 		return nil, false
 	}
-	vs := append([]*Record(nil), recs...)
-	sort.Slice(vs, func(i, j int) bool { return tagSet(vs[i], tag)[0] < tagSet(vs[j], tag)[0] })
-	u := &Union{Variants: vs, Tag: tag}
-	var all []string
-	for _, v := range vs {
-		all = append(all, tagSet(v, tag)...)
+	// The variants by the least string of each tag set. Records that come
+	// in that order already, as a part of a union's variants does, are not
+	// sorted again.
+	inOrder, n := true, 0
+	prev := ""
+	for i, r := range recs {
+		m.Tick()
+		set := tagSet(r, tag)
+		if i > 0 && set[0] < prev {
+			inOrder = false
+		}
+		prev = set[0]
+		n += len(set)
 	}
-	u.tagType = Lit(all...)
+	vs := append(make([]*Record, 0, len(recs)), recs...)
+	if !inOrder {
+		type variant struct {
+			r   *Record
+			set []string
+		}
+		byTag := make([]variant, len(vs))
+		for i, r := range vs {
+			byTag[i] = variant{r, tagSet(r, tag)}
+		}
+		sort.Slice(byTag, func(i, j int) bool { return byTag[i].set[0] < byTag[j].set[0] })
+		for i, v := range byTag {
+			vs[i] = v.r
+		}
+	}
+	u := &Union{Variants: vs, Tag: tag}
+	all := make([]string, 0, n)
+	disjoint := true // each set's strings after those of the set before
+	for i, v := range vs {
+		m.Tick()
+		set := tagSet(v, tag)
+		if i > 0 && set[0] < all[len(all)-1] {
+			disjoint = false
+		}
+		all = append(all, set...)
+	}
+	if disjoint {
+		// Distinct and in order: the literal set as it is.
+		u.tagType = &Type{str: strLits, lits: all}
+	} else {
+		u.tagType = Lit(all...)
+	}
+	u.ordered = disjoint
 	return u, true
+}
+
+// findVariant is the index of the variant of an ordered union whose tag
+// set holds s, or -1.
+func findVariant(u *Union, s string) int {
+	vs := u.Variants
+	i := sort.Search(len(vs), func(i int) bool { return tagSet(vs[i], u.Tag)[0] > s }) - 1
+	if i >= 0 && contains(tagSet(vs[i], u.Tag), s) {
+		return i
+	}
+	return -1
 }
 
 // flatOf is flat(U) (2.3): the Join of the variants as records, folded from
 // the left, each Join of the fold a computation of its own (F17 12.5).
-func flatOf(vs []*Record) *Record {
-	if r, ok := flatPlain(vs); ok {
+func flatOf(m *Meter, vs []*Record) *Record { return flatOfTag(m, vs, "", nil) }
+
+// flatOfUnion is the flat of a union's variants. The Join of their tags is
+// the union's tag type, which flatPlain then does not make again.
+// It keeps the stats of a flat made key by key in u, which is new and not
+// yet shared.
+func flatOfUnion(m *Meter, u *Union) *Record {
+	if r, st, ok := flatPlainStats(m, u.Variants, u.Tag, u.tagType); ok {
+		u.stats = st
+		return r
+	}
+	return flatOfTag(m, u.Variants, u.Tag, u.tagType)
+}
+
+func flatOfTag(m *Meter, vs []*Record, tag string, tagType *Type) *Record {
+	if r, ok := flatPlainTag(m, vs, tag, tagType); ok {
 		return r
 	}
 	r := vs[0]
 	for _, v := range vs[1:] {
-		r = joinRec(r, v)
+		r = joinRec(m, r, v)
 	}
 	return r
 }
@@ -128,64 +240,215 @@ func flatOf(vs []*Record) *Record {
 // the set of all their strings once its two sides are two types. Then a
 // union of N variants told apart by a key of literal sets costs N log N,
 // not a set of each size from 1 to N.
-func flatPlain(vs []*Record) (*Record, bool) {
+func flatPlain(m *Meter, vs []*Record) (*Record, bool) { return flatPlainTag(m, vs, "", nil) }
+
+// flatPlainTag is flatPlain, given the tag of the variants and its type,
+// the Join of the tag sets, when they form a union; else tag is "".
+func flatPlainTag(m *Meter, vs []*Record, tag string, tagType *Type) (*Record, bool) {
+	r, _, ok := flatPlainStats(m, vs, tag, tagType)
+	return r, ok
+}
+
+// flatPlainStats is flatPlainTag, and the stats of each key of the flat.
+func flatPlainStats(m *Meter, vs []*Record, tag string, tagType *Type) (*Record, []keyStat, bool) {
 	if len(vs) < 2 {
-		return nil, false
+		return nil, nil, false
 	}
 	for _, v := range vs {
 		if !v.Rest.IsNever() || v.Closable {
-			return nil, false
+			return nil, nil, false
 		}
 		for _, f := range v.Fields {
+			m.Tick()
 			if f.Fill != nil || hasDeepRefs(f.Type) {
-				return nil, false
+				return nil, nil, false
 			}
 		}
 	}
 	type acc struct {
+		key  string
 		t    *Type
 		lits []string // when set, the strings of the Join so far, unsorted
 		n    int      // the variants that have the key
-		opt  bool
+		nopt int      // of them, those in which it is optional
+		// first is the type of the key in the first variant that has it;
+		// same, that each has that type, with no description.
+		first *Type
+		same  bool
 	}
-	keys := map[string]*acc{}
-	var order []string
+	// The keys in the order first met, each with its place in accs: one
+	// slice of them, not one value for each key.
+	nf := 0
+	for _, v := range vs {
+		nf += len(v.Fields)
+	}
+	keys := make(map[string]int, len(vs[0].Fields)+len(vs[len(vs)-1].Fields))
+	var accs []acc
 	lit := func(t *Type) bool { return litOnly(t) && len(t.lits) > 0 }
 	for _, v := range vs {
 		for _, f := range v.Fields {
-			a := keys[f.Key]
-			if a == nil {
-				keys[f.Key] = &acc{t: f.Type, n: 1, opt: f.Optional}
-				order = append(order, f.Key)
+			m.Tick()
+			i, ok := keys[f.Key]
+			if !ok {
+				a := acc{key: f.Key, t: f.Type, n: 1, first: f.Type}
+				if f.Optional {
+					a.nopt = 1
+				}
+				if tag != "" && f.Key == tag {
+					a.t = tagType
+				} else {
+					a.same = !hasDocs(f.Type)
+				}
+				if accs == nil {
+					accs = make([]acc, 0, min(nf, 2*len(vs[0].Fields)+8))
+				}
+				keys[f.Key] = len(accs)
+				accs = append(accs, a)
 				continue
 			}
+			a := &accs[i]
 			a.n++
-			a.opt = a.opt || f.Optional
+			if f.Optional {
+				a.nopt++
+			}
+			a.same = a.same && f.Type == a.first
+			if tag != "" && f.Key == tag {
+				// Each variant requires the tag with a set of its own.
+				continue
+			}
 			switch {
 			case a.lits != nil && lit(f.Type):
 				a.lits = append(a.lits, f.Type.lits...)
 			case a.lits != nil:
-				a.t = Join(&Type{str: strLits, lits: sortedSet(a.lits)}, f.Type)
+				a.t = m.Join(&Type{str: strLits, lits: sortedSet(a.lits)}, f.Type)
 				a.lits = nil
 			case a.t != f.Type && lit(a.t) && lit(f.Type):
 				// Two types, so the Join is a new set, not either one.
 				a.lits = append(append([]string(nil), a.t.lits...), f.Type.lits...)
 			default:
-				a.t = Join(a.t, f.Type)
+				a.t = m.Join(a.t, f.Type)
 			}
 		}
 	}
-	sort.Strings(order)
-	fs := make([]Field, len(order))
-	for i, k := range order {
-		a := keys[k]
+	sort.Slice(accs, func(i, j int) bool { return accs[i].key < accs[j].key })
+	fs := make([]Field, len(accs))
+	st := make([]keyStat, len(accs))
+	for i := range accs {
+		a := &accs[i]
 		t := a.t
 		if a.lits != nil {
 			t = &Type{str: strLits, lits: sortedSet(a.lits)}
 		}
-		fs[i] = Field{Key: k, Type: t, Optional: a.opt || a.n < len(vs)}
+		fs[i] = Field{Key: a.key, Type: t, Optional: a.nopt > 0 || a.n < len(vs)}
+		st[i] = keyStat{n: int32(a.n), opt: int32(a.nopt), same: a.same}
 	}
-	return &Record{Fields: fs, Rest: vs[len(vs)-1].Rest}, true
+	return &Record{Fields: fs, Rest: vs[len(vs)-1].Rest}, st, true
+}
+
+// pick is MapOfVariants of the variants of x's union at the indices keep,
+// in increasing order, made from x's map alternative. The variants keep
+// their order. Their tag is the union's, unless a lesser key is a tag of
+// theirs. The tag type is made from their tag sets, which come in order
+// when the union's do. The flat is the union's flat with the keys the
+// variants dropped took away (subFlat), when its stats allow; else it is
+// made from the variants. TestPickMatchesMapOfVariants compares the two.
+func (m *Meter) pick(x *Type, keep []int) *Type {
+	u := x.uni
+	vs := u.Variants
+	switch len(keep) {
+	case 0:
+		return Never
+	case 1:
+		return vs[keep[0]].altType()
+	case len(vs):
+		return &Type{rec: x.rec, uni: u}
+	}
+	left := make([]*Record, len(keep))
+	gone := make([]*Record, 0, len(vs)-len(keep))
+	j := 0
+	for i, v := range vs {
+		m.Tick()
+		if j < len(keep) && keep[j] == i {
+			left[j] = v
+			j++
+		} else {
+			gone = append(gone, v)
+		}
+	}
+	for _, f := range left[0].Fields {
+		m.Tick()
+		if f.Key >= u.Tag {
+			break
+		}
+		if !f.Optional && f.Fill == nil && litOnly(f.Type) && tagOf(m, left, f.Key) {
+			return m.MapOfVariants(left)
+		}
+	}
+	n := 0
+	for _, v := range left {
+		n += len(tagSet(v, u.Tag))
+	}
+	all := make([]string, 0, n)
+	for _, v := range left {
+		m.Tick()
+		all = append(all, tagSet(v, u.Tag)...)
+	}
+	nu := &Union{Variants: left, Tag: u.Tag, ordered: u.ordered}
+	if u.ordered {
+		nu.tagType = &Type{str: strLits, lits: all}
+	} else {
+		nu.tagType = Lit(all...)
+	}
+	if rec, st, ok := subFlat(m, x.rec, u.stats, nu, gone); ok {
+		nu.stats = st
+		return &Type{rec: rec, uni: nu}
+	}
+	return &Type{rec: flatOfUnion(m, nu), uni: nu}
+}
+
+// subFlat is the flat of the union nu, whose variants are those of a
+// union with flat flat and stats st but the variants gone. A key that no
+// variant left has is dropped; a key is optional when a variant left lacks
+// it or has it optional; the tag has nu's tag type. A key's type stays
+// when no variant gone has it, or when every variant that has it has one
+// type (keyStat.same); otherwise its Join may be smaller now, and false
+// is returned.
+func subFlat(m *Meter, flat *Record, st []keyStat, nu *Union, gone []*Record) (*Record, []keyStat, bool) {
+	if st == nil || len(st) != len(flat.Fields) {
+		return nil, nil, false
+	}
+	dec := make([]keyStat, len(st))
+	for _, g := range gone {
+		for _, f := range g.Fields {
+			m.Tick()
+			i := sort.Search(len(flat.Fields), func(i int) bool { return flat.Fields[i].Key >= f.Key })
+			if i == len(flat.Fields) || flat.Fields[i].Key != f.Key || (f.Key != nu.Tag && !st[i].same) {
+				return nil, nil, false
+			}
+			dec[i].n++
+			if f.Optional {
+				dec[i].opt++
+			}
+		}
+	}
+	n := int32(len(nu.Variants))
+	fs := make([]Field, 0, len(flat.Fields))
+	ns := make([]keyStat, 0, len(flat.Fields))
+	for i, f := range flat.Fields {
+		m.Tick()
+		c := st[i].n - dec[i].n
+		if c == 0 {
+			continue
+		}
+		o := st[i].opt - dec[i].opt
+		t := f.Type
+		if f.Key == nu.Tag {
+			t = nu.tagType
+		}
+		fs = append(fs, Field{Key: f.Key, Type: t, Optional: c < n || o > 0})
+		ns = append(ns, keyStat{n: c, opt: o, same: st[i].same})
+	}
+	return &Record{Fields: fs, Rest: flat.Rest}, ns, true
 }
 
 // sortedSet sorts strings and drops repeats, in place.
@@ -203,17 +466,20 @@ func sortedSet(ss []string) []string {
 // MapOfVariants is "the type of V" (4.5 item 2) for records that form a
 // union or are one record: a record, a union, or never. Records that form no
 // union give the record Join of them.
-func MapOfVariants(vs []*Record) *Type {
+func MapOfVariants(vs []*Record) *Type { return (*Meter)(nil).MapOfVariants(vs) }
+
+// MapOfVariants is MapOfVariants, metered.
+func (m *Meter) MapOfVariants(vs []*Record) *Type {
 	switch len(vs) {
 	case 0:
 		return Never
 	case 1:
 		return RecType(vs[0])
 	}
-	if u, ok := newUnion(vs); ok {
-		return &Type{rec: flatOf(u.Variants), uni: u}
+	if u, ok := newUnion(m, vs); ok {
+		return &Type{rec: flatOfUnion(m, u), uni: u}
 	}
-	return RecType(flatOf(vs))
+	return RecType(flatOf(m, vs))
 }
 
 // FormUnion is the map alternative of records that form a tagged union, or
@@ -222,7 +488,7 @@ func FormUnion(vs []*Record) (*Type, bool) {
 	if len(vs) == 1 {
 		return RecType(vs[0]), true
 	}
-	if _, ok := newUnion(vs); !ok {
+	if _, ok := newUnion(nil, vs); !ok {
 		return nil, false
 	}
 	return MapOfVariants(vs), true
@@ -249,10 +515,11 @@ func WithoutMap(t *Type) *Type {
 // sameRec reports whether two records are the same by structure (2.5): the
 // keys of both in code point order, each field's mark before its type, then
 // the rests (F17 12.5 item 6). It stops at the first that differs.
-func sameRec(a, b *Record) bool { return (&rctx{}).sameRec(a, b) }
+func sameRec(m *Meter, a, b *Record) bool { return (&rctx{m: m}).sameRec(a, b) }
 
 func (c *rctx) sameRec(a, b *Record) bool {
 	for i := 0; i < len(a.Fields) && i < len(b.Fields); i++ {
+		c.m.Tick()
 		// The fields are sorted by key, so the first index whose keys
 		// differ holds the least key that only one record has.
 		f, g := a.Fields[i], b.Fields[i]
@@ -267,7 +534,7 @@ func (c *rctx) sameRec(a, b *Record) bool {
 }
 
 // sameUnion compares two unions as sets of records.
-func sameUnion(a, b *Union) bool { return (&rctx{}).sameUnion(a, b) }
+func sameUnion(m *Meter, a, b *Union) bool { return (&rctx{m: m}).sameUnion(a, b) }
 
 func (c *rctx) sameUnion(a, b *Union) bool {
 	if a == b {
@@ -280,6 +547,7 @@ func (c *rctx) sameUnion(a, b *Union) bool {
 	for _, v := range a.Variants {
 		found := false
 		for j, w := range b.Variants {
+			c.m.Tick()
 			if !used[j] && c.sameRec(v, w) {
 				used[j], found = true, true
 				break
@@ -302,9 +570,12 @@ func (c *rctx) sameUnion(a, b *Union) bool {
 // the references unfolded that step 8 unfolded; a reference it kept stands
 // beside the result and gives no variant. Past the bound of pairs it panics
 // with PairLimit, as Join does.
-func Unite(a, b *Type) *Type {
+func Unite(a, b *Type) *Type { return (*Meter)(nil).Unite(a, b) }
+
+// Unite is Unite, metered.
+func (m *Meter) Unite(a, b *Type) *Type {
 	if len(a.refs) == 0 && len(b.refs) == 0 {
-		return uniteMap(Join(a, b), a, b)
+		return uniteMap(m, m.Join(a, b), a, b)
 	}
 	switch {
 	case a.any || b.any:
@@ -314,13 +585,13 @@ func Unite(a, b *Type) *Type {
 	case b.IsNever():
 		return a
 	}
-	j, at8 := (&rctx{}).joinRefsAt(a, b)
+	j, at8 := (&rctx{m: m}).joinRefsAt(a, b)
 	if !at8 {
 		return j
 	}
-	ap, _ := splitRefs(a, b)
-	bp, _ := splitRefs(b, a)
-	return uniteMap(j, ap, bp)
+	ap, _ := splitRefs(m, a, b)
+	bp, _ := splitRefs(m, b, a)
+	return uniteMap(m, j, ap, bp)
 }
 
 // uniteMap gives j, the Join of a and b, F5's map alternative of Unite: the
@@ -328,9 +599,14 @@ func Unite(a, b *Type) *Type {
 // that is the same by structure as one taken before, when two or more are
 // left and form a tagged union (4.5). Each test of two variants and each
 // Join of the flat is a computation of its own (F17 12.5 item 9).
-func uniteMap(j, a, b *Type) *Type {
+func uniteMap(m *Meter, j, a, b *Type) *Type {
 	if a.any || b.any || a.rec == nil || b.rec == nil {
 		return j
+	}
+	if !plainOnly {
+		if r, ok := uniteInsert(m, j, a, b); ok {
+			return r
+		}
 	}
 	var vs []*Record
 	todo := append(append([]*Record(nil), variants(a)...), variants(b)...)
@@ -346,7 +622,8 @@ func uniteMap(j, a, b *Type) *Type {
 	for _, v := range todo {
 		dup := false
 		for _, w := range vs {
-			if sameRec(v, w) {
+			m.Tick()
+			if sameRec(m, v, w) {
 				dup = true
 				break
 			}
@@ -356,13 +633,98 @@ func uniteMap(j, a, b *Type) *Type {
 		}
 	}
 	if len(vs) >= 2 {
-		if u, ok := newUnion(vs); ok {
+		if u, ok := newUnion(m, vs); ok {
 			c := j.clone()
-			c.rec, c.uni = flatOf(u.Variants), u
+			c.rec, c.uni = flatOfUnion(m, u), u
 			return c
 		}
 	}
 	return j
+}
+
+// uniteInsert is uniteMap when a's map alternative is an ordered union
+// whose flat was made key by key, and b's is one record v, with no
+// reference in either, that requires a's tag with a set of strings that
+// falls between the sets of two variants of a. Then v is the same as no
+// variant of a, as their tags differ; the tag of a's variants and v is a's
+// (a lesser key that is no tag of a's variants is none of theirs and v's);
+// and v goes in at its place in the order. The flat, made key by key from
+// the variants, is the Join of a's flat and v, which is j's record: a Join
+// of records with no reference is the same in any order. Otherwise false.
+// TestUniteInsertMatchesUniteMap compares it with the steps of uniteMap.
+func uniteInsert(m *Meter, j, a, b *Type) (*Type, bool) {
+	u := a.uni
+	if u == nil || !u.ordered || u.stats == nil || b.uni != nil || j.rec == nil || j.uni != nil ||
+		hasDeepRefs(a) || hasDeepRefs(b) {
+		return nil, false
+	}
+	v := b.rec
+	if !v.Rest.IsNever() || v.Closable {
+		return nil, false
+	}
+	for _, f := range v.Fields {
+		m.Tick()
+		if f.Fill != nil {
+			return nil, false
+		}
+	}
+	g, ok := v.field(u.Tag)
+	if !ok || g.Optional || !litOnly(g.Type) || len(g.Type.lits) == 0 {
+		return nil, false
+	}
+	set := g.Type.lits
+	vs := u.Variants
+	p := sort.Search(len(vs), func(i int) bool { return tagSet(vs[i], u.Tag)[0] > set[0] })
+	if p > 0 {
+		if prev := tagSet(vs[p-1], u.Tag); prev[len(prev)-1] >= set[0] {
+			return nil, false
+		}
+	}
+	if p < len(vs) && tagSet(vs[p], u.Tag)[0] <= set[len(set)-1] {
+		return nil, false
+	}
+	// The stats of j's record, whose keys are those of a's flat and of v.
+	flat := a.rec
+	st := make([]keyStat, 0, len(j.rec.Fields))
+	i, k := 0, 0
+	for i < len(flat.Fields) || k < len(v.Fields) {
+		m.Tick()
+		switch {
+		case k >= len(v.Fields) || (i < len(flat.Fields) && flat.Fields[i].Key < v.Fields[k].Key):
+			st = append(st, u.stats[i])
+			i++
+		case i >= len(flat.Fields) || v.Fields[k].Key < flat.Fields[i].Key:
+			f := v.Fields[k]
+			s := keyStat{n: 1, same: f.Key != u.Tag && !hasDocs(f.Type)}
+			if f.Optional {
+				s.opt = 1
+			}
+			st = append(st, s)
+			k++
+		default:
+			f, s := v.Fields[k], u.stats[i]
+			s.n++
+			if f.Optional {
+				s.opt++
+			}
+			s.same = s.same && f.Type == flat.Fields[i].Type
+			st = append(st, s)
+			i, k = i+1, k+1
+		}
+	}
+	if len(st) != len(j.rec.Fields) {
+		return nil, false
+	}
+	nvs := make([]*Record, 0, len(vs)+1)
+	nvs = append(append(append(nvs, vs[:p]...), v), vs[p:]...)
+	ls := u.tagType.lits
+	q := sort.SearchStrings(ls, set[0])
+	lits := make([]string, 0, len(ls)+len(set))
+	lits = append(append(append(lits, ls[:q]...), set...), ls[q:]...)
+	nu := &Union{Variants: nvs, Tag: u.Tag, tagType: &Type{str: strLits, lits: lits}, ordered: true, stats: st}
+	c := j.clone()
+	c.rec, c.uni = j.rec, nu
+	return c, true
 }
 
 // keyType is the type of a key in a record: its field's type, else the
@@ -381,21 +743,56 @@ func keyType(r *Record, k string) *Type {
 // the flat of the variants either leaves, passes the bound of pairs, both
 // are never, so the test of the field gives no fact, true or false (F17
 // 12.5 item 10).
-func HitAll(t *Type, f string, s []string) (hit, all *Type) {
+func HitAll(t *Type, f string, s []string) (hit, all *Type) { return (*Meter)(nil).HitAll(t, f, s) }
+
+// HitAll is HitAll, metered.
+func (m *Meter) HitAll(t *Type, f string, s []string) (hit, all *Type) {
+	if u := t.uni; u != nil && len(t.refs) == 0 && u.Tag == f && u.ordered && !plainOnly {
+		// f is the tag: the type of f in a variant is its tag set, which
+		// is not disjoint from S when it holds a string of S, and surely
+		// fits S when each of its strings is in S. The variants of the
+		// strings of S are found by their tags, not tested one by one.
+		ss := Lit(s...).lits
+		var hi, ai []int
+		for _, str := range ss {
+			m.Tick()
+			if i := findVariant(u, str); i >= 0 && (len(hi) == 0 || hi[len(hi)-1] != i) {
+				hi = append(hi, i)
+			}
+		}
+		sort.Ints(hi)
+		for _, i := range hi {
+			in := true
+			for _, l := range tagSet(u.Variants[i], f) {
+				m.Tick()
+				if !contains(ss, l) {
+					in = false
+					break
+				}
+			}
+			if in {
+				ai = append(ai, i)
+			}
+		}
+		if Guard(func() { hit, all = m.pick(t, hi), m.pick(t, ai) }) {
+			return Never, Never
+		}
+		return hit, all
+	}
 	lit := Lit(s...)
 	var hs, as []*Record
 	limit := Guard(func() {
 		for _, v := range variants(t) {
-			if !Disjoint(keyType(v, f), lit) {
+			if !m.Disjoint(keyType(v, f), lit) {
 				hs = append(hs, v)
 			}
 		}
 		for _, v := range variants(t) {
-			if g, ok := v.field(f); ok && !g.Optional && SurelyFits(g.Type, lit) {
+			if g, ok := v.field(f); ok && !g.Optional && m.SurelyFits(g.Type, lit) {
 				as = append(as, v)
 			}
 		}
-		hit, all = MapOfVariants(hs), MapOfVariants(as)
+		hit, all = m.MapOfVariants(hs), m.MapOfVariants(as)
 	})
 	if limit {
 		return Never, Never
@@ -407,8 +804,12 @@ func HitAll(t *Type, f string, s []string) (hit, all *Type) {
 func TagType(u *Union) *Type { return u.tagType }
 
 // VariantOf is the variant whose tag set holds s, or nil.
-func VariantOf(u *Union, s string) *Record {
+func VariantOf(u *Union, s string) *Record { return (*Meter)(nil).VariantOf(u, s) }
+
+// VariantOf is VariantOf, metered.
+func (m *Meter) VariantOf(u *Union, s string) *Record {
 	for _, v := range u.Variants {
+		m.Tick()
 		if contains(tagSet(v, u.Tag), s) {
 			return v
 		}

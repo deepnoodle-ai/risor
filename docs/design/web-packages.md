@@ -113,8 +113,8 @@ interface RisorEnvironment {
   release(): void;
 }
 
-function workerService(options?: { worker?: () => Worker; graceMs?: number }): RisorService;
-function localService(): RisorService;   // main thread; for Node, tests, and small pages
+function workerService(options?: { worker?: () => Worker; graceMs?: number; checkTimeoutMs?: number | null }): RisorService;
+function localService(options?: { checkTimeoutMs?: number | null }): RisorService;   // main thread; for Node, tests, and small pages
 function describeSample(sample: Record<string, unknown>, options?: { groups?: string[] }): Description;
 ```
 
@@ -130,9 +130,18 @@ function describeSample(sample: Record<string, unknown>, options?: { groups?: st
 - **A released environment opens again on its next call.** React's
   StrictMode releases in an effect's cleanup and then uses the same object;
   the browser test found this.
+- **A check has a deadline**: the service option `checkTimeoutMs`, default
+  2,000 ms, `null` for none. It is the host's check deadline (05 Part E,
+  `checkDeadlineMs`), passed to every check the service makes. The check of
+  a text can be slow by the text's shape alone, and the service checks text
+  it did not write. Past the deadline, `check` and `validate` give one
+  problem, `check-limit` ("the check passed its deadline"), with no offsets;
+  `run` gives it with the stage `compile`; `complete` gives no items and
+  `hover` gives `null`. A run with `check: false` has no check, so its check
+  deadline is 0.
 - **The worker client** sends each request with an id and keeps one timer
-  per run: its `timeoutMs` plus a grace (default 1,500 ms, as the site uses
-  today). The timer starts when the run is sent to a worker that has
+  per run: its `timeoutMs`, plus the check deadline when the run is checked,
+  plus a grace (default 1,500 ms, as the site uses today). The timer starts when the run is sent to a worker that has
   answered once. A new worker gets each environment's `open` before any
   other request, so the first answer comes once the worker has loaded, and
   its download and start, up to `loadTimeoutMs`, do not count against the
@@ -149,9 +158,11 @@ function describeSample(sample: Record<string, unknown>, options?: { groups?: st
   again every other request that was in flight: a check, complete, hover,
   validate, format or queued run. Each of these settles from the new
   worker, so no promise waits forever. A test holds a check in flight
-  while a run times out, and gets the check's answer from the new worker. Check, complete and
-  hover have no deadline of their own (#635); the checker is bounded by the source
-  size.
+  while a run times out, and gets the check's answer from the new worker.
+  Check, complete and hover end at the check deadline above, in the worker,
+  so no timer of the client is needed for them. Before the deadline (#635)
+  they had none, and the checker was taken to be bounded by the source size;
+  it is not, as the check cost corpora showed.
 - **Each editor has its own environment.** `service.environment(d)` returns
   a new object on each call, and each `risor(...)` extension and each React
   hook calls it once. Two editors with the same description never supersede
@@ -315,7 +326,7 @@ a plain file and the editor theme is CodeMirror's own `EditorView.theme`.
 | Package | Tests |
 | --- | --- |
 | `@deepnoodle/risor` | The suite, as today. `tokens`: unit tests over every class, and the cover test over every program of the suite. CI packs the package. |
-| `@deepnoodle/risor-service` | `node --test` on `localService`: position conversion with astral characters, the JSON tree, `describeSample` (with the cases of the site's `typeOfJSON`). The worker client against a fake `Worker`: timeout, restart, re-sent environments, superseded requests. |
+| `@deepnoodle/risor-service` | `node --test` on `localService`: position conversion with astral characters, the JSON tree, `describeSample` (with the cases of the site's `typeOfJSON`). The worker client against a fake `Worker`: timeout, restart, re-sent environments, superseded requests, the check deadline sent with each environment and added to a checked run's timer. The check deadline on `localService`: `check-limit` from check, validate and run, nothing from complete and hover. |
 | `@deepnoodle/risor-codemirror` | `node --test` with an `EditorState` (no DOM): decorations for each class, lint ranges in UTF-16, single-line filter. |
 | `@deepnoodle/risor-react`, `@deepnoodle/risor-mantine` | Server rendering to a string; one browser test in Playwright over `examples/react-vite`: type, see a mark, accept a completion, validate on submit, run, see the tree, stop a run that loops. A size check: esbuild bundles `RisorInput` with CodeMirror, React and Mantine external, so it measures the Risor packages and `@deepnoodle/risor/tokens`. It is at most 20 KB gzipped. |
 

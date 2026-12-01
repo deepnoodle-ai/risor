@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/deepnoodle-ai/risor/go/v3/internal/check"
 	"github.com/deepnoodle-ai/risor/go/v3/internal/diag"
 	"github.com/deepnoodle-ai/risor/go/v3/internal/eval"
 	"github.com/deepnoodle-ai/risor/go/v3/internal/hooks"
@@ -133,9 +134,11 @@ type OpaqueType struct {
 
 func (o OpaqueType) apply(e *Env) { e.addOpaque(o) }
 
-// Limits declares the limits of a run (03-host.md 3.6). A zero field keeps
-// the default: 1,000,000 steps, 1,000,000 units, no deadline, depth 200.
-// NoLimit turns the step or allocation limit off; ZeroLimit sets a limit of 0.
+// Limits declares the limits of a run (03-host.md 3.6), and the check
+// deadline. A zero field keeps the default, or what a parent environment
+// set: 1,000,000 steps, 1,000,000 units, no deadline, depth 200, no check
+// deadline. NoLimit turns the step or allocation limit or the check deadline
+// off; ZeroLimit sets a limit of 0.
 type Limits struct {
 	// Steps is the step limit (0 keeps the default 1,000,000; NoLimit turns
 	// it off; ZeroLimit sets 0).
@@ -149,6 +152,14 @@ type Limits struct {
 	// Depth is the maximum call and value-walk depth, from 1 to 400 (0 keeps
 	// the default 200).
 	Depth int
+	// CheckDeadline is the wall-clock time each check may take, from its
+	// start (05-types.md 20.8): Check, Compile, Load, Complete and Hover.
+	// Past it a check fails with one check-limit diagnostic, of phase check
+	// and with no span; Complete and Hover give their empty result. It is
+	// off by default. 0 keeps the default or the parent's; NoLimit turns it
+	// off; ZeroLimit sets 0, which fails every check. A run does not read
+	// it. A host that checks text it did not write sets it.
+	CheckDeadline time.Duration
 }
 
 func (l Limits) apply(e *Env) {
@@ -178,6 +189,17 @@ func (l Limits) apply(e *Env) {
 			e.errf(diag.CodeBadLimit, fmt.Sprintf("the depth limit must be from 1 to %d", diag.MaxDepth))
 		}
 		e.limits.Depth = l.Depth
+	}
+	switch d := l.CheckDeadline; {
+	case d == 0:
+	case d == NoLimit:
+		e.checkTimed, e.checkDeadline = false, 0
+	case d == ZeroLimit:
+		e.checkTimed, e.checkDeadline = true, 0
+	case d < 0:
+		e.errf(diag.CodeBadLimit, "the check deadline must be 0 or more")
+	default:
+		e.checkTimed, e.checkDeadline = true, d
 	}
 }
 
@@ -277,6 +299,10 @@ type Env struct {
 	removed map[string]bool
 	reject  []string
 	limits  eval.Limits
+	// checkDeadline is the check deadline (05-types.md 20.8), set when
+	// checkTimed is.
+	checkDeadline time.Duration
+	checkTimed    bool
 	// untyped turns the typed layer off (package F11).
 	untyped bool
 	// parent is the environment a child was made from; scopeKeys holds
@@ -311,6 +337,7 @@ func NewEnv(decls ...Decl) (*Env, error) {
 // parent does not change.
 func (e *Env) With(decls ...Decl) (*Env, error) {
 	c := &Env{version: e.version, versionSet: e.versionSet, reject: e.reject, limits: e.limits, untyped: e.untyped, parent: e,
+		checkDeadline: e.checkDeadline, checkTimed: e.checkTimed,
 		facts: e.facts,
 		vars:  map[string]*varDecl{}, funcs: map[string]*funcDecl{}, opaque: map[string]*opaqueDecl{},
 		removed: map[string]bool{}}
@@ -633,12 +660,21 @@ func (e *Env) checkClashes() {
 // reads, so a host may compile many programs in short-lived children and run
 // them later.
 func (e *Env) Compile(x *Expr, opts ...CheckOption) (*Program, error) {
-	return e.compile(x, opts, nil)
+	return e.compile(context.Background(), x, opts, nil)
+}
+
+// CompileContext is Compile with a cancellation signal for its check
+// (05-types.md 20.8): when ctx is done before the check ends, the compile
+// fails with check-limit, of phase check and with no span, the only
+// diagnostic. The check deadline of Limits applies to Compile and
+// CompileContext alike. The program does not keep ctx: Run takes its own.
+func (e *Env) CompileContext(ctx context.Context, x *Expr, opts ...CheckOption) (*Program, error) {
+	return e.compile(ctx, x, opts, nil)
 }
 
 // compile compiles x. entry, when not nil, adjusts the run's configuration
 // for a REPL entry.
-func (e *Env) compile(x *Expr, opts []CheckOption, entry func(*eval.Config)) (*Program, error) {
+func (e *Env) compile(ctx context.Context, x *Expr, opts []CheckOption, entry func(*eval.Config)) (*Program, error) {
 	c := e.cached()
 	if len(c.missing) > 0 {
 		return nil, &Error{Diagnostics: c.missing}
@@ -646,7 +682,7 @@ func (e *Env) compile(x *Expr, opts []CheckOption, entry func(*eval.Config)) (*P
 	cfg := new(eval.Config)
 	*cfg = c.cfg
 	names, varNames := c.names, c.varNames
-	res, cr, err := e.analyze(x, names, varNames, opts)
+	res, cr, err := e.analyze(ctx, x, names, varNames, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -664,7 +700,10 @@ func (e *Env) compile(x *Expr, opts []CheckOption, entry func(*eval.Config)) (*P
 	prog := &Program{p: p, dynamic: dynamicSpans(x, cr), host: hostSpans(x, cr), val: valueSpans(x, cr),
 		entries: entries, entryMap: entryMap}
 	if cr != nil {
-		prog.result = sync.OnceValue(func() *CheckResult { return checkResult(x, res, cr) })
+		// The program keeps only what its check result is made from, not
+		// the check's sets of spans, which the maps above hold already.
+		kept := &check.Result{Type: cr.Type, Sites: cr.Sites, EntryTypes: cr.EntryTypes}
+		prog.result = sync.OnceValue(func() *CheckResult { return checkResult(x, res, kept) })
 	}
 	return prog, nil
 }
@@ -746,7 +785,7 @@ func init() {
 // to hold for the next entry.
 func runEntry(ctx context.Context, env, expr any, vars eval.Vars, held [][]any) (any, [][]any, error) {
 	e, x := env.(*Env), expr.(*Expr)
-	p, err := e.compile(x, nil, func(cfg *eval.Config) {
+	p, err := e.compile(ctx, x, nil, func(cfg *eval.Config) {
 		cfg.Entry, cfg.Held = true, held
 	})
 	if err != nil {

@@ -177,7 +177,7 @@ func load(ctx context.Context, env *Env, source string, vars Vars, t *Type, opts
 	if t != nil {
 		copts = append(copts, ExpectType(*t))
 	}
-	prog, err := env.Compile(x, copts...)
+	prog, err := env.CompileContext(ctx, x, copts...)
 	if err != nil {
 		e := err.(*Error)
 		step := StepCheck

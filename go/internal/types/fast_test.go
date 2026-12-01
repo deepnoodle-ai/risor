@@ -18,7 +18,7 @@ import (
 func foldFlat(vs []*Record) *Record {
 	r := vs[0]
 	for _, v := range vs[1:] {
-		r = joinRec(r, v)
+		r = joinRec(nil, r, v)
 	}
 	return r
 }
@@ -94,12 +94,12 @@ func TestFlatPlainIsTheFold(t *testing.T) {
 			vs[i] = r
 		}
 		want := foldFlat(vs)
-		if got, ok := flatPlain(vs); ok {
+		if got, ok := flatPlain(nil, vs); ok {
 			plain++
 			assert.Equal(t, describeRec(got, 0), describeRec(want, 0))
 			assert.True(t, got.Rest == want.Rest)
 		}
-		assert.Equal(t, describeRec(flatOf(vs), 0), describeRec(want, 0))
+		assert.Equal(t, describeRec(flatOf(nil, vs), 0), describeRec(want, 0))
 	}
 	assert.True(t, plain > 30_000)
 }

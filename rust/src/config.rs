@@ -185,7 +185,9 @@ fn run_steps<T>(
         ));
     }
     // Step 2: always with the check.
-    let (program, _) = compile_checked(env, parsed, &Want::Type(ty.clone()))
+    // 5.2 step 2 and 20.8 item 6: the check has the environment's check
+    // deadline, and the load's signal (5.1) cancels it as it does the run.
+    let (program, _) = compile_checked(env, parsed, &Want::Type(ty.clone()), run.cancel.as_ref())
         .map_err(|e| fail(STEP_CHECK, e.diagnostics, None))?;
     // Step 3.
     let out = program.outcome_with(vars, run);

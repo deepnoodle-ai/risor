@@ -6,7 +6,8 @@
 
 import type * as A from "../syntax/ast.ts";
 import type { Env, Expected } from "../host/api.ts";
-import { envAssistCheck, envDocOf, envExpectedType, envOf, printSignature } from "../host/api.ts";
+import { envAssistCheck, envCheckDeadlineMs, envDocOf, envExpectedType, envOf, printSignature } from "../host/api.ts";
+import { CheckStop, withCheckBudget } from "../types/budget.ts";
 import { ParseError } from "../syntax/diagnostic.ts";
 import { lexCut } from "../syntax/lexer.ts";
 import { parse, parseTokens } from "../syntax/parser.ts";
@@ -431,10 +432,36 @@ function recordDoc(r: { [k: string]: unknown }): string | null {
 
 // ---- completion (f12 3.5 to 3.12) ------------------------------------------------
 
+/**
+ * Run f, a completion or a hover, under the environment's check deadline (05
+ * 20.8 item 6): past it, `empty`. A check that stopped gives its result with
+ * no types, so the rest of f is not run on it.
+ */
+function bounded<T>(env: Env, empty: T, f: () => T): T {
+  try {
+    return withCheckBudget(envCheckDeadlineMs(env), undefined, f);
+  } catch (e) {
+    if (e instanceof CheckStop) return empty;
+    throw e;
+  }
+}
+
+/** The check of assist, which throws CheckStop when the check stopped (05 20.8). */
+function assistCheck(env: Env, prog: A.Program, returns: Expected | undefined, sourceLength: number): { resolution: Resolution; check: CheckResult } {
+  const r = envAssistCheck(env, prog, returns, sourceLength);
+  if (r.check.stopped !== undefined) throw new CheckStop(r.check.stopped);
+  return r;
+}
+
 /** Completion at a position (f12 3.1). */
 export function complete(env: Env, text: string, pos: Position, returns?: Expected, limit: number = SOURCE_LIMIT): CompletionResult {
   // f12 3.1 item 5: over the source limit, or given a limit out of range, an empty list at the position.
-  if (!validSourceLimit(limit) || !withinSourceLimit(text, limit)) return { span: [pos.line, pos.column, pos.line, pos.column], items: [] };
+  const empty: CompletionResult = { span: [pos.line, pos.column, pos.line, pos.column], items: [] };
+  if (!validSourceLimit(limit) || !withinSourceLimit(text, limit)) return empty;
+  return bounded(env, empty, () => complete0(env, text, pos, returns));
+}
+
+function complete0(env: Env, text: string, pos: Position, returns?: Expected): CompletionResult {
   const src = new Source(text);
   const cut = offsetOf(src, pos);
   const span = (a: number, b: number): LineSpan => src.lineSpan({ start: a, end: b });
@@ -499,7 +526,7 @@ export function complete(env: Env, text: string, pos: Position, returns?: Expect
     if (prev !== undefined && prev.kind === "punct" && (prev.text === "." || prev.text === "?.")) return result([]);
     return result(envNames(env, new Set()));
   }
-  const { resolution, check } = envAssistCheck(env, prog, returns, before.length);
+  const { resolution, check } = assistCheck(env, prog, returns, before.length);
   const ctx = new Context(env, prog, resolution, check, returns);
   if (holeString !== null) ctx.holeQuote = holeString.quote;
   return result(ctx.candidates(hole, holeString !== null));
@@ -920,6 +947,10 @@ function escapeIn(v: string, quote: string): string {
 export function hover(env: Env, text: string, pos: Position, returns?: Expected, limit: number = SOURCE_LIMIT): HoverResult | null {
   // f12 3.1 item 5: over the source limit, or given a limit out of range, no hover.
   if (!validSourceLimit(limit) || !withinSourceLimit(text, limit)) return null;
+  return bounded(env, null, () => hover0(env, text, pos, returns));
+}
+
+function hover0(env: Env, text: string, pos: Position, returns?: Expected): HoverResult | null {
   const src = new Source(text);
   const at = offsetOf(src, pos);
   if (at < 0 || at >= src.length) return null;
@@ -957,7 +988,7 @@ export function hover(env: Env, text: string, pos: Position, returns?: Expected,
     prog = repair(ts, progSrc);
   }
   if (prog === null) return null;
-  const { resolution, check } = envAssistCheck(env, prog, returns, progSrc.length);
+  const { resolution, check } = assistCheck(env, prog, returns, progSrc.length);
   return hoverRecord(env, prog, resolution, check, { start: ws, end: we }, src);
 }
 

@@ -113,8 +113,14 @@ export function toCodePoints(text: string): Uint32Array {
 
 /** A JavaScript string from a range of code points. */
 export function fromCodePoints(cps: ArrayLike<number>, start = 0, end = cps.length): string {
-  let s = "";
   const CHUNK = 4096;
+  if (end - start === 1) return String.fromCodePoint(cps[start]);
+  // A short range at once, with no copy of its code points.
+  if (end - start <= CHUNK) {
+    if (cps instanceof Uint32Array) return String.fromCodePoint.apply(null, cps.subarray(start, end) as unknown as number[]);
+    if (start === 0 && end === cps.length && Array.isArray(cps)) return String.fromCodePoint.apply(null, cps);
+  }
+  let s = "";
   for (let i = start; i < end; i += CHUNK) {
     const j = Math.min(end, i + CHUNK);
     const part: number[] = [];

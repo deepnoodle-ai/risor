@@ -9,7 +9,8 @@
 // deep native stack; a type with no reference anywhere takes the Core path.
 
 import type { TypeNode } from "./typetext.ts";
-import { compareText, cpLength, cutText, jsonString, PARAM_LIMIT } from "../value/value.ts";
+import { compareText, cpLength, cutText, jsonString, PARAM_LIMIT, size as textSize } from "../value/value.ts";
+import { tick, ticks } from "./budget.ts";
 
 export interface Field {
   /** The field's type: Join(base, fill) when it carries a fill. */
@@ -280,6 +281,8 @@ const refDeepMemo = new WeakMap<object, boolean>();
 /** Whether a reference stands anywhere in the type, without following one. */
 export function hasRefDeep(t: Type): boolean {
   if (isAny(t)) return false;
+  // A type with no reference, list or map among its alternatives has none at any depth: nothing to keep.
+  if (t.refs === undefined && t.list === undefined && t.map === undefined) return false;
   const m = refDeepMemo.get(t);
   if (m !== undefined) return m;
   let out = t.refs !== undefined;
@@ -293,7 +296,14 @@ function recHasRef(r: Rec): boolean {
   const m = refDeepMemo.get(r);
   if (m !== undefined) return m;
   let out = hasRefDeep(r.rest);
-  if (!out) for (const f of r.fields.values()) if (hasRefDeep(f.type)) { out = true; break; }
+  if (!out && r.fields instanceof FieldView) out = r.fields.count(r.fields.line.ref) > 0;
+  else if (!out) for (const f of r.fields.values()) {
+    tick();
+    if (hasRefDeep(f.type)) {
+      out = true;
+      break;
+    }
+  }
   refDeepMemo.set(r, out);
   return out;
 }
@@ -315,6 +325,7 @@ export function someReachable(t: Type | readonly Type[], visit: (x: Type) => boo
   if (Array.isArray(t)) for (let i = t.length - 1; i >= 0; i--) push(t[i]);
   else push(t as Type);
   while (stack.length > 0) {
+    tick();
     const x = stack.pop()!;
     if (visit(x)) return true;
     if (isAny(x)) continue;
@@ -323,7 +334,10 @@ export function someReachable(t: Type | readonly Type[], visit: (x: Type) => boo
     for (const r of recs) {
       if (seen.has(r)) continue;
       seen.add(r);
-      for (const f of r.fields.values()) push(f.type);
+      for (const f of r.fields.values()) {
+        tick();
+        push(f.type);
+      }
       push(r.rest);
     }
     for (const r of x.refs ?? []) {
@@ -370,6 +384,7 @@ function drive<T>(g: G<T>): T {
   const stack: G<unknown>[] = [g];
   let input: unknown = undefined;
   for (;;) {
+    tick();
     const top = stack[stack.length - 1];
     const r = top.next(input);
     if (r.done === true) {
@@ -432,6 +447,7 @@ class Comp {
     if (m !== undefined) return m;
     let k = "{";
     for (const key of sortedKeys(r)) {
+      tick();
       const f = r.fields.get(key)!;
       k += JSON.stringify(key) + (f.optional ? "?" : "") + ":" + this.tid(f.type) + ",";
     }
@@ -482,6 +498,7 @@ const keysMemo = new WeakMap<Rec, string[]>();
 export function sortedKeys(r: Rec): string[] {
   let ks = keysMemo.get(r);
   if (ks === undefined) {
+    ticks(r.fields.size);
     ks = [...r.fields.keys()].sort(compareText);
     keysMemo.set(r, ks);
   }
@@ -489,16 +506,51 @@ export function sortedKeys(r: Rec): string[] {
 }
 
 const printedVariants = new WeakMap<Union, readonly Rec[]>();
+const leastTagMemo = new WeakMap<Rec, string>();
 
-/** The variants of a map alternative in the order of printing (f05 2.4). */
+/** The least string of a variant's tag set (f05 2.4). */
+function leastTag(v: Rec, tag: string): string {
+  let s = leastTagMemo.get(v);
+  if (s === undefined) {
+    const set = tagSetOf(v, tag);
+    ticks(set.size);
+    for (const x of set) if (s === undefined || compareText(x, s) < 0) s = x;
+    leastTagMemo.set(v, s!);
+  }
+  return s!;
+}
+
+/**
+ * The variants of a map alternative in the order of printing (f05 2.4): by
+ * the least string of each tag set. Tag sets share no string, so no two
+ * variants tie. A union grown from another (uniteGrow) merges the other's
+ * order with its added variants.
+ */
 export function variantsPrinted(t: Alts): readonly Rec[] {
   if (t.union === undefined) return t.map ? [t.map] : [];
-  let vs = printedVariants.get(t.union);
+  const u = t.union;
+  let vs = printedVariants.get(u);
   if (vs === undefined) {
-    const tag = t.union.tag;
-    const least = (v: Rec) => [...tagSetOf(v, tag)].sort(compareText)[0];
-    vs = [...t.union.variants].sort((x, y) => compareText(least(x), least(y)));
-    printedVariants.set(t.union, vs);
+    const tag = u.tag;
+    const g = grownFrom.get(u);
+    const before = g === undefined ? undefined : printedVariants.get(g.from);
+    if (g !== undefined && before !== undefined) {
+      ticks(g.added.length + before.length);
+      const added = [...g.added].sort((x, y) => compareText(leastTag(x, tag), leastTag(y, tag)));
+      const out: Rec[] = [];
+      let i = 0;
+      for (const v of added) {
+        const lv = leastTag(v, tag);
+        while (i < before.length && compareText(leastTag(before[i], tag), lv) < 0) out.push(before[i++]);
+        out.push(v);
+      }
+      while (i < before.length) out.push(before[i++]);
+      vs = out;
+    } else {
+      ticks(u.variants.length);
+      vs = [...u.variants].sort((x, y) => compareText(leastTag(x, tag), leastTag(y, tag)));
+    }
+    printedVariants.set(u, vs);
   }
   return vs;
 }
@@ -529,7 +581,11 @@ function recHasDesc(r: Rec): boolean {
   if (m !== undefined) return m;
   descMemo.set(r, false);
   let out = hasDesc(r.rest);
-  if (!out) for (const f of r.fields.values()) if (f.desc !== undefined || hasDesc(f.type)) { out = true; break; }
+  // No test of the check deadline here: a value kept for t before it is known must not be left by a stop.
+  if (!out) for (const f of r.fields.values()) if (f.desc !== undefined || hasDesc(f.type)) {
+    out = true;
+    break;
+  }
   descMemo.set(r, out);
   return out;
 }
@@ -549,6 +605,277 @@ function oneSide(f: Field, rest: Type): Field {
   return { type, optional: false, base: isNever(rest) ? f.base! : join(f.base!, rest), fill: f.fill };
 }
 
+// ---- Records of a chain of Joins (05 20.7) ------------------------------------------
+
+/** A field that a Join with a record lacking its key, of rest never, gives back unchanged (oneSide). */
+function settled(f: Field): boolean {
+  return f.desc === undefined && (f.fill === undefined ? f.optional : !f.optional);
+}
+
+/** Counts kept for each field of a line, summed over a range at once. */
+interface Measure {
+  /** The field's part of the size of its record (recSize): its key's text and its type. */
+  size: number;
+  /** 1 when the field is not settled. */
+  open: number;
+  /** 1 when the field is not optional (Falsy reads it). */
+  required: number;
+  /** 1 when the field's type has a reference at some depth (recHasRef). */
+  ref: number;
+}
+
+/** Sums of a measure from place 0: back[i] over places [0, i), front[j] over places [-j, 0). */
+class Sums {
+  readonly back: number[] = [0];
+  readonly front: number[] = [0];
+  /** The sum below place p: P(p), so that the sum over [lo, hi) is P(hi) - P(lo). */
+  below(p: number): number {
+    return p >= 0 ? this.back[p] : -this.front[-p];
+  }
+  over(lo: number, hi: number): number {
+    return this.below(hi) - this.below(lo);
+  }
+  pushBack(x: number): void {
+    this.back.push(this.back[this.back.length - 1] + x);
+  }
+  pushFront(x: number): void {
+    this.front.push(this.front[this.front.length - 1] + x);
+  }
+}
+
+function measure(k: string, f: Field): Measure {
+  return { size: textSize(k) + typeSize(f.type), open: settled(f) ? 0 : 1, required: f.optional ? 0 : 1, ref: hasRefDeep(f.type) ? 1 : 0 };
+}
+
+/**
+ * The fields of the records of a chain of Joins, each of which adds keys after
+ * the keys of the record before it (`x ?? {a0: 1} ?? {a1: 1} ...`, the items
+ * of a list) or before them (the branches of `c ? {a0: 1} : c ? {a1: 1} :
+ * ...`, joined from the innermost): each key once, with its field and its
+ * place. A record of the chain is a range of places and never changes; a Join
+ * that extends the newest record of a line, at the end it extends, writes
+ * into the line in place. So the n records of a chain of n Joins are held in
+ * space and time n, not n² (05 20.7: no work grows with the expansion of a
+ * type). Places run from -front.length to back.length.
+ */
+class FieldLine {
+  readonly backKeys: string[] = [];
+  readonly backFields: Field[] = [];
+  readonly frontKeys: string[] = [];
+  readonly frontFields: Field[] = [];
+  readonly index = new Map<string, number>();
+  readonly size = new Sums();
+  readonly open = new Sums();
+  readonly required = new Sums();
+  readonly ref = new Sums();
+
+  get lo(): number {
+    return -this.frontKeys.length;
+  }
+  get hi(): number {
+    return this.backKeys.length;
+  }
+  key(p: number): string {
+    return p >= 0 ? this.backKeys[p] : this.frontKeys[-p - 1];
+  }
+  field(p: number): Field {
+    return p >= 0 ? this.backFields[p] : this.frontFields[-p - 1];
+  }
+  /** Add the fields after the last place, in order. Their measures are made first, so a stop leaves the line whole. */
+  pushBack(add: readonly [string, Field][]): void {
+    const ms = add.map(([k, f]) => measure(k, f));
+    for (let i = 0; i < add.length; i++) {
+      const [k, f] = add[i];
+      this.index.set(k, this.backKeys.length);
+      this.backKeys.push(k);
+      this.backFields.push(f);
+      this.sum(ms[i], false);
+    }
+  }
+  /** Add the fields before the first place, so that they stand in order before it. */
+  pushFront(add: readonly [string, Field][]): void {
+    const ms = add.map(([k, f]) => measure(k, f));
+    for (let i = add.length - 1; i >= 0; i--) {
+      const [k, f] = add[i];
+      this.frontKeys.push(k);
+      this.frontFields.push(f);
+      this.index.set(k, -this.frontKeys.length);
+      this.sum(ms[i], true);
+    }
+  }
+  private sum(m: Measure, front: boolean): void {
+    if (front) {
+      this.size.pushFront(m.size);
+      this.open.pushFront(m.open);
+      this.required.pushFront(m.required);
+      this.ref.pushFront(m.ref);
+    } else {
+      this.size.pushBack(m.size);
+      this.open.pushBack(m.open);
+      this.required.pushBack(m.required);
+      this.ref.pushBack(m.ref);
+    }
+  }
+}
+
+/** The fields of a record of a FieldLine: the places [lo, hi). */
+class FieldView implements ReadonlyMap<string, Field> {
+  readonly line: FieldLine;
+  readonly lo: number;
+  readonly hi: number;
+  readonly size: number;
+
+  constructor(line: FieldLine, lo: number, hi: number) {
+    this.line = line;
+    this.lo = lo;
+    this.hi = hi;
+    this.size = hi - lo;
+  }
+
+  /** A view of a new line holding these fields, in order. */
+  static of(fields: ReadonlyMap<string, Field>): FieldView {
+    const line = new FieldLine();
+    ticks(fields.size);
+    line.pushBack([...fields]);
+    return new FieldView(line, 0, line.hi);
+  }
+
+  get(k: string): Field | undefined {
+    const p = this.line.index.get(k);
+    return p !== undefined && p >= this.lo && p < this.hi ? this.line.field(p) : undefined;
+  }
+
+  has(k: string): boolean {
+    const p = this.line.index.get(k);
+    return p !== undefined && p >= this.lo && p < this.hi;
+  }
+
+  /** The sum of a measure over the fields. */
+  count(s: Sums): number {
+    return s.over(this.lo, this.hi);
+  }
+
+  entries(): MapIterator<[string, Field]> {
+    const { line, lo, hi } = this;
+    return (function* (): Generator<[string, Field]> {
+      for (let p = lo; p < hi; p++) yield [line.key(p), line.field(p)];
+    })() as unknown as MapIterator<[string, Field]>;
+  }
+
+  keys(): MapIterator<string> {
+    const { line, lo, hi } = this;
+    return (function* (): Generator<string> {
+      for (let p = lo; p < hi; p++) yield line.key(p);
+    })() as unknown as MapIterator<string>;
+  }
+
+  values(): MapIterator<Field> {
+    const { line, lo, hi } = this;
+    return (function* (): Generator<Field> {
+      for (let p = lo; p < hi; p++) yield line.field(p);
+    })() as unknown as MapIterator<Field>;
+  }
+
+  [Symbol.iterator](): MapIterator<[string, Field]> {
+    return this.entries();
+  }
+
+  forEach(cb: (value: Field, key: string, map: ReadonlyMap<string, Field>) => void, thisArg?: unknown): void {
+    for (let p = this.lo; p < this.hi; p++) cb.call(thisArg, this.line.field(p), this.line.key(p), this);
+  }
+}
+
+/** Records of at least this many fields are kept in a line when a Join extends them. */
+const LINE_MIN = 32;
+
+/** A count of the fields of r: from the line of a view at once, else one by one. */
+function fieldCount(r: Rec, s: (line: FieldLine) => Sums, test: (f: Field) => boolean): number {
+  if (r.fields instanceof FieldView) return r.fields.count(s(r.fields.line));
+  let n = 0;
+  for (const f of r.fields.values()) {
+    tick();
+    if (test(f)) n++;
+  }
+  return n;
+}
+
+/** Whether r has a field that is not optional (Falsy). */
+function hasRequired(r: Rec): boolean {
+  if (r.fields instanceof FieldView) return r.fields.count(r.fields.line.required) > 0;
+  for (const f of r.fields.values()) {
+    tick();
+    if (!f.optional) return true;
+  }
+  return false;
+}
+
+/**
+ * joinRec(a, b) when b adds keys after a's and changes none of a's fields: a
+ * key of a that b lacks is settled and b's rest is never; a key of both gives
+ * back a's field. The fields are a's line, extended. Null when this is not so.
+ */
+function joinRecAfter(a: Rec, b: Rec): Rec | null {
+  if (!isNever(b.rest)) return null;
+  const av = a.fields instanceof FieldView ? a.fields : null;
+  if (av !== null ? av.hi !== av.line.hi : a.fields.size < LINE_MIN) return null;
+  let sharedOpen = 0;
+  const add: [string, Field][] = [];
+  for (const [k, fb] of b.fields) {
+    tick();
+    const fa = a.fields.get(k);
+    if (fa === undefined) {
+      // A line holds a key once: a key it holds outside a's places cannot be added.
+      if (av !== null && av.line.index.has(k)) return null;
+      add.push([k, oneSide(fb, a.rest)]);
+      continue;
+    }
+    // joinField(fa, fb) is fa when it has no description and no fill, and the Join of the types is fa's.
+    if (fa.desc !== undefined || fa.fill !== undefined || fb.fill !== undefined || (!fa.optional && fb.optional)) return null;
+    if (join(fa.type, fb.type) !== fa.type) return null;
+    if (!settled(fa)) sharedOpen++;
+  }
+  if (fieldCount(a, (l) => l.open, (f) => !settled(f)) !== sharedOpen) return null;
+  const rest = join(a.rest, b.rest);
+  let fields: FieldView;
+  if (add.length === 0) fields = av ?? FieldView.of(a.fields);
+  else {
+    const base = av ?? FieldView.of(a.fields);
+    base.line.pushBack(add);
+    fields = new FieldView(base.line, base.lo, base.line.hi);
+  }
+  const out: Rec = { fields, rest };
+  closableJoin(a, b, out);
+  return out;
+}
+
+/**
+ * joinRec(a, b) when a adds keys before b's: b has none of a's keys, every
+ * field of b is settled, and a's rest is never. The fields are b's line,
+ * extended at its front. Null when this is not so.
+ */
+function joinRecBefore(a: Rec, b: Rec): Rec | null {
+  if (!isNever(a.rest)) return null;
+  const bv = b.fields instanceof FieldView ? b.fields : null;
+  if (bv !== null ? bv.lo !== bv.line.lo : b.fields.size < LINE_MIN) return null;
+  for (const k of a.fields.keys()) {
+    tick();
+    // A line holds a key once: b's line must not hold it at all.
+    if (bv !== null ? bv.line.index.has(k) : b.fields.has(k)) return null;
+  }
+  if (fieldCount(b, (l) => l.open, (f) => !settled(f)) !== 0) return null;
+  const add: [string, Field][] = [];
+  for (const [k, fa] of a.fields) {
+    tick();
+    add.push([k, oneSide(fa, b.rest)]);
+  }
+  const rest = join(a.rest, b.rest);
+  const base = bv ?? FieldView.of(b.fields);
+  base.line.pushFront(add);
+  const out: Rec = { fields: new FieldView(base.line, base.line.lo, base.hi), rest };
+  closableJoin(a, b, out);
+  return out;
+}
+
 function joinStr(a: "string" | ReadonlySet<string> | undefined, b: "string" | ReadonlySet<string> | undefined): "string" | ReadonlySet<string> | undefined {
   if (a === undefined) return b;
   if (b === undefined) return a;
@@ -560,6 +887,8 @@ function joinStr(a: "string" | ReadonlySet<string> | undefined, b: "string" | Re
 class Lineage {
   readonly items: string[] = [];
   readonly index = new Map<string, number>();
+  /** sizes[i]: the size of the first i items as a literal set (05 20.7), so a set of the lineage has its size at once. */
+  readonly sizes: number[] = [0];
   /** The least strings of the first `size` items, as leastLits keeps them: the last asked for. */
   least: { size: number; items: readonly string[] } | null = null;
 
@@ -567,6 +896,7 @@ class Lineage {
     if (this.index.has(x)) return;
     this.index.set(x, this.items.length);
     this.items.push(x);
+    this.sizes.push(this.sizes[this.sizes.length - 1] + 1 + textSize(x));
   }
 }
 
@@ -632,7 +962,10 @@ export class LitSet implements ReadonlySet<string> {
     const from = c !== null && c.size <= this.size ? c : { size: 0, items: [] };
     if (from.size === this.size) return from.items;
     const out = from.items.slice();
-    for (let i = from.size; i < this.size; i++) keepLeast(out, line.items[i], keep);
+    for (let i = from.size; i < this.size; i++) {
+      tick();
+      keepLeast(out, line.items[i], keep);
+    }
     line.least = { size: this.size, items: out };
     return out;
   }
@@ -641,6 +974,34 @@ export class LitSet implements ReadonlySet<string> {
   tip(): Lineage | null {
     return this.size === this.#line.items.length ? this.#line : null;
   }
+
+  /** Its size as a literal set (05 20.7): 1 for each string, plus the string's size. */
+  typeSize(): number {
+    return this.#line.sizes[this.size];
+  }
+}
+
+const litSizeMemo = new WeakMap<ReadonlySet<string>, number>();
+
+/** The size of a literal set (05 20.7): for each string, 1 plus the size of the string (02 4). */
+export function litSetSize(s: ReadonlySet<string>): number {
+  if (s instanceof LitSet || s instanceof TagSet) return s.typeSize();
+  let n = litSizeMemo.get(s);
+  if (n !== undefined) return n;
+  n = s.size;
+  for (const x of s) {
+    tick();
+    if (x.length >= 64) n += textSize(x);
+  }
+  litSizeMemo.set(s, n);
+  return n;
+}
+
+/** The size of names as a type's parts (05 20.7): for each, 1 plus the size of the name as a string. */
+function namesSize(names: Iterable<string>): number {
+  let n = 0;
+  for (const x of names) n += 1 + textSize(x);
+  return n;
 }
 
 /** The union of two literal sets: the strings of a, then those of b not in a. */
@@ -649,16 +1010,25 @@ export function unionLits(a: ReadonlySet<string>, b: ReadonlySet<string>): Reado
   if (line === null) {
     // b adds nothing: the set is a's strings, in a's order.
     let all = true;
-    for (const x of b) if (!a.has(x)) {
-      all = false;
-      break;
+    for (const x of b) {
+      tick();
+      if (!a.has(x)) {
+        all = false;
+        break;
+      }
     }
     if (all) return a;
     line = new Lineage();
-    for (const x of a) line.push(x);
+    for (const x of a) {
+      tick();
+      line.push(x);
+    }
   }
   const before = line.items.length;
-  for (const x of b) line.push(x);
+  for (const x of b) {
+    tick();
+    line.push(x);
+  }
   if (line.items.length === before && a instanceof LitSet) return a;
   return new LitSet(line, line.items.length);
 }
@@ -669,13 +1039,17 @@ function closableJoin(a: Rec, b: Rec, out: Rec): void {
 }
 
 function joinRec(a: Rec, b: Rec): Rec {
+  const fast = joinRecAfter(a, b) ?? joinRecBefore(a, b);
+  if (fast !== null) return fast;
   const fields = new Map<string, Field>();
   for (const [k, fa] of a.fields) {
+    tick();
     const fb = b.fields.get(k);
     if (fb !== undefined) fields.set(k, joinField(fa, fb));
     else fields.set(k, oneSide(fa, b.rest));
   }
   for (const [k, fb] of b.fields) {
+    tick();
     if (a.fields.has(k)) continue;
     fields.set(k, oneSide(fb, a.rest));
   }
@@ -691,6 +1065,7 @@ const joinMemo = new WeakMap<object, WeakMap<object, Type>>();
  * f17 12.5 item 4, as one computation, or as a part of the one in progress.
  */
 export function join(a: Type, b: Type): Type {
+  tick();
   if (isAny(a) || isAny(b)) return ANY;
   // f16 11.4: the Join of a type with itself builds its records anew, with no descriptions.
   if (a === b && !hasDesc(a)) return a;
@@ -824,7 +1199,9 @@ function* join0G(c: Comp, a: Alts, b: Alts, refs: readonly Ref[] | undefined): G
 function* joinRecG(c: Comp, a: Rec, b: Rec): G<Rec> {
   const fields = new Map<string, Field>();
   const keys = [...new Set([...sortedKeys(a), ...sortedKeys(b)])].sort(compareText);
+  ticks(keys.length);
   for (const k of keys) {
+    tick();
     const fa = a.fields.get(k);
     const fb = b.fields.get(k);
     if (fa !== undefined && fb !== undefined) {
@@ -864,6 +1241,8 @@ export function joinAll(ts: Type[]): Type {
 export class TypeAcc {
   private other: Alts = NEVER;
   private readonly lits = new Set<string>();
+  /** The sum of the sizes of the strings in `lits` (02 4), which their size as a literal set adds to their count (05 20.7). */
+  private litText = 0;
   private str = false;
   private anyType = false;
 
@@ -888,7 +1267,17 @@ export class TypeAcc {
     }
     if (t.str !== undefined) {
       if (t.str === "string") this.str = true;
-      else if (!this.str) for (const x of t.str) this.lits.add(x);
+      else if (!this.str) {
+        const lits = this.lits;
+        for (const x of t.str) {
+          tick();
+          if (x.length < 64) lits.add(x);
+          else if (!lits.has(x)) {
+            lits.add(x);
+            this.litText += textSize(x);
+          }
+        }
+      }
     }
     if (t.null || t.bool || t.num || t.list || t.map || (t.opaque && t.opaque.size > 0)) {
       const { str: _, ...rest } = t;
@@ -901,17 +1290,26 @@ export class TypeAcc {
   /** Join the strings gathered so far into the rest. */
   private flush(): void {
     if (!this.str && this.lits.size === 0) return;
-    const s: Alts = { str: this.str ? "string" : new Set(this.lits) };
+    const s: Alts = { str: this.str ? "string" : this.litSet() };
     this.str = false;
     this.lits.clear();
+    this.litText = 0;
     const j = join(this.other, s);
     if (isAny(j)) this.anyType = true;
     else this.other = j;
   }
 
+  /** A copy of the strings gathered, with its size as a literal set already known. */
+  private litSet(): ReadonlySet<string> {
+    ticks(this.lits.size);
+    const s = new Set(this.lits);
+    litSizeMemo.set(s, s.size + this.litText);
+    return s;
+  }
+
   size(): number {
     if (this.anyType) return 1;
-    const sum = altSum(this.other) + (this.str ? 1 : this.lits.size);
+    const sum = altSum(this.other) + (this.str ? 1 : this.lits.size + this.litText);
     return sum === 0 ? 1 : Math.min(sum, SIZE_LIMIT + 1);
   }
 
@@ -922,7 +1320,7 @@ export class TypeAcc {
       this.flush();
       return this.anyType ? ANY : this.other;
     }
-    return { ...this.other, str: this.str ? "string" : new Set(this.lits) };
+    return { ...this.other, str: this.str ? "string" : this.litSet() };
   }
 }
 
@@ -936,7 +1334,12 @@ function sat(n: number): number {
   return n > SIZE_LIMIT ? SIZE_LIMIT + 1 : n;
 }
 
-/** The sum of the sizes of a type's alternatives. A reference has size 1 (f17 12.6 item 2). */
+/**
+ * The sum of the sizes of a type's alternatives. Text counts (05 20.7, R422):
+ * a string of a literal set, an opaque type's name and a reference's name
+ * (f17 12.6 item 2) each add 1 plus their size as a string. A type variable of
+ * a printed signature, an opaque name that starts with U+FFFF, counts 1.
+ */
 function altSum(t: Alts): number {
   const m = sizeMemo.get(t);
   if (m !== undefined) return m;
@@ -944,11 +1347,16 @@ function altSum(t: Alts): number {
   if (t.null) n++;
   if (t.bool) n++;
   if (t.num) n++;
-  if (t.str) n += t.str === "string" ? 1 : t.str.size;
-  if (t.opaque) n += t.opaque.size;
-  if (t.refs) n += t.refs.length;
+  if (t.str) n += t.str === "string" ? 1 : litSetSize(t.str);
+  if (t.opaque) for (const x of t.opaque) n += x.charCodeAt(0) === 0xffff ? 1 : 1 + textSize(x);
+  if (t.refs) n += namesSize(t.refs.map((r) => r.name));
   if (t.list) n = sat(n + 1 + typeSize(t.list));
-  if (t.union) for (const v of t.union.variants) n = sat(n + recSize(v));
+  const tk = t.union !== undefined ? takenMemo.get(t.union) : undefined;
+  if (tk) n = sat(n + tk.size);
+  else if (t.union) for (const v of t.union.variants) {
+    tick();
+    n = sat(n + recSize(v));
+  }
   else if (t.map) n = sat(n + recSize(t.map));
   n = sat(n);
   sizeMemo.set(t, n);
@@ -959,8 +1367,15 @@ function recSize(r: Rec): number {
   const m = sizeMemo.get(r);
   if (m !== undefined) return m;
   let n = 1 + (isNever(r.rest) ? 0 : typeSize(r.rest));
-  for (const f of r.fields.values()) {
-    n = sat(n + typeSize(f.type));
+  if (r.fields instanceof FieldView) {
+    // Each part is at most SIZE_LIMIT + 1, so the sum saturates as the sum field by field does.
+    n = sat(n + r.fields.count(r.fields.line.size));
+    sizeMemo.set(r, n);
+    return n;
+  }
+  for (const [k, f] of r.fields) {
+    tick();
+    n = sat(n + textSize(k) + typeSize(f.type));
     if (n > SIZE_LIMIT) break;
   }
   n = sat(n);
@@ -992,6 +1407,7 @@ const fitsMemo = new WeakMap<object, WeakMap<object, Fit>>();
  * f17 12.5 item 3, as one computation, or as a part of the one in progress.
  */
 export function fits(s: Type, t: Type): Fit {
+  tick();
   if (isAny(t)) return 1;
   if (isAny(s)) return 2;
   if (hasRefDeep(s) || hasRefDeep(t)) return compute((c) => fitsG(c, s, t));
@@ -1023,7 +1439,10 @@ function fits0(s: Alts, t: Alts): Fit {
       if (t.str !== "string") return 0;
     } else if (t.str !== "string") {
       const ts = t.str;
-      for (const x of s.str) if (!ts.has(x)) return 0;
+      for (const x of s.str) {
+        tick();
+        if (!ts.has(x)) return 0;
+      }
     }
   }
   if (s.list) {
@@ -1041,6 +1460,7 @@ function fits0(s: Alts, t: Alts): Fit {
     for (const sv of variantsOf(s)) {
       let best: Fit = 0;
       for (const v of tv) {
+        tick();
         const f = fitsRec(sv, v);
         if (f === 1) {
           best = 1;
@@ -1058,6 +1478,7 @@ function fits0(s: Alts, t: Alts): Fit {
 function fitsRec(s: Rec, t: Rec): Fit {
   let r: Fit = 1;
   for (const [k, tf] of t.fields) {
+    tick();
     const sf = s.fields.get(k);
     if (sf !== undefined) {
       if (sf.optional && !tf.optional) return 0;
@@ -1069,6 +1490,7 @@ function fitsRec(s: Rec, t: Rec): Fit {
     if (r === 0) return 0;
   }
   for (const [k, sf] of s.fields) {
+    tick();
     if (t.fields.has(k)) continue;
     r = both(r, fits(sf.type, t.rest));
     if (r === 0) return 0;
@@ -1133,7 +1555,10 @@ function* fitsAltsG(c: Comp, s: Alts, t: Alts): G<Fit> {
       if (t.str !== "string") return 0;
     } else if (t.str !== "string") {
       const ts = t.str;
-      for (const x of s.str) if (!ts.has(x)) return 0;
+      for (const x of s.str) {
+        tick();
+        if (!ts.has(x)) return 0;
+      }
     }
   }
   if (s.list) {
@@ -1169,6 +1594,7 @@ function* fitsAltsG(c: Comp, s: Alts, t: Alts): G<Fit> {
 function* fitsRecG(c: Comp, s: Rec, t: Rec): G<Fit> {
   let r: Fit = 1;
   for (const k of sortedKeys(t)) {
+    tick();
     const tf = t.fields.get(k)!;
     const sf = s.fields.get(k);
     if (sf !== undefined) {
@@ -1181,6 +1607,7 @@ function* fitsRecG(c: Comp, s: Rec, t: Rec): G<Fit> {
     if (r === 0) return 0;
   }
   for (const k of sortedKeys(s)) {
+    tick();
     if (t.fields.has(k)) continue;
     r = both(r, (yield fitsG(c, s.fields.get(k)!.type, t.rest)) as Fit);
     if (r === 0) return 0;
@@ -1193,16 +1620,19 @@ function* fitsRecG(c: Comp, s: Rec, t: Rec): G<Fit> {
 export function merge(r: Rec, m: Rec | AnyType): Rec {
   if ("any" in m && m.any === true) {
     const fields = new Map<string, Field>();
+    ticks(r.fields.size);
     for (const [k, f] of r.fields) fields.set(k, { type: ANY, optional: f.optional });
     return { fields, rest: ANY };
   }
   const mm = m as Rec;
   const fields = new Map<string, Field>();
   for (const [k, rf] of r.fields) {
+    tick();
     if (mm.fields.has(k)) continue;
     fields.set(k, isNever(mm.rest) ? rf : { type: join(rf.type, mm.rest), optional: rf.optional });
   }
   for (const [k, mf] of mm.fields) {
+    tick();
     if (!mf.optional) {
       // f16 11.4: a required field of the right operand is given by it alone, with its description.
       const f: Field = { type: mf.type, optional: false };
@@ -1231,6 +1661,7 @@ export function merge(r: Rec, m: Rec | AnyType): Rec {
  */
 export function mergeInto(fields: Map<string, Field>, rest: Type, mm: Rec): Type {
   for (const [k, mf] of mm.fields) {
+    tick();
     let f: Field;
     if (!mf.optional) {
       f = { type: mf.type, optional: false };
@@ -1277,6 +1708,7 @@ export function truthyPart(t0: Type): Type {
     if (t.str === "string") out.str = "string";
     else if (!t.str.has("")) out.str = t.str;
     else {
+      ticks(t.str.size);
       const s = new Set([...t.str].filter((x) => x !== ""));
       if (s.size > 0) out.str = s;
     }
@@ -1301,7 +1733,7 @@ export function falsyPart(t0: Type): Type {
   if (t.num) out.num = t.num;
   if (t.str && (t.str === "string" || t.str.has(""))) out.str = new Set([""]);
   if (t.list) out.list = NEVER;
-  if (t.map && ![...t.map.fields.values()].some((f) => !f.optional)) out.map = { fields: new Map(), rest: NEVER };
+  if (t.map && !hasRequired(t.map)) out.map = { fields: new Map(), rest: NEVER };
   return out;
 }
 
@@ -1353,7 +1785,10 @@ export function overlap(a0: Type, b0: Type): boolean {
   if (a.num && b.num) return true;
   if (a.str && b.str) {
     if (a.str === "string" || b.str === "string") return true;
-    for (const x of a.str) if ((b.str as ReadonlySet<string>).has(x)) return true;
+    for (const x of a.str) {
+      tick();
+      if ((b.str as ReadonlySet<string>).has(x)) return true;
+    }
   }
   if (a.list && b.list) return true;
   if (a.map && b.map) return true;
@@ -1380,7 +1815,10 @@ function hasOpaque0(t: Alts, depth: number): boolean {
   if (t.opaque && t.opaque.size > 0) return true;
   if (t.list && hasOpaque(t.list, depth + 1)) return true;
   if (t.map) {
-    for (const f of t.map.fields.values()) if (hasOpaque(f.type, depth + 1)) return true;
+    for (const f of t.map.fields.values()) {
+      tick();
+      if (hasOpaque(f.type, depth + 1)) return true;
+    }
     if (hasOpaque(t.map.rest, depth + 1)) return true;
   }
   return false;
@@ -1402,7 +1840,10 @@ export function hasAny(t: Type, depth = 0): boolean {
 function hasAny0(t: Alts, depth: number): boolean {
   if (t.list && hasAny(t.list, depth + 1)) return true;
   if (t.map) {
-    for (const f of t.map.fields.values()) if (hasAny(f.type, depth + 1)) return true;
+    for (const f of t.map.fields.values()) {
+      tick();
+      if (hasAny(f.type, depth + 1)) return true;
+    }
     if (hasAny(t.map.rest, depth + 1)) return true;
   }
   return false;
@@ -1416,7 +1857,10 @@ export function finiteValues(t0: Type): (string | boolean | null)[] | null {
   const out: (string | boolean | null)[] = [];
   if (t.null) out.push(null);
   if (t.bool) out.push(true, false);
-  if (t.str) for (const s of t.str) out.push(s);
+  if (t.str) for (const s of t.str) {
+    tick();
+    out.push(s);
+  }
   return out;
 }
 
@@ -1437,7 +1881,10 @@ function depth0(t: Alts, limit: number): number {
   if (t.list) d = Math.max(d, 1 + depth(t.list, limit));
   if (t.map) {
     let m = depth(t.map.rest, limit);
-    for (const f of t.map.fields.values()) m = Math.max(m, depth(f.type, limit));
+    for (const f of t.map.fields.values()) {
+      tick();
+      m = Math.max(m, depth(f.type, limit));
+    }
     d = Math.max(d, 1 + m);
   }
   return d;
@@ -1446,7 +1893,27 @@ function depth0(t: Alts, limit: number): number {
 /** The join of a record's field types and its rest. */
 export function recordValues(r: Rec): Type {
   let t = r.rest;
-  for (const f of r.fields.values()) t = join(t, f.type);
+  for (const f of r.fields.values()) {
+    tick();
+    t = join(t, f.type);
+  }
+  return t;
+}
+
+/**
+ * recordValues, tested for size as it is built (05 20.7, a read by a computed
+ * key): null when a Join of the fold passes the limit, and the fold stops
+ * there. A rest joined into each key of one record only can make V larger
+ * than the record.
+ */
+export function recordValuesWithin(r: Rec): Type | null {
+  let t = r.rest;
+  if (typeSize(t) > SIZE_LIMIT) return null;
+  for (const f of r.fields.values()) {
+    tick();
+    t = join(t, f.type);
+    if (typeSize(t) > SIZE_LIMIT) return null;
+  }
   return t;
 }
 
@@ -1458,6 +1925,7 @@ export function recordValues(r: Rec): Type {
  * 12.6 item 5).
  */
 export function typeEqual(a: Type, b: Type): boolean {
+  tick();
   if (a === b) return true;
   if (isAny(a) || isAny(b)) return isAny(a) && isAny(b);
   if (!!a.null !== !!b.null || !!a.bool !== !!b.bool || a.num !== b.num) return false;
@@ -1467,7 +1935,9 @@ export function typeEqual(a: Type, b: Type): boolean {
     if (a.str !== "string") {
       const x = a.str;
       const y = b.str as ReadonlySet<string>;
-      if (x.size !== y.size || [...x].some((s) => !y.has(s))) return false;
+      if (x.size !== y.size) return false;
+      ticks(x.size);
+      if ([...x].some((s) => !y.has(s))) return false;
     }
   }
   if ((a.list === undefined) !== (b.list === undefined)) return false;
@@ -1500,7 +1970,10 @@ function setHash(s: ReadonlySet<string>): number {
   const m = hashMemo.get(s);
   if (m !== undefined) return m;
   let h = 0;
-  for (const x of s) h = (h + mix(0x51, strHash(x))) | 0;
+  for (const x of s) {
+    tick();
+    h = (h + mix(0x51, strHash(x))) | 0;
+  }
   hashMemo.set(s, h);
   return h;
 }
@@ -1525,7 +1998,10 @@ function typeHash(t: Type): number {
   }
   if (t.map !== undefined) {
     let v = 0;
-    for (const x of variantsOf(t)) v = (v + mix(0x53, recHash(x))) | 0;
+    for (const x of variantsOf(t)) {
+      tick();
+      v = (v + mix(0x53, recHash(x))) | 0;
+    }
     h = mix(h ^ 512, v);
   }
   hashMemo.set(t, h);
@@ -1538,7 +2014,10 @@ function recHash(r: Rec): number {
   if (m !== undefined) return m;
   let h = mix(r.fields.size, typeHash(r.rest));
   let fs = 0;
-  for (const [k, f] of r.fields) fs = (fs + mix(mix(strHash(k), f.optional ? 1 : 0), typeHash(f.type))) | 0;
+  for (const [k, f] of r.fields) {
+    tick();
+    fs = (fs + mix(mix(strHash(k), f.optional ? 1 : 0), typeHash(f.type))) | 0;
+  }
   h = mix(h, fs);
   hashMemo.set(r, h);
   return h;
@@ -1548,6 +2027,7 @@ function recEqualBy(x: Rec, y: Rec, eq: (a: Type, b: Type) => boolean): boolean 
   if (x === y) return true;
   if (x.fields.size !== y.fields.size || !eq(x.rest, y.rest)) return false;
   for (const [k, f] of x.fields) {
+    tick();
     const g = y.fields.get(k);
     if (g === undefined || g.optional !== f.optional || !eq(f.type, g.type)) return false;
   }
@@ -1559,7 +2039,10 @@ function sameMapAltBy(a: Alts, b: Alts, eq: (a: Type, b: Type) => boolean): bool
   const y = variantsOf(b);
   if (x.length !== y.length) return false;
   if (x.length === 1) return recEqualBy(x[0], y[0], eq);
-  return x.every((v) => y.some((w) => recEqualBy(v, w, eq)));
+  return x.every((v) => y.some((w) => {
+    tick();
+    return recEqualBy(v, w, eq);
+  }));
 }
 
 /** Two map alternatives the same by structure (f05 2.5): the same variants, in any order. */
@@ -1615,7 +2098,9 @@ function* altsEqualG(c: Comp, a: Alts, b: Alts): G<boolean> {
     if (a.str !== "string") {
       const x = a.str;
       const y = b.str as ReadonlySet<string>;
-      if (x.size !== y.size || [...x].some((s) => !y.has(s))) return false;
+      if (x.size !== y.size) return false;
+      ticks(x.size);
+      if ([...x].some((s) => !y.has(s))) return false;
     }
   }
   if ((a.list === undefined) !== (b.list === undefined)) return false;
@@ -1636,6 +2121,7 @@ function* sameMapAltG(c: Comp, a: Alts, b: Alts): G<boolean> {
   for (const v of x) {
     let found = false;
     for (const w of y) {
+      tick();
       if ((yield recEqualG(c, v, w)) as boolean) {
         found = true;
         break;
@@ -1651,6 +2137,7 @@ function* recEqualG(c: Comp, x: Rec, y: Rec): G<boolean> {
   if (x === y) return true;
   if (x.fields.size !== y.fields.size) return false;
   for (const k of sortedKeys(x)) {
+    tick();
     const f = x.fields.get(k)!;
     const g = y.fields.get(k);
     if (g === undefined || g.optional !== f.optional) return false;
@@ -1669,7 +2156,10 @@ function altTexts(t: Alts): string[] {
   if (t.num) out.push(t.num);
   if (t.str) {
     if (t.str === "string") out.push("string");
-    else out.push(...[...t.str].sort(compareText).map(jsonString));
+    else {
+      ticks(t.str.size);
+      for (const x of [...t.str].sort(compareText)) out.push(jsonString(x));
+    }
   }
   if (t.list) {
     const e = printType(t.list);
@@ -1706,6 +2196,7 @@ function topLevelUnion(t: Type): boolean {
 function printRecord(r: Rec): string {
   if (r.fields.size === 0) return isNever(r.rest) ? "{}" : `map<${printType(r.rest)}>`;
   const parts = [...r.fields.keys()].sort(compareText).map((k) => {
+    tick();
     const f = r.fields.get(k)!;
     return `${WORD.test(k) ? k : jsonString(k)}${f.optional ? "?" : ""}: ${printType(f.type)}`;
   });
@@ -1715,6 +2206,7 @@ function printRecord(r: Rec): string {
 }
 
 export function printType(t: Type): string {
+  tick();
   if (isAny(t)) return "any";
   const parts = altTexts(t);
   return parts.length === 0 ? "never" : parts.join(" | ");
@@ -1766,7 +2258,10 @@ function leastLits(s: ReadonlySet<string>): readonly string[] {
   if (s.size <= keep) return [...s].sort(compareText);
   if (s instanceof LitSet) return s.least(keep);
   const out: string[] = [];
-  for (const x of s) keepLeast(out, x, keep);
+  for (const x of s) {
+    tick();
+    keepLeast(out, x, keep);
+  }
   return out;
 }
 
@@ -1785,6 +2280,7 @@ function keepLeast(out: string[], x: string, keep: number): void {
 }
 
 function cutType(w: CutWriter, t: Type): void {
+  tick();
   if (isAny(t)) return w.w("any");
   let first = true;
   const alt = () => {
@@ -1881,6 +2377,7 @@ export class PrintKeys {
   }
 
   of(t: Type): number {
+    tick();
     if (isAny(t)) return this.intern("any");
     const m = this.ids.get(t);
     if (m !== undefined) return m;
@@ -1903,6 +2400,7 @@ export class PrintKeys {
   private lits(s: ReadonlySet<string>): number {
     const m = this.ids.get(s);
     if (m !== undefined) return m;
+    ticks(s.size);
     const n = this.intern("\u0001" + [...s].sort(compareText).map(jsonString).join("\u0000"));
     this.ids.set(s, n);
     return n;
@@ -1916,6 +2414,7 @@ export class PrintKeys {
     else {
       k = "{";
       for (const key of sortedKeys(r)) {
+        tick();
         const f = r.fields.get(key)!;
         k += (WORD.test(key) ? key : jsonString(key)) + (f.optional ? "?" : "") + "\u0000#" + this.of(f.type) + "\u0000";
       }
@@ -1986,6 +2485,7 @@ export function unionParts(xs: Type[]): Type[] {
 
 /** The type that type text gives. Throws TypeError on a rule beyond the grammar (19.5). `guarded`: inside a list's element, a field, a rest or a map's value. */
 export function fromNode(n: TypeNode, ctx: FromContext, guarded = false): Type {
+  tick();
   switch (n.t) {
     case "word":
       switch (n.word) {
@@ -2073,6 +2573,7 @@ export function surelyFits(s: Type, t: Type): boolean {
  * 6.2). With a reference anywhere in either, the rule of f17 12.5 item 5.
  */
 export function disjoint(a: Type, b: Type): boolean {
+  tick();
   if (isNever(a) || isNever(b)) return true;
   if (isAny(a) || isAny(b)) return false;
   if (hasRefDeep(a) || hasRefDeep(b)) return compute((c) => disjointG(c, a, b));
@@ -2087,22 +2588,28 @@ function disjoint0(a: Alts, b: Alts): boolean {
   if (a.str && b.str) {
     if (a.str === "string" || b.str === "string") return false;
     const bs = b.str;
+    ticks(a.str.size);
     if ([...a.str].some((x) => bs.has(x))) return false;
   }
   if (a.list && b.list) return false;
   // f05 4.5: unless every variant of A is disjoint from every variant of B.
   if (a.map && b.map) {
     const bv = variantsOf(b);
-    if (!variantsOf(a).every((x) => bv.every((y) => recordsDisjoint(x, y)))) return false;
+    if (!variantsOf(a).every((x) => bv.every((y) => {
+      tick();
+      return recordsDisjoint(x, y);
+    }))) return false;
   }
   return true;
 }
 
 function recordsDisjoint(r: Rec, s: Rec): boolean {
   const keys = new Set<string>();
+  ticks(r.fields.size + s.fields.size);
   for (const [k, f] of r.fields) if (!f.optional) keys.add(k);
   for (const [k, f] of s.fields) if (!f.optional) keys.add(k);
   for (const k of keys) {
+    tick();
     const a = r.fields.get(k)?.type ?? r.rest;
     const b = s.fields.get(k)?.type ?? s.rest;
     if (disjoint(a, b)) return true;
@@ -2140,13 +2647,17 @@ function* altsDisjointG(c: Comp, a: Alts, b: Alts): G<boolean> {
   if (a.str && b.str) {
     if (a.str === "string" || b.str === "string") return false;
     const bs = b.str;
+    ticks(a.str.size);
     if ([...a.str].some((x) => bs.has(x))) return false;
   }
   if (a.list && b.list) return false;
   if (a.map && b.map) {
     const bv = variantsPrinted(b);
     for (const x of variantsPrinted(a)) {
-      for (const y of bv) if (!((yield recordsDisjointG(c, x, y)) as boolean)) return false;
+      for (const y of bv) {
+        tick();
+        if (!((yield recordsDisjointG(c, x, y)) as boolean)) return false;
+      }
     }
   }
   if (a.opaque && b.opaque && [...a.opaque].some((n) => b.opaque!.has(n))) return false;
@@ -2156,9 +2667,11 @@ function* altsDisjointG(c: Comp, a: Alts, b: Alts): G<boolean> {
 
 function* recordsDisjointG(c: Comp, r: Rec, s: Rec): G<boolean> {
   const keys = new Set<string>();
+  ticks(r.fields.size + s.fields.size);
   for (const [k, f] of r.fields) if (!f.optional) keys.add(k);
   for (const [k, f] of s.fields) if (!f.optional) keys.add(k);
   for (const k of [...keys].sort(compareText)) {
+    tick();
     const a = r.fields.get(k)?.type ?? r.rest;
     const b = s.fields.get(k)?.type ?? s.rest;
     if ((yield disjointG(c, a, b)) as boolean) return true;
@@ -2200,6 +2713,7 @@ export function without(x0: Type, t: Type, facts = false): Type {
     } else if (keep1({ str: x.str })) {
       const u = unfold(t);
       const ts = !isAny(u) && u.str !== undefined && u.str !== "string" ? u.str : null;
+      ticks(x.str.size);
       const left = ts === null ? [...x.str] : [...x.str].filter((v) => !ts.has(v));
       if (left.length > 0) out.str = new Set(left);
     }
@@ -2207,7 +2721,32 @@ export function without(x0: Type, t: Type, facts = false): Type {
   if (x.list && keep1({ list: x.list })) out.list = x.list;
   if (x.map) {
     // f05 4.5: the map alternative loses each variant that surely fits T.
-    const left = variantsOf(x).filter((v) => keep1({ map: v }));
+    // With no reference in t or a variant, Fits({map: v}, T) is Fits' test of the variant against each of
+    // T's variants (f05 4.2), made here without keeping it by a type made for the one test.
+    const tm = isAny(t) || hasRefDeep(t) ? null : t;
+    const fast = x.union !== undefined && tm !== null && tm.map !== undefined ? withoutByTag(x as Alts & { union: Union; map: Rec }, tm, facts) : null;
+    if (fast !== null) {
+      if (fast.kind === "all") {
+        out.map = x.map;
+        out.union = x.union;
+      } else if (fast.kind === "left") Object.assign(out, fast.left);
+      if (x.opaque) {
+        const names = [...x.opaque].filter((n) => keep1(opaque(n)));
+        if (names.length > 0) out.opaque = new Set(names);
+      }
+      if (keep !== undefined) out.refs = keep;
+      return out;
+    }
+    const left = variantsOf(x).filter((v) => {
+      tick();
+      if (tm === null || recHasRef(v)) return keep1({ map: v });
+      if (!tm.map) return true;
+      for (const w of variantsOf(tm)) {
+        tick();
+        if (fitsRec(v, w) === 1) return false;
+      }
+      return true;
+    });
     const all = () => {
       out.map = x.map;
       if (x.union) out.union = x.union;
@@ -2224,6 +2763,25 @@ export function without(x0: Type, t: Type, facts = false): Type {
   }
   if (keep !== undefined) out.refs = keep;
   return out;
+}
+
+/**
+ * The map alternative of without(X, T) when X's is a union whose unions of
+ * fewer variants share its parts (takenOf) and T's variants test its tag:
+ * "all" when no variant surely fits T, "none" when every one does, else what
+ * is left, by the steps of the slow path. Null when this is not so.
+ */
+function withoutByTag(x: Alts & { union: Union; map: Rec }, tm: Alts, facts: boolean): { kind: "all" } | { kind: "none" } | { kind: "left"; left: Alts } | null {
+  const gone = tagWithout(x.union, tm);
+  if (gone === null) return null;
+  const n = x.union.variants.length;
+  if (gone.length === 0) return { kind: "all" };
+  if (gone.length === n) return { kind: "none" };
+  const t = takenOf(x.union)!;
+  const leftOf = (): Alts => takeOut(t, gone) ?? variantsType(t.s.root.variants.filter((_, i) => isTaken(t, i) && !gone.includes(i)));
+  if (!facts) return { kind: "left", left: leftOf() };
+  const all: { kind: "all" } = { kind: "all" };
+  return pastBound<{ kind: "all" } | { kind: "left"; left: Alts }>(() => ({ kind: "left", left: leftOf() }), () => all);
 }
 
 // ---- tagged unions (package F5, f05 2) ----------------------------------------------
@@ -2259,6 +2817,7 @@ export function findTag(recs: readonly Rec[]): string | null {
     const seen = new Set<string>();
     let ok = true;
     for (const r of recs) {
+      tick();
       const f = r.fields.get(k);
       const set = f === undefined || f.optional || f.fill !== undefined ? null : litSetOnly(f.type);
       if (set === null) {
@@ -2266,6 +2825,7 @@ export function findTag(recs: readonly Rec[]): string | null {
         break;
       }
       for (const x of set) {
+        tick();
         if (seen.has(x)) {
           ok = false;
           break;
@@ -2304,11 +2864,17 @@ function flatOf(u: Union): Rec {
  */
 function joinRecs(recs: readonly Rec[]): Rec {
   if (recs.length > 2 && recs.every((r) => !recHasRef(r) && noFill(r))) return joinRecsFold(recs);
-  return recs.reduce((x, y) => (recHasRef(x) || recHasRef(y) ? compute((c) => joinRecG(c, x, y)) : joinRec(x, y)));
+  return recs.reduce((x, y) => {
+    tick();
+    return recHasRef(x) || recHasRef(y) ? compute((c) => joinRecG(c, x, y)) : joinRec(x, y);
+  });
 }
 
 function noFill(r: Rec): boolean {
-  for (const f of r.fields.values()) if (f.fill !== undefined) return false;
+  for (const f of r.fields.values()) {
+    tick();
+    if (f.fill !== undefined) return false;
+  }
   return true;
 }
 
@@ -2323,12 +2889,14 @@ function joinRecsFold(recs: readonly Rec[]): Rec {
   type Acc = { type: Type; optional: boolean; first: number; seen: number };
   const accs = new Map<string, Acc>();
   const r0 = recs[0];
+  ticks(r0.fields.size);
   for (const [k, f] of r0.fields) accs.set(k, { type: f.type, optional: f.optional, first: 0, seen: 1 });
   let rest = r0.rest;
   let closable = r0.closable === true;
   for (let j = 1; j < recs.length; j++) {
     const r = recs[j];
     for (const [k, f] of r.fields) {
+      tick();
       const a = accs.get(k);
       // joinField of the record so far and r; oneSide of r's field and the rest so far.
       if (a !== undefined) {
@@ -2338,12 +2906,16 @@ function joinRecsFold(recs: readonly Rec[]): Rec {
       } else accs.set(k, { type: isNever(rest) ? f.type : join(f.type, rest), optional: true, first: j, seen: 1 });
     }
     // oneSide of a key of the record so far that r lacks, with r's rest.
-    if (!isNever(r.rest)) for (const [k, a] of accs) if (a.first < j && !r.fields.has(k)) a.type = join(a.type, r.rest);
+    if (!isNever(r.rest)) for (const [k, a] of accs) {
+      tick();
+      if (a.first < j && !r.fields.has(k)) a.type = join(a.type, r.rest);
+    }
     closable = (closable && (r.closable === true || isNever(r.rest))) || (r.closable === true && isNever(rest));
     rest = join(rest, r.rest);
   }
   const fields = new Map<string, Field>();
   // A key that some record after its first lacks is optional (oneSide).
+  ticks(accs.size);
   for (const [k, a] of accs) fields.set(k, { type: a.type, optional: a.optional || a.seen < recs.length - a.first });
   const out: Rec = { fields, rest };
   if (closable) out.closable = true;
@@ -2370,6 +2942,356 @@ export function tagSetOf(v: Rec, tag: string): ReadonlySet<string> {
   return (v.fields.get(tag)!.type as Alts).str as ReadonlySet<string>;
 }
 
+// ---- unions made by taking variants out (f05 4.5) ------------------------------------
+
+/**
+ * A tagged union whose unions of fewer variants share its parts. Each variant
+ * has no reference and no fill, its rest is never, and its tag is a literal
+ * set of one string or more; each other key is in every variant, with one
+ * scalar type and one optional flag, or in one variant only. Then flat(U) of
+ * two or more of its variants is known key by key, whatever their order (f05
+ * 2.3): the tag's type is the literal set of their tag strings; a key of
+ * every variant has its field in flat(root), as the Join of equal scalar
+ * types is that type; a key of one variant has its field in flat(root) when
+ * that variant is taken, the field of that variant made optional; the rest is
+ * never; and the flat is closable when a variant taken is (f01 3.6 item 8).
+ */
+interface Simple {
+  readonly root: Union;
+  readonly flat: Rec;
+  /** The number in root of the variant of each tag string. */
+  readonly owner: ReadonlyMap<string, number>;
+  /** The number in root of the variant of each key of one variant only. */
+  readonly keyOwner: ReadonlyMap<string, number>;
+  /** By variant: whether it has a key before the tag (findTag), its keys of its own, its tag strings, their size, whether closable, its size. */
+  readonly early: Uint8Array;
+  readonly own: Int32Array;
+  readonly strs: Int32Array;
+  readonly strSize: Float64Array;
+  readonly closable: Uint8Array;
+  readonly size: Float64Array;
+}
+
+/** The variants of a Simple's root that a union of them has, as bits, with its counts. */
+interface Taken {
+  readonly s: Simple;
+  readonly bits: Uint32Array;
+  readonly strs: number;
+  readonly strSize: number;
+  readonly fields: number;
+  readonly closables: number;
+  /** The sum of the sizes of the variants (05 20.7), not saturated. */
+  readonly size: number;
+}
+
+const takenMemo = new WeakMap<Union, Taken | null>();
+
+function isTaken(t: Taken, i: number): boolean {
+  return (t.bits[i >>> 5] & (1 << (i & 31))) !== 0;
+}
+
+/** Whether two scalar types are one by structure: no list, map or reference in either. */
+function sameScalar(a: Type, b: Type): boolean {
+  if (isAny(a) || isAny(b)) return isAny(a) && isAny(b);
+  if (a.list || a.map || a.refs !== undefined || b.list || b.map || b.refs !== undefined) return false;
+  if (!!a.null !== !!b.null || !!a.bool !== !!b.bool || a.num !== b.num) return false;
+  if (a.str !== b.str) {
+    if (a.str === undefined || b.str === undefined || a.str === "string" || b.str === "string" || a.str.size !== b.str.size) return false;
+    for (const x of a.str) if (!b.str.has(x)) return false;
+  }
+  const ao = a.opaque?.size ?? 0;
+  if (ao !== (b.opaque?.size ?? 0)) return false;
+  if (ao > 0) for (const x of a.opaque!) if (!b.opaque!.has(x)) return false;
+  return true;
+}
+
+/** The Taken of a union, as the root of a Simple when it is one; null when it is none. */
+function takenOf(u: Union): Taken | null {
+  const known = takenMemo.get(u);
+  if (known !== undefined) return known;
+  const t = simpleRoot(u);
+  takenMemo.set(u, t);
+  return t;
+}
+
+function simpleRoot(u: Union): Taken | null {
+  const vs = u.variants;
+  const n = vs.length;
+  const tag = u.tag;
+  if (n < 2 || unionHasRef(u)) return null;
+  const flat = flatOf(u);
+  if (flat.closable !== undefined && !vs.some((v) => v.closable === true)) return null;
+  const owner = new Map<string, number>();
+  const keys = new Map<string, { n: number; first: number; same: boolean }>();
+  const early = new Uint8Array(n);
+  const own = new Int32Array(n);
+  const strs = new Int32Array(n);
+  const strSize = new Float64Array(n);
+  const closable = new Uint8Array(n);
+  const size = new Float64Array(n);
+  let sum = 0;
+  let closables = 0;
+  for (let i = 0; i < n; i++) {
+    const v = vs[i];
+    if (!isNever(v.rest)) return null;
+    const tf = v.fields.get(tag);
+    if (tf === undefined || tf.optional || tf.fill !== undefined) return null;
+    const set = litSetOnly(tf.type);
+    if (set === null || set.size === 0) return null;
+    for (const x of set) {
+      tick();
+      if (owner.has(x)) return null;
+      owner.set(x, i);
+      strSize[i] += 1 + textSize(x);
+    }
+    strs[i] = set.size;
+    for (const [k, f] of v.fields) {
+      tick();
+      if (f.fill !== undefined) return null;
+      if (compareText(k, tag) < 0) early[i] = 1;
+      if (k === tag) continue;
+      const c = keys.get(k);
+      if (c === undefined) keys.set(k, { n: 1, first: i, same: true });
+      else {
+        c.n++;
+        const g = vs[c.first].fields.get(k)!;
+        if (c.same && (g.optional !== f.optional || !sameScalar(g.type, f.type))) c.same = false;
+      }
+    }
+    if (v.closable === true) {
+      closable[i] = 1;
+      closables++;
+    }
+    size[i] = recSize(v);
+    sum += size[i];
+  }
+  const keyOwner = new Map<string, number>();
+  let shared = 1;
+  for (const [k, c] of keys) {
+    tick();
+    if (c.n === 1) {
+      keyOwner.set(k, c.first);
+      own[c.first]++;
+    } else if (c.n === n && c.same) shared++;
+    else return null;
+  }
+  // The flat's fields are fields of a Join: no description, no fill.
+  if (flat.fields.size !== shared + keyOwner.size) return null;
+  for (const f of flat.fields.values()) {
+    tick();
+    if (f.desc !== undefined || f.fill !== undefined) return null;
+  }
+  const s: Simple = { root: u, flat, owner, keyOwner, early, own, strs, strSize, closable, size };
+  let all = 0;
+  for (let i = 0; i < n; i++) all += strSize[i];
+  const bits = new Uint32Array((n + 31) >>> 5);
+  for (let i = 0; i < n; i++) bits[i >>> 5] |= 1 << (i & 31);
+  return { s, bits, strs: owner.size, strSize: all, fields: flat.fields.size, closables, size: sum };
+}
+
+/**
+ * The map alternative of the variants of t less those numbered in `out`, as
+ * mapAlt makes it of them in their order (f05 4.5 item 2); null when a key
+ * before the tag may be the tag of what is left (f05 2.1). The tag of the
+ * root stays a tag of any two or more of its variants.
+ */
+function takeOut(t: Taken, out: readonly number[]): Alts | null {
+  const s = t.s;
+  const bits = t.bits.slice();
+  let { strs, strSize, fields, closables, size } = t;
+  for (const i of out) {
+    bits[i >>> 5] &= ~(1 << (i & 31));
+    strs -= s.strs[i];
+    strSize -= s.strSize[i];
+    fields -= s.own[i];
+    closables -= s.closable[i];
+    size -= s.size[i];
+  }
+  const root = s.root.variants;
+  ticks(root.length);
+  const vs: Rec[] = [];
+  let first = -1;
+  for (let i = 0; i < root.length; i++) {
+    if ((bits[i >>> 5] & (1 << (i & 31))) === 0) continue;
+    if (first < 0) first = i;
+    vs.push(root[i]);
+  }
+  if (vs.length === 0) return NEVER;
+  if (vs.length === 1) return { map: vs[0] };
+  if (s.early[first] === 1) return null;
+  const nt: Taken = { s, bits, strs, strSize, fields, closables, size };
+  const u: Union = { variants: vs, tag: s.root.tag };
+  const tagField: Field = { type: { str: new TagSet(nt) }, optional: false };
+  const flat: Rec = { fields: new TakenFields(nt, tagField), rest: s.flat.rest };
+  if (closables > 0) flat.closable = true;
+  takenMemo.set(u, nt);
+  flatMemo.set(u, flat);
+  unionRefs.set(u, false);
+  refDeepMemo.set(flat, false);
+  return { map: flat, union: u };
+}
+
+/** The numbers in root of the variants of t whose tag has a string of a set of `sets`, in order. */
+function tagHits(t: Taken, sets: Iterable<ReadonlySet<string>>): number[] {
+  const hit: number[] = [];
+  for (const set of sets) {
+    for (const x of set) {
+      tick();
+      const i = t.s.owner.get(x);
+      if (i !== undefined && isTaken(t, i)) hit.push(i);
+    }
+  }
+  hit.sort((a, b) => a - b);
+  let w = 0;
+  for (let r = 0; r < hit.length; r++) if (r === 0 || hit[r] !== hit[r - 1]) hit[w++] = hit[r];
+  hit.length = w;
+  return hit;
+}
+
+/**
+ * The numbers in root of the variants of the union u that surely fit tm, by
+ * the test `without` makes; null when that is not found by tags. A variant
+ * whose tag strings are in no tag set of tm's variants fits none of them: its
+ * tag is required, and its literal set fits none that lacks its strings.
+ */
+function tagWithout(u: Union, tm: Alts): number[] | null {
+  const t = takenOf(u);
+  if (t === null) return null;
+  const ws = variantsOf(tm);
+  const sets: ReadonlySet<string>[] = [];
+  for (const w of ws) {
+    const f = w.fields.get(u.tag);
+    if (f === undefined || f.optional || f.fill !== undefined) return null;
+    const set = litSetOnly(f.type);
+    if (set === null) return null;
+    sets.push(set);
+  }
+  const root = t.s.root.variants;
+  return tagHits(t, sets).filter((i) => {
+    for (const w of ws) {
+      tick();
+      if (fitsRec(root[i], w) === 1) return true;
+    }
+    return false;
+  });
+}
+
+/** The literal set of the tag strings of a Taken's variants. */
+class TagSet implements ReadonlySet<string> {
+  readonly #t: Taken;
+
+  constructor(t: Taken) {
+    this.#t = t;
+  }
+
+  get size(): number {
+    return this.#t.strs;
+  }
+
+  has(x: string): boolean {
+    const i = this.#t.s.owner.get(x);
+    return i !== undefined && isTaken(this.#t, i);
+  }
+
+  values(): SetIterator<string> {
+    const t = this.#t;
+    return (function* () {
+      const root = t.s.root.variants;
+      for (let i = 0; i < root.length; i++) if (isTaken(t, i)) yield* tagSetOf(root[i], t.s.root.tag);
+    })() as unknown as SetIterator<string>;
+  }
+
+  keys(): SetIterator<string> {
+    return this.values();
+  }
+
+  entries(): SetIterator<[string, string]> {
+    const it = this.values();
+    return (function* (): Generator<[string, string]> {
+      for (const x of it) yield [x, x];
+    })() as unknown as SetIterator<[string, string]>;
+  }
+
+  [Symbol.iterator](): SetIterator<string> {
+    return this.values();
+  }
+
+  forEach(cb: (value: string, value2: string, set: ReadonlySet<string>) => void, thisArg?: unknown): void {
+    for (const x of this.values()) cb.call(thisArg, x, x, this);
+  }
+
+  /** Its size as a literal set (05 20.7). */
+  typeSize(): number {
+    return this.#t.strSize;
+  }
+}
+
+/** The fields of the flat of a Taken's variants: those of the root's flat that it has, the tag's its own. */
+class TakenFields implements ReadonlyMap<string, Field> {
+  readonly #t: Taken;
+  readonly #tag: Field;
+
+  constructor(t: Taken, tag: Field) {
+    this.#t = t;
+    this.#tag = tag;
+  }
+
+  get size(): number {
+    return this.#t.fields;
+  }
+
+  get(k: string): Field | undefined {
+    const s = this.#t.s;
+    if (k === s.root.tag) return this.#tag;
+    const f = s.flat.fields.get(k);
+    if (f === undefined) return undefined;
+    const o = s.keyOwner.get(k);
+    return o === undefined || isTaken(this.#t, o) ? f : undefined;
+  }
+
+  has(k: string): boolean {
+    return this.get(k) !== undefined;
+  }
+
+  entries(): MapIterator<[string, Field]> {
+    const t = this.#t;
+    const tagField = this.#tag;
+    return (function* (): Generator<[string, Field]> {
+      const s = t.s;
+      for (const [k, f] of s.flat.fields) {
+        if (k === s.root.tag) {
+          yield [k, tagField];
+          continue;
+        }
+        const o = s.keyOwner.get(k);
+        if (o === undefined || isTaken(t, o)) yield [k, f];
+      }
+    })() as unknown as MapIterator<[string, Field]>;
+  }
+
+  keys(): MapIterator<string> {
+    const it = this.entries();
+    return (function* () {
+      for (const [k] of it) yield k;
+    })() as unknown as MapIterator<string>;
+  }
+
+  values(): MapIterator<Field> {
+    const it = this.entries();
+    return (function* () {
+      for (const [, f] of it) yield f;
+    })() as unknown as MapIterator<Field>;
+  }
+
+  [Symbol.iterator](): MapIterator<[string, Field]> {
+    return this.entries();
+  }
+
+  forEach(cb: (value: Field, key: string, map: ReadonlyMap<string, Field>) => void, thisArg?: unknown): void {
+    for (const [k, f] of this.entries()) cb.call(thisArg, f, k, this);
+  }
+}
+
 /**
  * Unite(A, B) (f05 4.5), by the steps of f17 12.5 item 9, each a computation
  * of its own: 1. J = Join(A, B), whole. 2. With a reference among the
@@ -2392,12 +3314,19 @@ export function unite(a: Type, b: Type): Type {
     vb = s8.b;
   } else j = join(a, b);
   if (isAny(j) || !j.map) return j;
+  if (va.union !== undefined && va.refs === undefined && vb.refs === undefined) {
+    // J's map alternative is Join(flat(u), B's record) when B is one record (join0): the flat's first Join.
+    const once = va.map === flatMemo.get(va.union) && vb.union === undefined && vb.map !== undefined && j.map !== va.map && !hasRefDeep(va) && !hasRefDeep(vb) ? j.map : null;
+    const grown = uniteGrow(va.union, variantsOf(vb), once);
+    if (grown !== null) return { ...withoutMap(j), ...grown };
+  }
   const recs: Rec[] = [];
   // Two records with no reference are the same by structure only when their hashes are: the test of each
   // other pair is false and is no computation. With a reference in either, each test is an Equal, in order.
   const byHash = new Map<number, Rec[]>();
   let refs = false;
   for (const v of [...variantsOf(va), ...variantsOf(vb)]) {
+    tick();
     const vr = recHasRef(v);
     if (refs || vr) {
       if (recs.some((w) => sameRecord(v, w))) continue;
@@ -2418,12 +3347,135 @@ export function unite(a: Type, b: Type): Type {
   return { ...withoutMap(j), ...m };
 }
 
+/**
+ * The variants of the unions of a chain of Unites, each of which adds
+ * variants to the union before it (`v is {tag: "t0"} || v is {tag: "t1"} ||
+ * ...`), indexed by hash: a union of the chain is the first `variants.length`
+ * of them. A Unite that extends the newest union of the chain adds to the
+ * index in place.
+ */
+interface VariantIndex {
+  readonly byHash: Map<number, Rec[]>;
+  size: number;
+}
+
+const unionIndex = new WeakMap<Union, VariantIndex>();
+/** Whether a variant of the union has a reference at some depth. */
+const unionRefs = new WeakMap<Union, boolean>();
+/** The union a union was grown from by uniteGrow, and the variants it added. */
+const grownFrom = new WeakMap<Union, { from: Union; added: readonly Rec[] }>();
+
+function unionHasRef(u: Union): boolean {
+  let r = unionRefs.get(u);
+  if (r === undefined) {
+    r = false;
+    for (const v of u.variants) {
+      tick();
+      if (recHasRef(v)) {
+        r = true;
+        break;
+      }
+    }
+    unionRefs.set(u, r);
+  }
+  return r;
+}
+
+/**
+ * Steps 3 and 4 of Unite (f05 4.5) when A's map alternative is the union u
+ * and nothing has a reference: u's variants differ by structure, as their tag
+ * sets do, so each stays; a variant of B the same by structure as one taken
+ * before is dropped. When B adds variants that keep u's tag, the union is u's
+ * variants and those, its tag u's, and its flat the fold of flat(u) and them,
+ * as flat folds from the left (f05 2.3). The result is the map alternative
+ * mapAlt makes of them. Null when this is not so: unite then takes every step.
+ */
+function uniteGrow(u: Union, more: readonly Rec[], once: Rec | null): Alts | null {
+  if (more.length === 0 || unionHasRef(u)) return null;
+  for (const v of more) {
+    tick();
+    if (recHasRef(v)) return null;
+  }
+  let ix = unionIndex.get(u);
+  if (ix === undefined || ix.size !== u.variants.length) {
+    // Not the newest union of an index: a new index of its variants.
+    ix = { byHash: new Map(), size: 0 };
+    for (const v of u.variants) {
+      tick();
+      const h = recHash(v);
+      const same = ix.byHash.get(h);
+      if (same === undefined) ix.byHash.set(h, [v]);
+      else same.push(v);
+    }
+    ix.size = u.variants.length;
+    unionIndex.set(u, ix);
+  }
+  const added: Rec[] = [];
+  const addedByHash = new Map<number, Rec[]>();
+  for (const v of more) {
+    tick();
+    const h = recHash(v);
+    if (ix.byHash.get(h)?.some((w) => sameRecord(v, w))) continue;
+    const mine = addedByHash.get(h);
+    if (mine !== undefined && mine.some((w) => sameRecord(v, w))) continue;
+    if (mine === undefined) addedByHash.set(h, [v]);
+    else mine.push(v);
+    added.push(v);
+  }
+  if (added.length === 0) return null;
+  // The tag of u stays the tag (f05 2.1): each key before it fails for u's variants already, and so for more.
+  const tag = u.tag;
+  const flat = flatOf(u);
+  const tags = litSetOnly(flat.fields.get(tag)!.type);
+  if (tags === null) return null;
+  const seen = new Set<string>();
+  for (const v of added) {
+    tick();
+    const f = v.fields.get(tag);
+    const set = f === undefined || f.optional || f.fill !== undefined ? null : litSetOnly(f.type);
+    if (set === null) return null;
+    for (const x of set) {
+      tick();
+      if (tags.has(x) || seen.has(x)) return null;
+      seen.add(x);
+    }
+  }
+  // `once`, when given, is joinRec(flat, more[0]), made for J: made again it would copy the flat's literal
+  // sets, whose newest strings J's Join holds.
+  let f = flat;
+  if (once !== null && more.length === 1 && added.length === 1) f = once;
+  else for (const v of added) {
+    tick();
+    f = joinRec(f, v);
+  }
+  ticks(u.variants.length);
+  const nu: Union = { variants: [...u.variants, ...added], tag };
+  flatMemo.set(nu, f);
+  for (const v of added) {
+    const h = recHash(v);
+    const same = ix.byHash.get(h);
+    if (same === undefined) ix.byHash.set(h, [v]);
+    else same.push(v);
+  }
+  ix.size = nu.variants.length;
+  unionIndex.set(nu, ix);
+  unionRefs.set(nu, false);
+  grownFrom.set(nu, { from: u, added });
+  return { map: f, union: nu };
+}
+
 /** The variants of M in which the type of f is not disjoint from the literal set of S (f05 4.5). */
 export function hitVariants(m0: Alts, f: string, strs: ReadonlySet<string>): Rec[] {
   const m = unfold(m0);
   if (isAny(m)) return [];
+  // The tag of a union of takenOf: the variants whose tag strings meet S are found by the strings.
+  const t = m.union !== undefined && f === m.union.tag ? takenOf(m.union) : null;
+  if (t !== null) return tagHits(t, [strs]).map((i) => t.s.root.variants[i]);
   const s: Alts = { str: strs };
-  return variantsOf(m).filter((v) => !disjoint(keyType(v, f), s));
+  return variantsOf(m).filter((v) => {
+    tick();
+    return !disjoint(keyType(v, f), s);
+  });
 }
 
 /** The variants of M that require f with a type that surely fits the literal set of S (f05 4.5). */
@@ -2431,7 +3483,11 @@ export function allVariants(m0: Alts, f: string, strs: ReadonlySet<string>): Rec
   const m = unfold(m0);
   if (isAny(m)) return [];
   const s: Alts = { str: strs };
-  return variantsOf(m).filter((v) => {
+  // The tag of a union of takenOf: a variant whose tag set fits S has a string in S, and only those are tested.
+  const t = m.union !== undefined && f === m.union.tag ? takenOf(m.union) : null;
+  const vs = t !== null ? tagHits(t, [strs]).map((i) => t.s.root.variants[i]) : variantsOf(m);
+  return vs.filter((v) => {
+    tick();
     const fl = v.fields.get(f);
     return fl !== undefined && !fl.optional && surelyFits(fl.type, s);
   });

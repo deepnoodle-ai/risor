@@ -666,6 +666,31 @@ func TestAdversarialCheckCost(t *testing.T) {
 		// for 200,000 keys, and for 100,000 on the fact's own path.
 		{"member chain beside a fact", []risor.Decl{risor.Var("a", "any"), risor.Var("b", "any")}, "a != null ? b" + strings.Repeat(".x", 200_000) + " : null", false},
 		{"member chain on a fact's path", []risor.Decl{risor.Var("b", "any")}, "b" + strings.Repeat(".x", 100_000) + " != null ? b" + strings.Repeat(".x", 100_000) + " : null", false},
+		// Each string index made a type of its own, and each site was kept
+		// in a set as well as a list: 352 MB for the outcome command at
+		// 200,000 steps, of which this tests half.
+		{"index chain beside a fact", []risor.Decl{risor.Var("a", "any"), risor.Var("b", "any")}, "a != null ? b" + strings.Repeat(`["x"]`, 100_000) + " : null", false},
+		{"|| chain of literals", []risor.Decl{risor.Var("x", `"q" | null`)}, "x" + gen(16000, func(i int) string { return fmt.Sprintf(` || "a%d"`, i) }, ""), false},
+		// Each Join of two records looked up each key of both: 25 s for
+		// 16,000 terms. The type of each step holds every key so far, so
+		// joined one step at a time the work grew with the square of the
+		// terms: 4 s. A run of them is joined at once.
+		{"?? chain of records", []risor.Decl{risor.VarRecord("{x: {q: int} | null}")}, "x" + gen(16000, func(i int) string { return fmt.Sprintf(" ?? {a%d: 1}", i) }, ""), false},
+		{"|| chain of records", []risor.Decl{risor.VarRecord("{x: {q: int} | null}")}, "x" + gen(16000, func(i int) string { return fmt.Sprintf(" || {a%d: 1}", i) }, ""), false},
+		{"|| chain of records, rejecting constant conditions", []risor.Decl{risor.VarRecord("{x: {q: int} | null}"), risor.Reject("constant-condition")}, "x" + gen(16000, func(i int) string { return fmt.Sprintf(" || {a%d: 1}", i) }, ""), false},
+		// Each narrowing of a union by its tag made a type for each
+		// variant, a memo for each test, and a set of the tags: 3 to 5 s
+		// for 2,000 variants. Each arm still narrows a union of the
+		// variants left, so the work grows with the square of them.
+		{"match of a tag, 2000", []risor.Decl{risor.Var("x", "any")}, union(2000) + "match u.k {" + gen(2000, func(i int) string { return fmt.Sprintf(`"a%d" => u.v`, i) }, ", ") + "}", false},
+		{"else-if of a tag, 2000", []risor.Decl{risor.Var("x", "any")}, union(2000) + `if (u.k == "a0") { u.v }` + gen(1998, func(i int) string { return fmt.Sprintf(` else if (u.k == "a%d") { u.v }`, i+1) }, "") + " else { u.v }", false},
+		{"|| of a tag", []risor.Decl{risor.Var("x", "any")}, union(2000) + "if (" + gen(1999, func(i int) string { return fmt.Sprintf(`u.k == "a%d"`, i) }, " || ") + ") { u.v } else { u.v }", false},
+		{"&& of != on a tag", []risor.Decl{risor.Var("x", "any")}, union(2000) + gen(1999, func(i int) string { return fmt.Sprintf(`u.k != "a%d"`, i) }, " && ") + " && u.v == 1", false},
+		// The memo of each test kept the union it left, each as large as
+		// the union when each variant has a field of its own: 349 MB.
+		{"match of a tag with a field for each variant", []risor.Decl{risor.Var("x", "any")},
+			"type Un = " + gen(2000, func(i int) string { return fmt.Sprintf(`{k: "a%d", v%d: int}`, i, i) }, " | ") + "; const u = x as Un; " +
+				"match u.k {" + gen(2000, func(i int) string { return fmt.Sprintf(`"a%d" => u.v%d`, i, i) }, ", ") + "}", false},
 	} {
 		env, err := risor.NewEnv(tc.decls...)
 		assert.NoError(t, err, tc.name)

@@ -9,6 +9,7 @@
 //! Recursion follows the source nesting, and through the
 //! uses of `const`-bound lambdas, which the limits of 20.2 and 20.3 bound.
 
+pub mod clock;
 mod facts;
 pub mod list;
 pub mod ty;
@@ -21,9 +22,11 @@ use crate::source::{Range, Source};
 use crate::syntax::ast::{Ast, BinaryOp, EntryKey, Lit, NodeId, NodeKind, PType, UnaryOp};
 use crate::syntax::Expr;
 use crate::types::text::{self, Bound, ParamType, Sig};
-use facts::{in_all, inter, union_all, Facts};
+use facts::{in_all, inter, union_all, At, Facts};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 use ty::*;
 
 /// A place where a checked program can still fail on a value (18.3).
@@ -94,12 +97,46 @@ pub fn expected_schema(
 /// Check a program against an environment (`03-host.md` 3.2.1).
 #[cfg(test)]
 pub fn check(env: &Env, parsed: &Expr, expected: &Want) -> Checked {
-    check_with_entries(env, parsed, expected, &BTreeMap::new())
+    check_with_entries(env, parsed, expected, &BTreeMap::new(), None)
+}
+
+/// The outcome of a check that passed its check deadline or was cancelled
+/// (20.8 item 4): `check-limit` alone, with no span.
+fn stopped(why: clock::Stop) -> Checked {
+    let msg = crate::messages::build("check-limit", why.template(), &[]);
+    Checked {
+        ty: None,
+        sites: Vec::new(),
+        diagnostics: vec![Diagnostic::bare(Phase::Check, "check-limit", msg)],
+        entries: Vec::new(),
+    }
 }
 
 /// Check a program with optional per-entry expected result types
-/// (`f16-entry-points.md` 12.3 item 5).
+/// (`f16-entry-points.md` 12.3 item 5), under the environment's check
+/// deadline and the host's signal (20.8).
 pub fn check_with_entries(
+    env: &Env,
+    parsed: &Expr,
+    expected: &Want,
+    entry_expected: &BTreeMap<String, Ty>,
+    cancel: Option<&Arc<AtomicBool>>,
+) -> Checked {
+    // 20.8 item 3: the first test is at the start, so a deadline of zero
+    // fails every check.
+    let clock = clock::start(env.data().limits.check_deadline, cancel);
+    let r = if clock::read() {
+        None
+    } else {
+        Some(check_timed(env, parsed, expected, entry_expected))
+    };
+    match (clock.stop(), r) {
+        (None, Some(r)) => r,
+        (why, _) => stopped(why.unwrap_or(clock::Stop::Deadline)),
+    }
+}
+
+fn check_timed(
     env: &Env,
     parsed: &Expr,
     expected: &Want,
@@ -208,7 +245,8 @@ pub struct Probe {
 }
 
 /// Check a program for assist, recording the types of the slots where the
-/// node `probe` is checked.
+/// node `probe` is checked. The caller arms the check deadline (20.8 item
+/// 6) and reads [`clock::stopped`] after.
 pub fn check_probe(env: &Env, parsed: &Expr, expected: &Want, probe: Option<NodeId>) -> Probe {
     let r = resolve(env, parsed);
     let _w = watch();
@@ -233,8 +271,9 @@ pub fn compile_checked(
     env: &Env,
     parsed: Expr,
     expected: &Want,
+    cancel: Option<&Arc<AtomicBool>>,
 ) -> Result<(Program, Checked), Error> {
-    compile_checked_with_entries(env, parsed, expected, &BTreeMap::new())
+    compile_checked_with_entries(env, parsed, expected, &BTreeMap::new(), cancel)
 }
 
 /// Compile with a check and per-entry expected result types
@@ -244,8 +283,9 @@ pub fn compile_checked_with_entries(
     parsed: Expr,
     expected: &Want,
     entry_expected: &BTreeMap<String, Ty>,
+    cancel: Option<&Arc<AtomicBool>>,
 ) -> Result<(Program, Checked), Error> {
-    let result = check_with_entries(env, &parsed, expected, entry_expected);
+    let result = check_with_entries(env, &parsed, expected, entry_expected, cancel);
     if !result.diagnostics.is_empty() {
         return Err(Error {
             phase: Phase::Check,
@@ -502,7 +542,7 @@ impl<'a> Checker<'a> {
             text_end: None,
             offset: 0,
             error_ty: Ty::rec(Rec {
-                fields,
+                fields: fields.into(),
                 rest: Ty::never(),
                 closable: false,
                 cache: Default::default(),
@@ -530,9 +570,10 @@ impl<'a> Checker<'a> {
     }
 
     /// Whether the check has ended: past the bound of pairs (F17 12.5 item
-    /// 7) or past the lambda text (20.3 item 5).
+    /// 7), past the lambda text (20.3 item 5), or past the check deadline or
+    /// cancelled (20.8).
     fn ended(&self) -> bool {
-        self.text_end.is_some() || passed()
+        self.text_end.is_some() || passed() || clock::stopped()
     }
 
     /// 20.3, the lambda text: an event that checks the body of the lambda
@@ -803,13 +844,13 @@ impl<'a> Checker<'a> {
     /// (issue #752). The outcome depends on the type and the facts alone: a
     /// rule of facts never ends the check (F17 12.5 item 10).
     fn type_facts(&self, p: &Path, t: Ty) -> Ty {
-        let facts: Vec<&FactKind> = self
-            .facts
-            .about(&p.root, &p.keys)
-            .map(|(_, f)| &f.kind)
-            .filter(|k| matches!(k, FactKind::Is(..) | FactKind::IsNot(..)))
-            .collect();
-        if facts.is_empty() {
+        self.type_facts_at(p, self.facts.at(&p.root, &p.keys), t)
+    }
+
+    /// `type_facts`, with the node of the path in the facts' trie.
+    fn type_facts_at(&self, p: &Path, at: Option<At>, t: Ty) -> Ty {
+        let places = self.facts.typed_at(at);
+        if places.is_empty() {
             return t;
         }
         let mut memo = self.facts_memo.borrow_mut();
@@ -830,25 +871,47 @@ impl<'a> Checker<'a> {
             }
         };
         let r = &mut replays[i];
-        let same = r
-            .steps
-            .iter()
-            .zip(&facts)
-            .take_while(|((k, _), f)| k == **f)
-            .count();
+        // The facts the two share. A step met the fact now at its place when
+        // their serials are equal; the facts are a stack, so such a fact has
+        // below it the facts it had when the step met it, and the steps that
+        // met the facts now in force are a prefix, found by bisection.
+        // Beyond it, a fact pushed again with the kind its step met is
+        // shared too, and the step takes its serial.
+        let (mut same, mut hi) = (0, r.steps.len().min(places.len()));
+        while same < hi {
+            let mid = same + (hi - same) / 2;
+            if r.steps[mid].0 == self.facts.serial(places[mid]) {
+                same = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        while same < r.steps.len().min(places.len()) && !clock::tick() {
+            let i = places[same];
+            if r.steps[same].1 != self.facts.list()[i].kind {
+                break;
+            }
+            r.steps[same].0 = self.facts.serial(i);
+            same += 1;
+        }
         r.steps.truncate(same);
         // The type after the facts the two share: from the last type kept
         // among them, with the facts after it applied again.
         let from = r
             .steps
             .iter()
-            .rposition(|s| s.1.is_some())
+            .rposition(|s| s.2.is_some())
             .map_or(0, |j| j + 1);
         let mut t = match from {
             0 => t,
-            j => r.steps[j - 1].1.clone().expect("a kept type"),
+            j => r.steps[j - 1].2.clone().expect("a kept type"),
         };
-        for (j, k) in facts.iter().enumerate().skip(from) {
+        for (j, &place) in places.iter().enumerate().skip(from) {
+            let k = &self.facts.list()[place].kind;
+            // 20.8 item 3: a test in each loop over the parts of a type.
+            if clock::tick() {
+                break;
+            }
             t = match k {
                 FactKind::NonNull | FactKind::Null => t,
                 FactKind::Is(c, _) => {
@@ -861,9 +924,10 @@ impl<'a> Checker<'a> {
                 FactKind::IsNot(c, _) => without(&t, c),
             };
             if j < same {
-                r.steps[j].1 = Some(t.clone());
+                r.steps[j].2 = Some(t.clone());
             } else {
-                r.steps.push(((*k).clone(), Some(t.clone())));
+                let serial = self.facts.serial(place);
+                r.steps.push((serial, k.clone(), Some(t.clone())));
             }
         }
         // The types kept: after each of the last three facts, which a read
@@ -874,7 +938,7 @@ impl<'a> Checker<'a> {
         let last = n.saturating_sub(3).max(first);
         for (j, s) in r.steps.iter_mut().enumerate().take(last).skip(first) {
             if !(j + 1).is_power_of_two() {
-                s.1 = None;
+                s.2 = None;
             }
         }
         t
@@ -1186,8 +1250,9 @@ impl<'a> Checker<'a> {
 
     fn synth(&mut self, id: NodeId) -> Ty {
         // F17 12.5 item 7: past the bound of pairs the check ends; so it
-        // does past the lambda text (20.3 item 5).
-        if self.ended() {
+        // does past the lambda text (20.3 item 5). 20.8 item 3: each node
+        // is a test of the check deadline and the signal.
+        if clock::tick() || self.ended() {
             return Ty::never();
         }
         self.reach(id);
@@ -1376,6 +1441,10 @@ impl<'a> Checker<'a> {
     }
 
     fn const_line(&mut self, c: NodeId) {
+        // 20.8 item 3: each `const` line is a node checked here.
+        if clock::tick() {
+            return;
+        }
         let NodeKind::Const {
             pattern,
             value,
@@ -1864,7 +1933,12 @@ impl<'a> Checker<'a> {
     /// Whether a fact of a test of a field about exactly this path is in
     /// force (F5 5.2 item 3).
     fn has_field_fact(&self, p: &Path) -> bool {
-        self.facts.about(&p.root, &p.keys).any(|(i, g)| {
+        self.has_field_fact_at(self.facts.at(&p.root, &p.keys))
+    }
+
+    /// `has_field_fact`, with the node of the path in the facts' trie.
+    fn has_field_fact_at(&self, at: Option<At>) -> bool {
+        self.facts.about_at(at).any(|(i, g)| {
             i < self.visible && matches!(g.kind, FactKind::Is(_, true) | FactKind::IsNot(_, true))
         })
     }
@@ -1929,6 +2003,10 @@ impl<'a> Checker<'a> {
     fn list(&mut self, id: NodeId, items: &'a [NodeId]) -> Ty {
         let mut j = Ty::never();
         for &item in items {
+            // 20.8 item 3: past the check deadline the walk ends.
+            if clock::tick() {
+                break;
+            }
             if let NodeKind::Spread { value } = self.kind(item) {
                 let mut t = self.synth(*value);
                 let vs = self.span(*value);
@@ -1958,13 +2036,16 @@ impl<'a> Checker<'a> {
 
     fn map(&mut self, id: NodeId, entries: &'a [NodeId]) -> Ty {
         let mut rec = Rec {
-            fields: BTreeMap::new(),
+            fields: Fields::new(),
             rest: Ty::never(),
             closable: false,
             cache: Default::default(),
             fills: Default::default(),
         };
         for &e in entries {
+            if clock::tick() {
+                break;
+            }
             match self.kind(e) {
                 NodeKind::Entry { key, value, .. } => match key {
                     EntryKey::Word(k) | EntryKey::Str(k) => {
@@ -2052,6 +2133,10 @@ impl<'a> Checker<'a> {
         // length (issue #752).
         let mut held: Option<(BinaryOp, usize)> = None;
         while let Some(b) = stack.pop() {
+            // 20.8 item 3: each operator is a node checked here.
+            if clock::tick() {
+                break;
+            }
             let (op, x, y) = match self.kind(b) {
                 NodeKind::Binary { op, x, y } => (op, *x, *y),
                 NodeKind::As { form, .. } => {
@@ -2183,11 +2268,7 @@ impl<'a> Checker<'a> {
     fn held_union(&mut self, k: usize, mut a: Vec<Path>, b: Vec<Path>) -> Vec<Path> {
         debug_assert_eq!(self.facts.len(), k + a.len());
         for p in b {
-            let held = self
-                .facts
-                .about(&p.root, &p.keys)
-                .any(|(i, g)| i >= k && *g == p);
-            if !held {
+            if !self.facts.held_above(k, &p) {
                 self.facts.push(p.clone());
                 a.push(p);
             }
@@ -2392,6 +2473,10 @@ impl<'a> Checker<'a> {
             test, then, else_, ..
         } = self.kind(n)
         {
+            // 20.8 item 3: each `Cond` is a node checked here.
+            if clock::tick() {
+                break;
+            }
             let t = self.synth(*test);
             self.tested(*test, &t);
             let (tf, ff) = self.facts_of(*test);
@@ -2407,6 +2492,9 @@ impl<'a> Checker<'a> {
         self.facts.truncate(k);
         let mut below = et;
         for (c, bt) in chain.into_iter().rev() {
+            if clock::tick() {
+                break;
+            }
             // 11.1: the type of `c ? a : b` is Join(A, B), which with
             // references is not symmetric (F17 12.5 item 4, R310). With
             // none, 20.7: in place, so a long chain of literals is n log n.
@@ -2458,6 +2546,10 @@ impl<'a> Checker<'a> {
         // compared with, and those that cover.
         let mut lits: std::collections::HashSet<LitKey> = std::collections::HashSet::new();
         for &a in arms {
+            // 20.8 item 3: each arm is a node checked here.
+            if clock::tick() {
+                break;
+            }
             let NodeKind::Arm {
                 literals,
                 guard,
@@ -2806,9 +2898,15 @@ impl<'a> Checker<'a> {
             NodeKind::Ident { .. } => self.path_of(n),
             _ => None,
         };
+        // The node of the path in the facts' trie, walked a key at a time.
+        let mut at = path.as_ref().and_then(|p| self.facts.at(&p.root, &p.keys));
         let mut skipped = false;
         let mut recv = n;
         for &s in steps.iter().rev() {
+            // 20.8 item 3: each step is a node checked here.
+            if clock::tick() {
+                break;
+            }
             let rs = self.span(recv);
             let optional = match self.kind(s) {
                 NodeKind::Member { optional, .. }
@@ -2857,12 +2955,12 @@ impl<'a> Checker<'a> {
             };
             // The path grows in place: a copy at each step would make a
             // long chain cost the square of its length.
-            let next_path = match (path.take(), &key) {
+            let (next_path, next_at) = match (path.take(), &key) {
                 (Some(mut p), Some((k, _))) => {
                     p.keys.push(k.clone());
-                    Some(p)
+                    (Some(p), self.facts.child(at, k))
                 }
-                _ => None,
+                _ => (None, None),
             };
             cur = if takes_any(&cur) {
                 let rejected = self.dyn_site(rs);
@@ -2934,7 +3032,7 @@ impl<'a> Checker<'a> {
                         if let NodeKind::Index { index, .. } = self.kind(s) {
                             self.types[index.index()] = Ty::lit(&k);
                         }
-                        let present = next_path.as_ref().is_some_and(|p| self.covered(p));
+                        let present = next_path.is_some() && self.facts.covered_at(next_at);
                         // 9.2: the last step of a coalesced read is read by
                         // its own column, which on a record is the column
                         // "Optional". The null step before it stays plain.
@@ -2944,16 +3042,17 @@ impl<'a> Checker<'a> {
                 }
             };
             path = next_path;
+            at = next_at;
             let ss = self.span(s);
             self.mark(ss);
-            if path.as_ref().is_some_and(|p| self.covered(p)) {
+            if path.is_some() && self.facts.covered_at(at) {
                 cur = cur.nonnull();
             }
             if let Some(p) = &path {
-                if self.has_field_fact(p) {
+                if self.has_field_fact_at(at) {
                     self.field_narrowed.insert(s.0);
                 }
-                cur = self.type_facts(p, cur);
+                cur = self.type_facts_at(p, at, cur);
             }
             self.types[s.index()] = cur.clone();
             recv = s;
@@ -3218,19 +3317,31 @@ impl<'a> Checker<'a> {
         let ss = self.span(s);
         let view = cur.view().into_owned();
         if let Some(rec) = view.record() {
-            let v = join_all(
-                rec.fields
-                    .values()
-                    .map(|f| &f.ty)
-                    .chain(std::iter::once(&rec.rest)),
-            );
             let any_rest = rec.rest.view().any;
             // One mistake, one diagnostic.
             if self.operand(index, it, &Ty::string(), "key").is_none() {
                 return Ty::never();
             }
+            // 20.7: V, the Join of every field type and the rest, is tested
+            // at the `Index`. The Join stops once it passes the limit, so no
+            // work is done past it; over it the read has type `never`, and
+            // its other diagnostics are reported as before.
+            let mut v = Ty::never();
+            for t in rec
+                .fields
+                .values()
+                .map(|f| &f.ty)
+                .chain(std::iter::once(&rec.rest))
+            {
+                if clock::tick() || v.too_big() {
+                    break;
+                }
+                join_into(&mut v, t);
+            }
+            let over = v.too_big();
+            let v = self.size_check(ss, v);
             if optional {
-                return v.with_null();
+                return if over { v } else { v.with_null() };
             }
             if any_rest {
                 if self.dyn_site(rs) {
@@ -4219,6 +4330,9 @@ impl<'a> Checker<'a> {
             let mut joined = Ty::never();
             let mut contributors = Vec::new();
             for (i, x) in g.iter().enumerate().skip(start) {
+                if clock::tick() {
+                    break;
+                }
                 if let Some((ty, _)) = x {
                     join_into(&mut joined, ty);
                     contributors.push(i);
@@ -4238,6 +4352,9 @@ impl<'a> Checker<'a> {
                 None => {
                     let mut tag_ty = Ty::never();
                     for v in tv.variants() {
+                        if clock::tick() {
+                            break;
+                        }
                         if let Some(f) = v.fields.get(&tag) {
                             join_into(&mut tag_ty, &f.ty);
                         }
@@ -4328,6 +4445,9 @@ impl<'a> Checker<'a> {
                 None => r.rest.clone(),
             };
             for (i, x) in g.iter().enumerate().skip(start) {
+                if clock::tick() {
+                    break;
+                }
                 let Some((ty, _)) = x else { continue };
                 match &ents[i] {
                     Ent::Written { .. } => written.push(i),
@@ -4413,8 +4533,9 @@ type PathKey = (Root, Vec<String>);
 /// time (`Checker::type_facts`).
 struct Replay {
     start: Ty,
-    /// Each fact, and what the facts up to it made of the type, where kept.
-    steps: Vec<(FactKind, Option<Ty>)>,
+    /// Each fact, by its serial and its kind, and what the facts up to it
+    /// made of the type, where kept.
+    steps: Vec<(u64, FactKind, Option<Ty>)>,
 }
 
 /// Which template a place of failure takes (`f08-errors.md` 3.5 item 2).
@@ -4488,6 +4609,9 @@ fn or_true(ts: Vec<Vec<Path>>) -> Vec<Path> {
             };
             let mut acc: Option<Ty> = None;
             for (i, side) in ts.iter().enumerate() {
+                if clock::tick() {
+                    break;
+                }
                 let mine: Vec<&Path> = side
                     .iter()
                     .filter(|g| {

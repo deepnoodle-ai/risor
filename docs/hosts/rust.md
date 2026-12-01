@@ -347,6 +347,7 @@ Configure execution limits on `EnvBuilder::limits(Limits { ... })`:
 | `steps` | `Some(1_000_000)` | `None` | `steps-exceeded` |
 | `allocation` | `Some(1_000_000)` | `None` | `allocation-exceeded` |
 | `deadline` | `None` (off) | `None` | `deadline-exceeded` |
+| `check_deadline` | `None` (off) | `None` | `check-limit`, phase `check` |
 | `depth` | `200` | `1..=400` (cannot disable) | `depth-exceeded` |
 | `ParseOptions::source_limit` | `SOURCE_LIMIT` (1,048,576) | Option on `parse_with`, `parse_template_with`, `format_with`, `load_with`, `complete_with`, `hover_with` | `source-too-large` |
 
@@ -358,6 +359,8 @@ Two more limits apply after a run, to a whole value that leaves it. Each is a nu
 | Copy limit | `Some(1_000_000)` | `None` | `decode`, `Value::to_data` (default); `decode_with(&v, &DecodeOptions { limit })`, `Value::to_data_with`. `load`, `load_with` and `load_value` always use the default. |
 
 The copy limit counts a value before it is copied ([`spec/packages/f10-config.md`](../../spec/packages/f10-config.md) 6.1 item 12): a list of `n` counts `1 + n`, a map of `n` counts `1 + n` plus the size of each key, a string counts its size, and a number, bool or null counts 0. A part counts at each place it stands, so a string held 50 times counts 50 times. A hand-written `Decode` impl needs no change: `decode` counts the whole value before it calls `Decode::decode`.
+
+`check_deadline` bounds the wall-clock time of each check, measured from its start: `check`, `check_with`, `compile` with the check, the check step of `load`, and completion and hover. A check past it fails with one diagnostic, `check-limit` of phase `check` with no span (`the check passed its deadline`), and nothing else; completion and hover give their empty result instead. A run does not read it. A host that checks text it did not write should set it. `CompileOptions { cancel: Some(Arc<AtomicBool>), .. }` cancels a check or a compile the same way (`the host cancelled the check`), and a load's `RunOptions { cancel }` cancels its check as well as its run.
 
 Pass `RunOptions { cancel: Some(Arc<AtomicBool>) }` to `prog.run_with` or `prog.measure_with` to cancel a run (`cancelled`). `prog.measure` / `prog.measure_with` return `(Result<Value<'_>, Error>, Usage)` so you always receive usage counts even on failure. Limit errors cannot be caught by `try { ... } catch`.
 
@@ -377,6 +380,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             steps: Some(5_000),
             allocation: Some(2_000),
             deadline: Some(Duration::from_millis(500)),
+            check_deadline: Some(Duration::from_millis(500)),
             depth: 50,
         })
         .build()?;
@@ -408,6 +412,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .run_with(&NoVars, RunOptions { cancel: Some(cancel) })
         .unwrap_err();
     assert_eq!(err.first().code, "cancelled");
+
+    // Cancel a check the same way: one `check-limit` with no span.
+    let checked = env.check_with(
+        &parse("1 + 1")?,
+        &CompileOptions {
+            cancel: Some(Arc::new(AtomicBool::new(true))),
+            ..CompileOptions::default()
+        },
+    );
+    let err = checked.unwrap_err();
+    assert_eq!(err.first().code, "check-limit");
+    assert!(err.first().span.is_none());
 
     // Restrict source size at parse time.
     let err = parse_with(

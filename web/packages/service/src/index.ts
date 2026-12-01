@@ -12,8 +12,9 @@ export type {
 export { workerService } from "./client.ts";
 export type { WorkerLike, WorkerServiceOptions } from "./client.ts";
 export { localService } from "./local.ts";
+export type { LocalServiceOptions } from "./local.ts";
 export { describeSample, typeOfJSON, isName } from "./sample.ts";
 export { parseJsonTree, prettyJSON } from "./json.ts";
 export type { JsonNode } from "./json.ts";
 export { TextIndex } from "./positions.ts";
-export { DEFAULT_TIMEOUT_MS } from "./defaults.ts";
+export { DEFAULT_CHECK_TIMEOUT_MS, DEFAULT_TIMEOUT_MS } from "./defaults.ts";

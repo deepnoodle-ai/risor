@@ -572,9 +572,13 @@ describe("adversarial: the cost of a check", () => {
   const union = (n: number, more = (_: number) => "") => "type Un = " + ands(n, (i) => `{k: "a${i}", v: int${more(i)}}`, " | ") + "; const u = x as Un; ";
 
   test("a type in a message is written only as far as the cut", () => {
-    // A record of 2^12 copies of a 64 KB string. Before: each message wrote the
-    // whole type first; 3 to 8 s and 2 GB, then a RangeError or no memory.
-    const dag = `const a0 = {l: "${"x".repeat(65_536)}", r: 1}; ` + ands(12, (i) => `const a${i + 1} = {l: a${i}, r: a${i}};`, " ") + " ";
+    // A record of 2^12 copies of a string. Before: with a 64 KB string, each message
+    // wrote the whole type first; 3 to 8 s and 2 GB, then a RangeError or no memory.
+    // Text now counts in the size of a type (05 20.7), so that record has more than
+    // 100,000 parts and the check stops at once; a short string keeps the messages.
+    const dagOf = (n: number) => `const a0 = {l: "${"x".repeat(n)}", r: 1}; ` + ands(12, (i) => `const a${i + 1} = {l: a${i}, r: a${i}};`, " ") + " ";
+    within("{}", dagOf(65_536) + "a12 + 1", "check-limit: the type here has more than 100000 parts", 2_000, "64 KB");
+    const dag = dagOf(8);
     const cut = "{l: {l: {l: {l: {l: {l: {l: {l: {l: {l: {l: {l: {l: \"xxxxxxxx...";
     within("{}", dag + "a12 + 1", `kind: + cannot take a value of type ${cut}`, 2_000, "kind");
     within("{}", dag + "a12 == 1", `never-equal: a value of type ${cut} is never equal to a value of type int`, 2_000, "never-equal");
@@ -638,5 +642,41 @@ describe("adversarial: the cost of a check", () => {
     const n = 16_000;
     const src = "len({" + Array.from({ length: n }, (_, i) => `...m, a${i}: 1`).join(", ") + "})";
     within("{m: {z: int}}", src, "int", 2_000, "spreads");
+  });
+
+  test("a chain of Joins of records shares their fields from node to node", () => {
+    // Each Join of the chain adds a key after the keys before it, or before them; the record of
+    // each node shares the fields of the one before. Before: 9 to 14 s; ?? and || out of memory.
+    const recs = (n: number) => Array.from({ length: n }, (_, i) => `{a${i}: 1}`);
+    within("{}", `len([${recs(16_000).join(", ")}])`, "int", 2_000, "list of records");
+    within("{c: bool}", `len(${recs(16_000).map((r) => `c ? ${r} : `).join("")}{z: 1})`, "int", 2_000, "?: of records");
+    within("{x: {q: int} | null}", `len(x ?? ${recs(16_000).join(" ?? ")})`, "int", 2_000, "?? of records");
+    within("{x: {q: int} | null}", `len(x || ${recs(16_000).join(" || ")})`, "int", 2_000, "|| of records");
+  });
+
+  test("a fact about a long path is found in time for each step", () => {
+    // Before: 11 s; each step read and compared a key as long as its path.
+    const p = "b" + ".x".repeat(200_000);
+    within("{b: any}", `${p} != null ? ${p} : null`, "any", 2_000, "a fact about the path read");
+  });
+
+  test("a union grown by each || of is is not made again", () => {
+    // Before: 8 s each; each Unite made the union, its flat and its tag again.
+    const tests = (n: number) => ands(n, (i) => `v is {tag: "t${i}"}`, " || ");
+    within("{v: any}", `if (${tests(4_000)}) { 1 } else { 2 }`, "int", 3_000, "|| of is");
+    within("{v: any}", `if (${tests(4_000)}) { len(v.tag) } else { 0 }`, "int", 3_000, "|| of is, then a read");
+  });
+
+  test("a narrowed union of 2,000 tagged records shares the parts of the union it came from", () => {
+    // Before: 1.3 to 3 s each; each arm made a union of the variants left, its flat and its tag again.
+    const n = 2_000;
+    const cases: [string, string, string][] = [
+      [union(n) + "match u.k {" + ands(n, (i) => `"a${i}" => u.v`, ", ") + "}", "int", "match on a tag"],
+      ["type Un = " + ands(n, (i) => `{k: "a${i}", v${i}: int}`, " | ") + "; const u = x as Un; match u.k {" + ands(n, (i) => `"a${i}" => u.v${i}`, ", ") + "}", "int", "match on a tag, a field each"],
+      [union(n) + ands(n - 1, (i) => `if (u.k == "a${i}") { u.v } else `, "") + "{ u.v }", "int", "else if on a tag"],
+      [union(n) + "if (" + ands(n - 1, (i) => `u.k == "a${i}"`, " || ") + ") { u.v } else { u.v }", "int", "|| on a tag"],
+      [union(n) + ands(n - 1, (i) => `u.k != "a${i}"`, " && ") + " && u.v == 1", "bool", "!= and && on a tag"],
+    ];
+    for (const [src, want, what] of cases) within("{x: any}", src, want, 2_000, what);
   });
 });

@@ -2,6 +2,7 @@ package types
 
 import (
 	"sort"
+	"sync"
 	"sync/atomic"
 )
 
@@ -98,7 +99,7 @@ func (t *Type) u() *Type {
 		if n.def == nil {
 			panic(&Incomplete{Name: n.Name})
 		}
-		r = mergeKinds(r, n.def)
+		r = mergeKinds(nil, r, n.def)
 	}
 	t.unf.Store(r)
 	return r
@@ -117,7 +118,7 @@ func (t *Type) plain() *Type {
 // mergeKinds is the union of two types with no reference at the top. Their
 // kinds are disjoint but for null, so no part is joined; should two share a
 // kind, the Join of Core gives the union.
-func mergeKinds(a, b *Type) *Type {
+func mergeKinds(m *Meter, a, b *Type) *Type {
 	switch {
 	case a.any || b.any:
 		return Any
@@ -126,7 +127,7 @@ func mergeKinds(a, b *Type) *Type {
 	case b.IsNever():
 		return a
 	}
-	return (&rctx{}).joinPlain(a, b)
+	return (&rctx{m: m}).joinPlain(a, b)
 }
 
 // incomplete reports whether t has a reference whose definition is not
@@ -293,7 +294,13 @@ func identicalRec(a, b *Record) bool {
 // rctx is one computation: the pairs in progress of each operation, and
 // the count of pairs entered.
 type rctx struct {
-	n                     int
+	// m is the meter of the check the computation is part of, or nil.
+	m *Meter
+	// n counts the pairs entered. nested is set once the computation has
+	// taken its first pair that a memo may hold: that first pair is not
+	// met again, so it is not stored.
+	n                     int32
+	nested                bool
 	fit, joins, eq, disjt []pairT
 	// fitFail and eqFail are the pairs that have failed in this
 	// computation: met again, each fails at once (12.5 item 2). disjFail
@@ -303,13 +310,52 @@ type rctx struct {
 	// stored: a part shared at many places of two types, as a type built
 	// from one binding used twice is, is computed once for each pair, not
 	// once for each place.
+	// Equal and Disjoint share one memo, by the kind of the test, which
+	// keeps an rctx within its size class.
 	joinMemo map[pairT]*Type
 	fitMemo  map[pairT]fitRes
-	eqMemo   map[pairT]bool
-	disjMemo map[pairT]bool
+	boolMemo map[boolKey]bool
 }
 
 type fitRes struct{ ok, used bool }
+
+// rctxPool keeps the rctx of each computation that ended, for the next: most
+// computations are one Join or Fits of small types, and an rctx is larger
+// than they are.
+var rctxPool = sync.Pool{New: func() any { return new(rctx) }}
+
+// newRctx is an rctx for one computation, from the pool.
+func newRctx(m *Meter) *rctx {
+	c := rctxPool.Get().(*rctx)
+	c.m = m
+	return c
+}
+
+// done gives c back to the pool once its computation has ended. One that
+// panics leaves its rctx to the collector.
+func (c *rctx) done() {
+	*c = rctx{}
+	rctxPool.Put(c)
+}
+
+// memoFirst reports whether a pair that a memo may hold is the first of the
+// computation, and marks the computation as nested. Without references a
+// pair enters no pair, so it is not met again inside its own computation:
+// the first is computed and not stored, and a memo is made only when a
+// computation compares parts.
+func (c *rctx) memoFirst() bool {
+	if c.nested {
+		return false
+	}
+	c.nested = true
+	return true
+}
+
+// boolKey is a pair of the memo of Equal (disj false) or of Disjoint.
+type boolKey struct {
+	pairT
+	disj bool
+}
 
 // memoOK reports whether a pair of one computation may be taken from its
 // memo: each type has a list or a record, whose parts may be shared, and
@@ -405,23 +451,24 @@ func (c *rctx) joinRefsAt(a, b *Type) (*Type, bool) {
 	c.enter()
 	c.joins = append(c.joins, pairT{a, b})
 	defer func() { c.joins = c.joins[:len(c.joins)-1] }()
-	ap, ak := splitRefs(a, b)
-	bp, bk := splitRefs(b, a)
+	ap, ak := splitRefs(c.m, a, b)
+	bp, bk := splitRefs(c.m, b, a)
 	return withRefs(c.joinPlain(ap, bp), append(ak, bk...)), true
 }
 
 // splitRefs unfolds each reference of t that shares a kind with other and
 // that other does not hold; it gives the rest of t, unfolded, and the
 // references kept.
-func splitRefs(t, other *Type) (*Type, []*Named) {
+func splitRefs(m *Meter, t, other *Type) (*Type, []*Named) {
 	p := t.plain()
 	var kept []*Named
 	for _, n := range t.refs {
+		m.Tick()
 		if hasRef(other.refs, n) || !SharesKind(Ref(n), other) {
 			kept = append(kept, n)
 			continue
 		}
-		p = mergeKinds(p, n.def)
+		p = mergeKinds(m, p, n.def)
 	}
 	return p, kept
 }
@@ -453,15 +500,18 @@ func (c *rctx) equal(a, b *Type) bool {
 		if !memoOK(a, b) {
 			return c.equalPlain(a, b)
 		}
-		k := pairT{a, b}
-		if r, ok := c.eqMemo[k]; ok {
+		if c.memoFirst() {
+			return c.equalPlain(a, b)
+		}
+		k := boolKey{pairT{a, b}, false}
+		if r, ok := c.boolMemo[k]; ok {
 			return r
 		}
 		r := c.equalPlain(a, b)
-		if c.eqMemo == nil {
-			c.eqMemo = map[pairT]bool{}
+		if c.boolMemo == nil {
+			c.boolMemo = map[boolKey]bool{}
 		}
-		c.eqMemo[k] = r
+		c.boolMemo[k] = r
 		return r
 	}
 	if identical(a, b) {

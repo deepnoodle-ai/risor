@@ -437,9 +437,7 @@ pub fn map_refs(t: &Ty, f: &mut dyn FnMut(&Ref) -> Option<Ref>, memo: &mut Memo)
 
 fn map_rec(r: &Rec, f: &mut dyn FnMut(&Ref) -> Option<Ref>, memo: &mut Memo) -> Rec {
     let mut out = r.clone();
-    for fl in out.fields.values_mut() {
-        fl.ty = map_refs(&fl.ty, f, memo);
-    }
+    out.fields = r.fields.map_types(|t| map_refs(t, f, memo));
     out.rest = map_refs(&r.rest, f, memo);
     for (b, fl) in out.fills.values_mut() {
         *b = map_refs(b, f, memo);
@@ -462,6 +460,10 @@ pub fn has_refs_deep(t: &Ty) -> bool {
     let mut seen: HashSet<usize> = HashSet::new();
     let mut stack: Vec<&Ty> = vec![t];
     while let Some(t) = stack.pop() {
+        // `05-types.md` 20.8 item 3: a test in each loop over the parts.
+        if crate::check::clock::tick() {
+            return false;
+        }
         if !t.refs.is_empty() {
             return true;
         }

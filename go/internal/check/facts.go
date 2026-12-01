@@ -244,19 +244,56 @@ func (f facts) isNull(p path) bool {
 // nn is set. A test that passes the bound of pairs ends nothing (F17 12.5
 // item 10): a type does not surely fit, and in without an alternative or a
 // variant stays.
-func (f facts) apply(t *types.Type, nn bool, p path) *types.Type {
-	return f.at(p).apply(t, nn)
+func (f facts) apply(m *types.Meter, r *memoRing, t *types.Type, nn bool, p path) *types.Type {
+	return f.at(p).apply(m, r, t, nn)
+}
+
+// memoCap is the most memos of apply a check keeps. Each memo holds a
+// type, and the types of a chain of tests that each leave one variant
+// fewer of a union are each as large as the union: a check that keeps
+// them all holds them all at once. The memos kept are the newest ones,
+// which a read again under one more test needs. A memo is only a store
+// of what apply gives, so the result of apply does not depend on it.
+const memoCap = 256
+
+// memoRing holds the memos of apply a check keeps, oldest first from
+// next; a memo put past memoCap drops the oldest. Each memo held is
+// in it once, as apply puts a memo only where there is none.
+type memoRing struct {
+	at   []memoAt
+	next int
+}
+
+type memoAt struct {
+	x   *appFact
+	key applyKey
+}
+
+// put adds the memo of x for key.
+func (r *memoRing) put(x *appFact, key applyKey, t *types.Type) {
+	if x.memo == nil {
+		x.memo = map[applyKey]*types.Type{}
+	}
+	x.memo[key] = t
+	if len(r.at) < memoCap {
+		r.at = append(r.at, memoAt{x, key})
+		return
+	}
+	old := r.at[r.next]
+	delete(old.x.memo, old.key)
+	r.at[r.next] = memoAt{x, key}
+	r.next = (r.next + 1) % memoCap
 }
 
 // apply is facts.apply for the cursor's path.
-func (c cursor) apply(t *types.Type, nn bool) *types.Type {
+func (c cursor) apply(m *types.Meter, r *memoRing, t *types.Type, nn bool) *types.Type {
 	var last *appFact
 	if c.n != nil {
 		last = c.n.pf.applied
 	}
 	if last == nil {
 		if nn {
-			return types.Nonnull(t)
+			return m.Nonnull(t)
 		}
 		return t
 	}
@@ -266,6 +303,7 @@ func (c cursor) apply(t *types.Type, nn bool) *types.Type {
 	cur := t
 	found := false
 	for x := last; x != nil; x = x.prev {
+		m.Tick()
 		if r, ok := x.memo[key]; ok {
 			cur, found = r, true
 			break
@@ -273,31 +311,29 @@ func (c cursor) apply(t *types.Type, nn bool) *types.Type {
 		todo = append(todo, x)
 	}
 	if !found && nn {
-		cur = types.Nonnull(t)
+		cur = m.Nonnull(t)
 	}
 	for i := len(todo) - 1; i >= 0; i-- {
+		m.Tick()
 		x := todo[i]
 		q := x.f
 		if q.kind == factConforms {
-			if qt := q.typ(); !types.SurelyFitsFact(cur, qt) {
+			if qt := q.typ(); !m.SurelyFitsFact(cur, qt) {
 				cur = qt
 			}
 		} else {
-			cur = types.WithoutType(cur, q.typ())
+			cur = m.WithoutType(cur, q.typ())
 		}
 		if q.field {
 			cur = types.MarkTested(cur)
 		}
-		if x.memo == nil {
-			x.memo = map[applyKey]*types.Type{}
-		}
-		x.memo[key] = cur
+		r.put(x, key, cur)
 	}
 	return cur
 }
 
 // hasSame reports whether f has a fact that is one fact with p (same).
-func (f facts) hasSame(p fact) bool {
+func (f facts) hasSame(m *types.Meter, p fact) bool {
 	e := f.entry(p.p)
 	if e == nil {
 		return false
@@ -309,7 +345,8 @@ func (f facts) hasSame(p fact) bool {
 		return e.null
 	}
 	for x := e.applied; x != nil; x = x.prev {
-		if p.same(x.f) {
+		m.Tick()
+		if p.same(m, x.f) {
 			return true
 		}
 	}
@@ -318,13 +355,14 @@ func (f facts) hasSame(p fact) bool {
 
 func union(a, b facts) facts { return a.with(b) }
 
-func intersect(a, b facts) facts {
+func intersect(m *types.Meter, a, b facts) facts {
 	if a == nil || b == nil {
 		return nil
 	}
 	var out []fact
 	for _, p := range a.slice() {
-		if b.hasSame(p) {
+		m.Tick()
+		if b.hasSame(m, p) {
 			out = append(out, p)
 		}
 	}
@@ -336,7 +374,7 @@ func intersect(a, b facts) facts {
 // where the left one stood (F4 6.4 item 4, F5 5.4). A Unite that passes the
 // bound of pairs gives no conforms fact about the path, and ends nothing
 // (F17 12.5 item 10).
-func orFacts(a, b facts) facts {
+func orFacts(m *types.Meter, a, b facts) facts {
 	one := func(fs facts, p path) (fact, bool) {
 		e := fs.entry(p)
 		if e == nil || e.conforms != 1 {
@@ -349,22 +387,23 @@ func orFacts(a, b facts) facts {
 	}
 	var out []fact
 	for _, p := range a.slice() {
+		m.Tick()
 		if p.kind == factConforms {
 			if _, ok := one(a, p.p); ok {
 				if q, ok := one(b, p.p); ok {
 					if p.plainType() && q.plainType() {
-						out = append(out, fact{p: p.p, kind: factConforms, unite: &lazyUnite{a: p, b: q}, field: p.field || q.field})
+						out = append(out, fact{p: p.p, kind: factConforms, unite: &lazyUnite{a: p, b: q, m: m}, field: p.field || q.field})
 						continue
 					}
 					var u *types.Type
-					if !types.Guard(func() { u = types.Unite(p.typ(), q.typ()) }) {
+					if !types.Guard(func() { u = m.Unite(p.typ(), q.typ()) }) {
 						out = append(out, fact{p: p.p, kind: factConforms, t: u, field: p.field || q.field}) // F5 5.4
 					}
 					continue
 				}
 			}
 		}
-		if b.hasSame(p) {
+		if b.hasSame(m, p) {
 			out = append(out, p)
 		}
 	}

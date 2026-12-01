@@ -3,6 +3,7 @@ package runner
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -54,7 +55,7 @@ func Outcome(c *casefile.Case) string {
 		return `{"name":` + value.QuoteJSON(c.Name) + `,"line":` + value.QuoteJSON(risor.RenderLine(r.Diagnostics)) +
 			`,"detail":` + value.QuoteJSON(detail) + `,"json":` + value.QuoteJSON(risor.RenderJSON(r.Diagnostics)) + "}"
 	}
-	line := outcome(c)
+	line := outcome(c, x, perr)
 	if perr == nil {
 		line = line[:len(line)-1] + `,"analysis":` + x.Analyze().JSON() + "}"
 	}
@@ -71,7 +72,9 @@ func spanOrNull(s *risor.Span) string {
 	return fmt.Sprintf("[%d,%d,%d,%d]", a[0], a[1], a[2], a[3])
 }
 
-func outcome(c *casefile.Case) string {
+// outcome is the line of a case whose text Outcome parsed already: x, or
+// the error perr.
+func outcome(c *casefile.Case, x *risor.Expr, perr error) string {
 	var b strings.Builder
 	b.WriteString(`{"name":`)
 	b.WriteString(value.QuoteJSON(c.Name))
@@ -154,9 +157,8 @@ func outcome(c *casefile.Case) string {
 			b.Write(d)
 		}
 	}
-	x, err := parseCase(c)
-	if err != nil {
-		return fail(err, nil)
+	if perr != nil {
+		return fail(perr, nil)
 	}
 	var opts []risor.CheckOption
 	unchecked := c.Check != nil && !*c.Check
@@ -233,8 +235,12 @@ func outcome(c *casefile.Case) string {
 	if c.JSONLimit != nil {
 		limit = *c.JSONLimit
 	}
+	// The value is weighed first, and written only when it fits: a value
+	// that shares its parts weighs each shared part once (weigher).
+	room := 64*limit + 63
 	var vb strings.Builder
-	if (&lineWriter{b: &vb, room: 64*limit + 63}).value(v) {
+	if (&lineWriter{room: room, memo: map[shared]weighed{}}).value(v) &&
+		(&lineWriter{b: &vb, room: room}).value(v) {
 		b.WriteString(`,"value":`)
 		b.WriteString(vb.String())
 	} else {
@@ -251,10 +257,51 @@ func writeJSON(b *strings.Builder, v any) {
 // lineWriter writes a value as a line writes it, and counts its weight as
 // the JSON text function does (03-host.md 3.2.4), an opaque value as the
 // text written for it. It stops when the weight passes room (-1 for none).
+//
+// With memo and no b it weighs the value and writes nothing. A list or map
+// of the language's own (a []any or a map[string]any) that the value holds
+// in more than one place is weighed once: its text is the same in each
+// place, so the memo keeps its weight and the depth it nests to, and each
+// other place adds them. A value of 30 levels that each hold the level
+// below twice is then weighed in 30 steps, where its text is gigabytes.
 type lineWriter struct {
 	b       *strings.Builder
 	w, room int64
 	depth   int // the nesting of the value being written
+	// peak is the deepest nesting reached, for memo.
+	peak int
+	memo map[shared]weighed
+}
+
+// shared is the identity of a list or map of the language's own: its
+// elements' address and length, or its map's address.
+type shared struct {
+	p uintptr
+	n int
+}
+
+// weighed is what the weighing of a shared list or map found: the weight
+// of its text, and how deep it nests below the place it is in (1 for one
+// with no list or map inside).
+type weighed struct {
+	w int64
+	h int
+}
+
+// sharedKey gives the identity of v when it is a list or map of the
+// language's own that is not empty.
+func sharedKey(v any) (shared, bool) {
+	switch x := v.(type) {
+	case []any:
+		if len(x) > 0 {
+			return shared{reflect.ValueOf(x).Pointer(), len(x)}, true
+		}
+	case map[string]any:
+		if len(x) > 0 {
+			return shared{reflect.ValueOf(x).Pointer(), -1}, true
+		}
+	}
+	return shared{}, false
 }
 
 // put writes s, whose weight is n, or reports that it does not fit.
@@ -265,7 +312,9 @@ func (lw *lineWriter) put(s string, n int64) bool {
 		}
 		lw.w += n
 	}
-	lw.b.WriteString(s)
+	if lw.b != nil {
+		lw.b.WriteString(s)
+	}
 	return true
 }
 
@@ -295,15 +344,34 @@ func (lw *lineWriter) value(v any) bool {
 	// value deeper than any depth limit, or one that holds itself, does not
 	// fit.
 	v, _ = value.ReadRaw(v)
-	if k := value.KindOf(v); k == value.List || k == value.Map {
+	switch value.KindOf(v) {
+	case value.List, value.Map:
 		if lw.depth >= maxFormDepth {
 			return false
 		}
+		if lw.memo != nil {
+			if key, ok := sharedKey(v); ok {
+				return lw.weighShared(key, v)
+			}
+		}
 		lw.depth++
-		defer func() { lw.depth-- }()
+		lw.peak = max(lw.peak, lw.depth)
+		ok := lw.parts(v)
+		lw.depth--
+		return ok
+	case value.OpaqueKind:
+		o, _ := v.(casefile.OpaqueValue)
+		s := `{"$opaque":{"type":` + value.QuoteJSON(o.Type) + `,"id":` + strconv.FormatInt(o.ID, 10) + `}}`
+		return lw.put(s, value.Weight(s))
+	case value.String:
+		return lw.quoted(v.(string))
 	}
-	switch value.KindOf(v) {
-	case value.List:
+	return lw.ascii(value.Debug(v))
+}
+
+// parts writes a list or a map, inside the nesting lw counts.
+func (lw *lineWriter) parts(v any) bool {
+	if value.KindOf(v) == value.List {
 		if !lw.ascii("[") {
 			return false
 		}
@@ -316,41 +384,60 @@ func (lw *lineWriter) value(v any) bool {
 			}
 		}
 		return lw.ascii("]")
-	case value.Map:
-		if !lw.ascii("{") {
-			return false
-		}
-		// Each entry writes at least its quotes, a colon, one character and
-		// its key, which weighs at least a third of its bytes: a map that
-		// cannot fit stops before its keys are sorted, which compares them.
-		if lw.room >= 0 && int64(value.Len(v)) > (lw.room-lw.w)/4 {
-			return false
-		}
-		if lw.room >= 0 {
-			var lb int64
-			value.ForEachKey(v, func(k string) { lb += 4 + (int64(len(k))+2)/3 })
-			if lb > lw.room-lw.w {
-				return false
-			}
-		}
-		for i, k := range value.KeysValid(v) {
-			if i > 0 && !lw.ascii(",") {
-				return false
-			}
-			x, _ := value.Get(v, k)
-			if !lw.quoted(k) || !lw.ascii(":") || !lw.value(x) {
-				return false
-			}
-		}
-		return lw.ascii("}")
-	case value.OpaqueKind:
-		o, _ := v.(casefile.OpaqueValue)
-		s := `{"$opaque":{"type":` + value.QuoteJSON(o.Type) + `,"id":` + strconv.FormatInt(o.ID, 10) + `}}`
-		return lw.put(s, value.Weight(s))
-	case value.String:
-		return lw.quoted(v.(string))
 	}
-	return lw.ascii(value.Debug(v))
+	if !lw.ascii("{") {
+		return false
+	}
+	// Each entry writes at least its quotes, a colon, one character and
+	// its key, which weighs at least a third of its bytes: a map that
+	// cannot fit stops before its keys are sorted, which compares them.
+	if lw.room >= 0 && int64(value.Len(v)) > (lw.room-lw.w)/4 {
+		return false
+	}
+	if lw.room >= 0 {
+		var lb int64
+		value.ForEachKey(v, func(k string) { lb += 4 + (int64(len(k))+2)/3 })
+		if lb > lw.room-lw.w {
+			return false
+		}
+	}
+	for i, k := range value.KeysValid(v) {
+		if i > 0 && !lw.ascii(",") {
+			return false
+		}
+		x, _ := value.Get(v, k)
+		if !lw.quoted(k) || !lw.ascii(":") || !lw.value(x) {
+			return false
+		}
+	}
+	return lw.ascii("}")
+}
+
+// weighShared weighs the shared list or map v, whose identity is key, at
+// the place lw is at: from the memo when it has been weighed before, as
+// its weight and the depth it nests to do not depend on the place. The
+// memo keeps only what a whole weighing found, so a part that does not
+// fit ends the weighing at once, as writing it would.
+func (lw *lineWriter) weighShared(key shared, v any) bool {
+	if s, ok := lw.memo[key]; ok {
+		if lw.depth+s.h > maxFormDepth || (lw.room >= 0 && s.w > lw.room-lw.w) {
+			return false
+		}
+		lw.w += s.w
+		lw.peak = max(lw.peak, lw.depth+s.h)
+		return true
+	}
+	w0, peak0 := lw.w, lw.peak
+	lw.depth++
+	lw.peak = lw.depth
+	ok := lw.parts(v)
+	lw.depth--
+	if !ok {
+		return false
+	}
+	lw.memo[key] = weighed{w: lw.w - w0, h: lw.peak - lw.depth}
+	lw.peak = max(peak0, lw.peak)
+	return true
 }
 
 // conformLine is the outcome line of a conform case (F4 9.5).

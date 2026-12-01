@@ -140,8 +140,9 @@ type stepCode struct {
 	span     syntax.Span
 	measure  int
 	// plans holds the library method for a string, a list and a map
-	// receiver, found when the chain is compiled.
-	plans [3]methodPlan
+	// receiver, found when the chain is compiled. Only a method step has
+	// them, so the other steps do not carry their room.
+	plans *[3]methodPlan
 	// each is the projection of a stepEach.
 	each *eachCode
 }
@@ -158,6 +159,7 @@ type methodPlan struct {
 func planIndex(k value.Kind) int { return int(k - value.String) }
 
 func (c *compiler) plan(s *stepCode) {
+	s.plans = new([3]methodPlan)
 	for _, k := range []value.Kind{value.String, value.List, value.Map} {
 		p := &s.plans[planIndex(k)]
 		e, ok := library.Method(k, s.name)

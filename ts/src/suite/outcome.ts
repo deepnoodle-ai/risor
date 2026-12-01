@@ -87,6 +87,9 @@ export function outcomeLine(c: Case): string {
     const src = c.render.source ?? null;
     return `{"name":${jsonString(c.name)},"line":${jsonString(renderLine(ds))},"detail":${jsonString(renderDetail(ds, src))},"json":${jsonString(renderJSON(ds, CLASSIFIER))}}`;
   }
+  // f02 4.8: the analysis, written last, is made first: then its parse is not held while the case runs, nor
+  // made while what the case made is held (a long text gives a node for each step).
+  const analysis = analysisJson(c);
   const e = executeCase(c, true, c.check !== false);
   const o = e.outcome;
   const parts: string[] = [`"name":${jsonString(c.name)}`];
@@ -96,7 +99,8 @@ export function outcomeLine(c: Case): string {
   const ti = o as { type?: string | null; sites?: { class: string; span: number[] }[] };
   if (ti.type !== undefined && ti.type !== null) {
     parts.push(`"type":${jsonString(ti.type)}`);
-    parts.push(`"sites":[${(ti.sites ?? []).map((x) => `{"class":${jsonString(x.class)},"span":${JSON.stringify(x.span)}}`).join(",")}]`);
+    // Each site as {"class":...,"span":[...]}, written at once: a long program has a site at each step.
+    parts.push(`"sites":${JSON.stringify(ti.sites ?? [], ["class", "span"])}`);
   }
   if (o.kind === "result") {
     parts.push(`"phase":null`);
@@ -141,9 +145,17 @@ export function outcomeLine(c: Case): string {
   const limit = o.kind === "failure" && o.diagnostics.some((d) => d.class === "limit");
   if (o.usage !== undefined && !limit) parts.push(`"steps":${o.usage.steps}`, `"units":${o.usage.allocated}`);
   // f02 4.8: the analysis, last, when the text parses.
+  if (analysis !== null) parts.push(`"analysis":${analysis}`);
+  // The braces in the join, so the line is one flat string, not a copy of one around it.
+  parts[0] = "{" + parts[0];
+  parts.push((parts.pop() as string) + "}");
+  return parts.join(",");
+}
+
+/** The JSON of a case's analysis (f02 4.8), or null when its text does not parse. */
+function analysisJson(c: Case): string | null {
   const a = analysisOf(c);
-  if (a.ok) parts.push(`"analysis":${a.report.json()}`);
-  return `{${parts.join(",")}}`;
+  return a.ok ? a.report.json() : null;
 }
 
 /** The line of a conform case (f04 9.5). */

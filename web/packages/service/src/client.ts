@@ -3,7 +3,8 @@
 // - Check, complete and hover are gated per environment and kind: one is in
 //   the worker at a time, and a call made while another waits replaces it
 //   (the replaced call resolves null).
-// - Runs go one at a time. Each has a timer: its deadline plus a grace. The
+// - Runs go one at a time. Each has a timer: its deadline plus a grace, and
+//   the check deadline when the run is checked. The
 //   timer starts once the worker has answered a message, so its download and
 //   start do not count against the first run. When
 //   the timer fires, the worker is stuck past the deadline that should have
@@ -12,7 +13,7 @@
 //   every call still waiting.
 
 import type { Description } from "@deepnoodle/risor";
-import { DEFAULT_TIMEOUT_MS } from "./defaults.ts";
+import { checkTimeoutOf, DEFAULT_TIMEOUT_MS } from "./defaults.ts";
 import type { Request, Response } from "./protocol.ts";
 import type { CheckOptions, Completion, FormatResult, Hover, Problem, RisorEnvironment, RisorService, RunOptions, RunResult } from "./types.ts";
 
@@ -30,6 +31,12 @@ export interface WorkerServiceOptions {
   worker?: () => WorkerLike;
   /** Time past a run's deadline before the worker is ended. Default 1,500 ms. */
   graceMs?: number;
+  /**
+   * The deadline of each check, in milliseconds, or null for none. Default
+   * 2,000. A check past it gives the problem `check-limit`; completion and
+   * hover give nothing. A run's check has it too, and the run's timer adds it.
+   */
+  checkTimeoutMs?: number | null;
   /**
    * Time a new worker has to load and answer its first message. Past it, the
    * worker is ended and every pending call fails; the next call starts a new
@@ -78,6 +85,7 @@ export function workerService(options: WorkerServiceOptions = {}): RisorService 
 class WorkerService implements RisorService {
   private readonly make: () => WorkerLike;
   private readonly graceMs: number;
+  private readonly checkTimeoutMs: number | null;
   private readonly loadTimeoutMs: number;
   private loadTimer: ReturnType<typeof setTimeout> | null = null;
   private worker: WorkerLike | null = null;
@@ -86,8 +94,8 @@ class WorkerService implements RisorService {
   private readonly inFlight = new Map<number, Pending>();
   private readonly envs = new Map<number, Description | undefined>();
   private readonly gates = new Map<string, Gate>();
-  private readonly runs: { pending: Pending; timeoutMs: number }[] = [];
-  private running: { id: number; timer: ReturnType<typeof setTimeout> | null; pending: Pending; timeoutMs: number } | null = null;
+  private readonly runs: { pending: Pending; timeoutMs: number; checkMs: number }[] = [];
+  private running: { id: number; timer: ReturnType<typeof setTimeout> | null; pending: Pending; timeoutMs: number; checkMs: number } | null = null;
   /** The worker has answered a message: it has loaded. */
   private warm = false;
   /** Why the service takes no more calls: it was disposed, or its worker failed to load. */
@@ -97,6 +105,7 @@ class WorkerService implements RisorService {
   constructor(options: WorkerServiceOptions) {
     this.make = options.worker ?? defaultWorker;
     this.graceMs = options.graceMs ?? 1_500;
+    this.checkTimeoutMs = checkTimeoutOf(options.checkTimeoutMs);
     this.loadTimeoutMs = options.loadTimeoutMs ?? 30_000;
   }
 
@@ -116,7 +125,7 @@ class WorkerService implements RisorService {
       this.loadTimer = null;
       this.abandon(`the Risor worker did not load within ${this.loadTimeoutMs} ms`);
     }, Math.min(this.loadTimeoutMs, MAX_DELAY));
-    for (const [env, description] of this.envs) w.postMessage({ id: this.nextId++, op: "open", env, description });
+    for (const [env, description] of this.envs) w.postMessage({ id: this.nextId++, op: "open", env, description, checkTimeoutMs: this.checkTimeoutMs });
     return w;
   }
 
@@ -198,7 +207,7 @@ class WorkerService implements RisorService {
     else gate.busy = false;
   }
 
-  private run(body: Body, timeoutMs: number): Promise<RunResult> {
+  private run(body: Body, timeoutMs: number, checkMs: number): Promise<RunResult> {
     if (this.disposed) return Promise.resolve(stopped(timeoutMs));
     if (this.closed !== null) return Promise.resolve(failed(this.closed));
     return new Promise<RunResult>((resolve) => {
@@ -207,7 +216,7 @@ class WorkerService implements RisorService {
         resolve: (r) => resolve(r as RunResult),
         fail: (msg) => resolve(failed(msg)),
       };
-      this.runs.push({ pending, timeoutMs });
+      this.runs.push({ pending, timeoutMs, checkMs });
       this.nextRun();
     });
   }
@@ -218,7 +227,7 @@ class WorkerService implements RisorService {
       for (const r of this.runs.splice(0)) r.pending.fail(this.closed);
       return;
     }
-    const { pending, timeoutMs } = this.runs.shift()!;
+    const { pending, timeoutMs, checkMs } = this.runs.shift()!;
     const done = (fn: () => void) => () => {
       if (this.running?.timer) clearTimeout(this.running.timer);
       this.running = null;
@@ -232,7 +241,7 @@ class WorkerService implements RisorService {
     };
     const id = this.post(wrapped);
     if (id < 0) return;
-    this.running = { id, timer: null, pending, timeoutMs };
+    this.running = { id, timer: null, pending, timeoutMs, checkMs };
     this.startTimer();
   }
 
@@ -246,7 +255,7 @@ class WorkerService implements RisorService {
       this.restart();
       running.pending.resolve(stopped(running.timeoutMs));
       this.nextRun();
-    }, Math.min(running.timeoutMs + this.graceMs, MAX_DELAY));
+    }, Math.min(running.checkMs + running.timeoutMs + this.graceMs, MAX_DELAY));
   }
 
   /**
@@ -287,7 +296,7 @@ class WorkerService implements RisorService {
       if (!released) return;
       released = false;
       service.envs.set(env, description);
-      if (service.worker) service.worker.postMessage({ id: service.nextId++, op: "open", env, description });
+      if (service.worker) service.worker.postMessage({ id: service.nextId++, op: "open", env, description, checkTimeoutMs: service.checkTimeoutMs });
     };
     open();
     const problemsOnError = (message: string): Problem[] => [{ phase: "service", code: "internal-error", message }];
@@ -310,7 +319,9 @@ class WorkerService implements RisorService {
       },
       run(text: string, vars?: Record<string, unknown>, options?: RunOptions) {
         open();
-        return service.run({ op: "run", env, text, vars, options }, options?.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+        // The worker checks the run first, within the check deadline, then runs it within its own.
+        const checkMs = options?.check === false ? 0 : (service.checkTimeoutMs ?? 0);
+        return service.run({ op: "run", env, text, vars, options }, options?.timeoutMs ?? DEFAULT_TIMEOUT_MS, checkMs);
       },
       release() {
         if (released) return;
