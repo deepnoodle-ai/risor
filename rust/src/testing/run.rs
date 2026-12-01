@@ -3331,8 +3331,8 @@ fn atoms(t: &crate::check::ty::Ty) -> crate::check::ty::Ty {
     }
     match (&t.variants, &t.map) {
         (Some(vs), _) => {
-            let vs: Vec<Rec> = vs.iter().map(rec).collect();
-            let mut flat = vs[0].clone();
+            let vs: Vec<Arc<Rec>> = vs.iter().map(|v| Arc::new(rec(v))).collect();
+            let mut flat = vs[0].as_ref().clone();
             for v in &vs[1..] {
                 flat = join_rec(&flat, v);
             }

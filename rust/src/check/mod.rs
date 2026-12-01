@@ -9,6 +9,7 @@
 //! Recursion follows the source nesting, and through the
 //! uses of `const`-bound lambdas, which the limits of 20.2 and 20.3 bound.
 
+mod facts;
 pub mod list;
 pub mod ty;
 
@@ -20,6 +21,8 @@ use crate::source::{Range, Source};
 use crate::syntax::ast::{Ast, BinaryOp, EntryKey, Lit, NodeId, NodeKind, PType, UnaryOp};
 use crate::syntax::Expr;
 use crate::types::text::{self, Bound, ParamType, Sig};
+use facts::{in_all, inter, union_all, Facts};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use ty::*;
 
@@ -264,7 +267,7 @@ pub fn compile_checked_with_entries(
     Ok((p, result))
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Root {
     Slot(u32),
     Var(u32),
@@ -310,7 +313,15 @@ struct Checker<'a> {
     src: &'a Source,
     res: &'a [Res],
     slots: Vec<Ty>,
-    facts: Vec<Path>,
+    facts: Facts,
+    /// The facts that a test of a field sees in force (F5 5.2 item 3): those
+    /// below this place. A chain of `&&` or `||` keeps the facts it carries
+    /// in force from one operand to the next, and hides them from the facts
+    /// of an operand, which are read as if they were gone.
+    visible: usize,
+    /// F4 6.4: what the facts about a path made of a type, by path, for the
+    /// last facts each type met (`type_facts`).
+    facts_memo: RefCell<HashMap<PathKey, Vec<Replay>>>,
     diags: Vec<Diagnostic>,
     sites: Vec<Site>,
     types: Vec<Ty>,
@@ -476,7 +487,9 @@ impl<'a> Checker<'a> {
             src: &parsed.source,
             res,
             slots: vec![Ty::never(); slots_n],
-            facts: Vec::new(),
+            facts: Facts::default(),
+            visible: usize::MAX,
+            facts_memo: RefCell::default(),
             diags: Vec::new(),
             sites: Vec::new(),
             types: vec![Ty::never(); parsed.ast.nodes.len()],
@@ -492,7 +505,7 @@ impl<'a> Checker<'a> {
                 fields,
                 rest: Ty::never(),
                 closable: false,
-                size: Default::default(),
+                cache: Default::default(),
                 fills: Default::default(),
             }),
             dropping: 0,
@@ -581,18 +594,18 @@ impl<'a> Checker<'a> {
 
     /// `maybe-null` at a span whose type is `t` (`f08-errors.md` 3.5 item 3).
     fn null_at(&mut self, span: Range, t: &Ty) {
-        let params = [("text", self.text(span)), ("type", print(t))];
+        let params = [("text", self.text(span)), ("type", print_short(t))];
         self.diag("maybe-null", span, "default", &params);
     }
 
     /// `kind` with one type.
     fn kind_at(&mut self, span: Range, template: &str, t: &Ty) {
-        self.diag("kind", span, template, &[("type", print(t))]);
+        self.diag("kind", span, template, &[("type", print_short(t))]);
     }
 
     /// `kind` on an operand of an operator.
     fn kind_op(&mut self, span: Range, template: &str, op: BinaryOp, t: &Ty) {
-        let params = [("op", op_text(op).to_string()), ("type", print(t))];
+        let params = [("op", op_text(op).to_string()), ("type", print_short(t))];
         self.diag("kind", span, template, &params);
     }
 
@@ -627,7 +640,7 @@ impl<'a> Checker<'a> {
             "field"
         };
         let params = [
-            ("type", print(t)),
+            ("type", print_short(t)),
             ("key", crate::messages::json_string(key)),
         ];
         self.diag(code, span, template, &params);
@@ -637,7 +650,7 @@ impl<'a> Checker<'a> {
     /// `pattern` (`f19-author-feedback.md` 2).
     fn pattern_absent(&mut self, span: Range, key: &str, t: &Ty) {
         let params = [
-            ("type", print(t)),
+            ("type", print_short(t)),
             ("key", crate::messages::json_string(key)),
         ];
         self.diag("maybe-absent", span, "pattern", &params);
@@ -771,8 +784,8 @@ impl<'a> Checker<'a> {
     fn effect(&self, v: u32) -> bool {
         let is_null = |q: u32| {
             self.facts
-                .iter()
-                .any(|f| f.kind == FactKind::Null && f.root == Root::Var(q) && f.keys.is_empty())
+                .about(&Root::Var(q), &[])
+                .any(|(_, f)| f.kind == FactKind::Null)
         };
         self.env
             .facts_of_var(v)
@@ -780,19 +793,63 @@ impl<'a> Checker<'a> {
     }
 
     fn covered(&self, p: &Path) -> bool {
-        self.facts
-            .iter()
-            .any(|f| f.kind == FactKind::NonNull && f.root == p.root && f.keys.starts_with(&p.keys))
+        self.facts.covered(&p.root, &p.keys)
     }
 
     /// F4 6.4: the facts of `is` about exactly this path, in the order of
-    /// their tests.
-    fn type_facts(&self, p: &Path, mut t: Ty) -> Ty {
-        for f in &self.facts {
-            if f.root != p.root || f.keys != p.keys {
-                continue;
+    /// their tests. The facts a type met at the path last are kept, with
+    /// what some of them made of it, so a read under facts that changed
+    /// only at their end since applies the facts after the change alone
+    /// (issue #752). The outcome depends on the type and the facts alone: a
+    /// rule of facts never ends the check (F17 12.5 item 10).
+    fn type_facts(&self, p: &Path, t: Ty) -> Ty {
+        let facts: Vec<&FactKind> = self
+            .facts
+            .about(&p.root, &p.keys)
+            .map(|(_, f)| &f.kind)
+            .filter(|k| matches!(k, FactKind::Is(..) | FactKind::IsNot(..)))
+            .collect();
+        if facts.is_empty() {
+            return t;
+        }
+        let mut memo = self.facts_memo.borrow_mut();
+        let replays = memo.entry((p.root.clone(), p.keys.clone())).or_default();
+        let i = match replays.iter().position(|r| r.start == t) {
+            Some(i) => i,
+            None => {
+                // A few types for each path: most paths are read as one
+                // type, or as it and its non-null part.
+                if replays.len() >= 8 {
+                    replays.remove(0);
+                }
+                replays.push(Replay {
+                    start: t.clone(),
+                    steps: Vec::new(),
+                });
+                replays.len() - 1
             }
-            t = match &f.kind {
+        };
+        let r = &mut replays[i];
+        let same = r
+            .steps
+            .iter()
+            .zip(&facts)
+            .take_while(|((k, _), f)| k == **f)
+            .count();
+        r.steps.truncate(same);
+        // The type after the facts the two share: from the last type kept
+        // among them, with the facts after it applied again.
+        let from = r
+            .steps
+            .iter()
+            .rposition(|s| s.1.is_some())
+            .map_or(0, |j| j + 1);
+        let mut t = match from {
+            0 => t,
+            j => r.steps[j - 1].1.clone().expect("a kept type"),
+        };
+        for (j, k) in facts.iter().enumerate().skip(from) {
+            t = match k {
                 FactKind::NonNull | FactKind::Null => t,
                 FactKind::Is(c, _) => {
                     if of_facts(|| fits(&t, c)) == Some(Some(false)) {
@@ -803,6 +860,22 @@ impl<'a> Checker<'a> {
                 }
                 FactKind::IsNot(c, _) => without(&t, c),
             };
+            if j < same {
+                r.steps[j].1 = Some(t.clone());
+            } else {
+                r.steps.push(((*k).clone(), Some(t.clone())));
+            }
+        }
+        // The types kept: after each of the last three facts, which a read
+        // after a change at the end of the facts starts from, and after each
+        // power of two of them, which bound the work of any other change.
+        let n = r.steps.len();
+        let first = from.min(same.saturating_sub(3));
+        let last = n.saturating_sub(3).max(first);
+        for (j, s) in r.steps.iter_mut().enumerate().take(last).skip(first) {
+            if !(j + 1).is_power_of_two() {
+                s.1 = None;
+            }
         }
         t
     }
@@ -918,25 +991,13 @@ impl<'a> Checker<'a> {
                 operands.reverse();
                 let all: Vec<(Vec<Path>, Vec<Path>)> =
                     operands.iter().map(|&o| self.facts_of(o)).collect();
-                let union = |v: Vec<Vec<Path>>| {
-                    let mut out: Vec<Path> = Vec::new();
-                    for p in v.into_iter().flatten() {
-                        if !out.contains(&p) {
-                            out.push(p);
-                        }
-                    }
-                    out
-                };
+                let (ts, fs): (Vec<_>, Vec<_>) = all.into_iter().unzip();
+                let union = union_all;
                 let inter = |v: Vec<Vec<Path>>| {
                     let mut it = v.into_iter();
                     let first = it.next().unwrap_or_default();
-                    let rest: Vec<Vec<Path>> = it.collect();
-                    first
-                        .into_iter()
-                        .filter(|p| rest.iter().all(|r| r.contains(p)))
-                        .collect::<Vec<_>>()
+                    in_all(first, it.collect(), |_| true)
                 };
-                let (ts, fs): (Vec<_>, Vec<_>) = all.into_iter().unzip();
                 if op == BinaryOp::And {
                     (union(ts), inter(fs))
                 } else {
@@ -1087,7 +1148,7 @@ impl<'a> Checker<'a> {
         } else {
             return;
         };
-        let params = [("text", self.text(span)), ("type", print(t))];
+        let params = [("text", self.text(span)), ("type", print_short(t))];
         self.diag_class(code, span, "constant-condition", "default", &params);
     }
 
@@ -1190,7 +1251,7 @@ impl<'a> Checker<'a> {
                             return Ty::any();
                         }
                         if fits(&t, &Ty::float()).is_none() {
-                            let params = [("op", "-".to_string()), ("type", print(&t))];
+                            let params = [("op", "-".to_string()), ("type", print_short(&t))];
                             self.diag("kind", xs, "operand", &params);
                             return Ty::never();
                         }
@@ -1286,7 +1347,7 @@ impl<'a> Checker<'a> {
         if s.is_never() {
             return if form == AsForm::As { t } else { Ty::boolean() };
         }
-        let params = || [("text", self.text(span)), ("type", print(&s))];
+        let params = || [("text", self.text(span)), ("type", print_short(&s))];
         if fits(&s, &t) == Some(false) {
             if form == AsForm::Is && self.rejects("constant-condition") {
                 let p = params();
@@ -1296,7 +1357,7 @@ impl<'a> Checker<'a> {
         }
         if disjoint(&s, &t) {
             if form == AsForm::As {
-                let p = [("expected", print(&t)), ("found", print(&s))];
+                let p = [("expected", print_short(&t)), ("found", print_short(&s))];
                 self.diag("never-conforms", span, "default", &p);
                 return t;
             }
@@ -1334,7 +1395,8 @@ impl<'a> Checker<'a> {
             NodeKind::NamePat { name: Some(name) },
         ) = (self.kind(*value), self.kind(*pattern))
         {
-            self.lambda_facts.insert(value.0, self.facts.clone());
+            self.lambda_facts
+                .insert(value.0, self.facts.list().to_vec());
             if self.checked_once(*value) {
                 self.check_once(*value, name);
                 // F16 12.3 item 5: per-entry expected result.
@@ -1597,7 +1659,7 @@ impl<'a> Checker<'a> {
     fn fit_listed(&mut self, q: &Ty, pt: &PType) {
         if let Some(t) = self.annot(pt) {
             if fits(q, &t) != Some(false) {
-                let pa = [("expected", print(&t)), ("found", print(q))];
+                let pa = [("expected", print_short(&t)), ("found", print_short(q))];
                 self.diag("arg-mismatch", pt.span, "argument", &pa);
             }
         }
@@ -1709,8 +1771,8 @@ impl<'a> Checker<'a> {
                     let s = self.span(a);
                     let p = [
                         ("name", name),
-                        ("found", print(&b)),
-                        ("expected", print(&r)),
+                        ("found", print_short(&b)),
+                        ("expected", print_short(&r)),
                     ];
                     self.diag("arg-mismatch", s, "body", &p);
                 }
@@ -1741,8 +1803,8 @@ impl<'a> Checker<'a> {
                     let s = self.span(*body);
                     let p = [
                         ("name", name),
-                        ("found", print(&b)),
-                        ("expected", print(&r)),
+                        ("found", print_short(&b)),
+                        ("expected", print_short(&r)),
                     ];
                     self.diag("arg-mismatch", s, "body", &p);
                 }
@@ -1802,10 +1864,8 @@ impl<'a> Checker<'a> {
     /// Whether a fact of a test of a field about exactly this path is in
     /// force (F5 5.2 item 3).
     fn has_field_fact(&self, p: &Path) -> bool {
-        self.facts.iter().any(|g| {
-            g.root == p.root
-                && g.keys == p.keys
-                && matches!(g.kind, FactKind::Is(_, true) | FactKind::IsNot(_, true))
+        self.facts.about(&p.root, &p.keys).any(|(i, g)| {
+            i < self.visible && matches!(g.kind, FactKind::Is(_, true) | FactKind::IsNot(_, true))
         })
     }
 
@@ -1901,7 +1961,7 @@ impl<'a> Checker<'a> {
             fields: BTreeMap::new(),
             rest: Ty::never(),
             closable: false,
-            size: Default::default(),
+            cache: Default::default(),
             fills: Default::default(),
         };
         for &e in entries {
@@ -1985,10 +2045,19 @@ impl<'a> Checker<'a> {
         // The facts of the left operand, carried along a chain of `&&` and
         // `||` so that a long chain costs no more than its length (20.6).
         let mut carried: Option<(TrueFacts, Vec<Path>)> = None;
+        // The facts that a step of `&&`, `||` or `??` put in force for its
+        // right operand, and the place below them. They stay in force while
+        // the next operator is of the same kind, which only adds the facts
+        // its left operand gained: a long chain costs no more than its
+        // length (issue #752).
+        let mut held: Option<(BinaryOp, usize)> = None;
         while let Some(b) = stack.pop() {
             let (op, x, y) = match self.kind(b) {
                 NodeKind::Binary { op, x, y } => (op, *x, *y),
                 NodeKind::As { form, .. } => {
+                    if let Some((_, k)) = held.take() {
+                        self.facts.truncate(k);
+                    }
                     // What a run of `??`, `&&` or `||` carries ends at an
                     // `as` or `is`: the operator above it reads the facts
                     // of its left operand anew.
@@ -2002,6 +2071,11 @@ impl<'a> Checker<'a> {
                 }
                 _ => continue,
             };
+            if held.is_some_and(|(o, _)| o != *op) {
+                if let Some((_, k)) = held.take() {
+                    self.facts.truncate(k);
+                }
+            }
             let left = carried.take();
             cur = match op {
                 BinaryOp::And | BinaryOp::Or => {
@@ -2010,25 +2084,36 @@ impl<'a> Checker<'a> {
                         let (t, f) = self.facts_of(x);
                         (TrueFacts::Facts(t), f)
                     });
-                    let k = self.facts.len();
+                    // Held, the facts this step puts in force are those the
+                    // last step left there.
+                    let k = held.map_or(self.facts.len(), |(_, k)| k);
                     let t = if *op == BinaryOp::And {
                         let t = t.facts();
-                        self.facts.extend(t.iter().cloned());
+                        if held.is_none() {
+                            self.facts.extend(t.iter().cloned());
+                        }
                         TrueFacts::Facts(t)
                     } else {
-                        self.facts.extend(f.iter().cloned());
+                        if held.is_none() {
+                            self.facts.extend(f.iter().cloned());
+                        }
                         t
                     };
                     let bt = self.synth(y);
-                    self.facts.truncate(k);
+                    // The facts of y are read as if the facts above k were
+                    // gone.
+                    let seen = std::mem::replace(&mut self.visible, k);
                     let (ty, fy) = self.facts_of(y);
+                    self.visible = seen;
                     carried = Some(if *op == BinaryOp::And {
-                        (TrueFacts::Facts(union(t.facts(), ty)), inter(f, fy))
+                        let t = self.held_union(k, t.facts(), ty);
+                        (TrueFacts::Facts(t), inter(f, fy))
                     } else {
                         let mut sides = t.sides();
                         sides.push(ty);
-                        (TrueFacts::Sides(sides), union(f, fy))
+                        (TrueFacts::Sides(sides), self.held_union(k, f, fy))
                     });
+                    held = Some((*op, k));
                     if *op == BinaryOp::And {
                         join(&falsy(&cur), &bt)
                     } else {
@@ -2036,17 +2121,19 @@ impl<'a> Checker<'a> {
                     }
                 }
                 BinaryOp::Coalesce => {
-                    let k = self.facts.len();
-                    let n = std::mem::take(&mut nleft);
-                    self.facts.extend(n.iter().cloned());
-                    let bt = self.synth(y);
-                    self.facts.truncate(k);
-                    nleft = n;
-                    for f in self.null_facts(y) {
-                        if !nleft.contains(&f) {
-                            nleft.push(f);
+                    let k = match held {
+                        Some((_, k)) => k,
+                        None => {
+                            let k = self.facts.len();
+                            self.facts.extend(nleft.iter().cloned());
+                            k
                         }
-                    }
+                    };
+                    let bt = self.synth(y);
+                    let n = std::mem::take(&mut nleft);
+                    let ny = self.null_facts(y);
+                    nleft = self.held_union(k, n, ny);
+                    held = Some((BinaryOp::Coalesce, k));
                     join(&cur.nonnull(), &bt)
                 }
                 BinaryOp::Eq | BinaryOp::Ne => {
@@ -2059,7 +2146,7 @@ impl<'a> Checker<'a> {
                         && !bt.is_exactly_null()
                     {
                         let s = self.span(b);
-                        let p = [("left", print(&cur)), ("right", print(&bt))];
+                        let p = [("left", print_short(&cur)), ("right", print_short(&bt))];
                         self.diag("never-equal", s, "equality", &p);
                     }
                     Ty::boolean()
@@ -2084,7 +2171,28 @@ impl<'a> Checker<'a> {
             }
             self.types[b.index()] = cur.clone();
         }
+        if let Some((_, k)) = held {
+            self.facts.truncate(k);
+        }
         cur
+    }
+
+    /// `union(a, b)` for facts `a` held in force above the place `k`: each
+    /// fact of `b` that `a` lacks is put in force above them, and the work
+    /// follows `b` and the facts about its paths, not `a`.
+    fn held_union(&mut self, k: usize, mut a: Vec<Path>, b: Vec<Path>) -> Vec<Path> {
+        debug_assert_eq!(self.facts.len(), k + a.len());
+        for p in b {
+            let held = self
+                .facts
+                .about(&p.root, &p.keys)
+                .any(|(i, g)| i >= k && *g == p);
+            if !held {
+                self.facts.push(p.clone());
+                a.push(p);
+            }
+        }
+        a
     }
 
     fn number_node(&self, id: NodeId) -> Option<f64> {
@@ -2140,8 +2248,8 @@ impl<'a> Checker<'a> {
                 if !kinded && ((af && !as_ && bs && !bf) || (as_ && !af && bf && !bs)) {
                     let p = [
                         ("op", op_text(op).to_string()),
-                        ("left", print(&a)),
-                        ("right", print(&b)),
+                        ("left", print_short(&a)),
+                        ("right", print_short(&b)),
                     ];
                     self.diag("kind", ns, "operands", &p);
                     kinded = true;
@@ -2250,7 +2358,7 @@ impl<'a> Checker<'a> {
                 && !e.is_exactly_null()
             {
                 let s = self.span(node);
-                let p = [("left", print(&a)), ("right", print(&b))];
+                let p = [("left", print_short(&a)), ("right", print_short(&b))];
                 self.diag("never-equal", s, "in", &p);
             }
             return Ty::boolean();
@@ -2395,7 +2503,7 @@ impl<'a> Checker<'a> {
                             && !s.is_exactly_null()
                             && !overlap(&Self::lit_ty(&l.lit), &s)
                         {
-                            let p = [("type", print(&s)), ("text", self.text(l.span))];
+                            let p = [("type", print_short(&s)), ("text", self.text(l.span))];
                             self.diag("never-equal", l.span, "match", &p);
                         }
                         has_null |= matches!(l.lit, Lit::Null);
@@ -2456,7 +2564,12 @@ impl<'a> Checker<'a> {
             });
             if !covered {
                 let sp = self.span(id);
-                self.diag("non-exhaustive", sp, "default", &[("type", print(&s))]);
+                self.diag(
+                    "non-exhaustive",
+                    sp,
+                    "default",
+                    &[("type", print_short(&s))],
+                );
             }
         }
         acc
@@ -3050,7 +3163,7 @@ impl<'a> Checker<'a> {
             // F19 3.4 row 5: a field named in the `wrong` list of a function.
             match crate::feedback::field_read_fix(self.env, key) {
                 Some(fix) => {
-                    let p = [("type", print(cur)), ("fix", fix)];
+                    let p = [("type", print_short(cur)), ("fix", fix)];
                     self.diag("kind", rs, "field-read-hint", &p);
                 }
                 None => self.kind_at(rs, "field-read", cur),
@@ -3125,7 +3238,7 @@ impl<'a> Checker<'a> {
                 }
             } else {
                 let is = self.span(index);
-                self.diag("maybe-absent", is, "index", &[("type", print(&cur))]);
+                self.diag("maybe-absent", is, "index", &[("type", print_short(&cur))]);
             }
             return v;
         }
@@ -3256,14 +3369,14 @@ impl<'a> Checker<'a> {
         match crate::feedback::method_fix(self.env, one, name) {
             Some(fix) => {
                 let p = [
-                    ("type", print(&cur)),
+                    ("type", print_short(&cur)),
                     ("name", name.to_string()),
                     ("fix", fix),
                 ];
                 self.diag("no-method", name_span, "hint", &p);
             }
             None => {
-                let p = [("type", print(&cur)), ("name", name.to_string())];
+                let p = [("type", print_short(&cur)), ("name", name.to_string())];
                 self.diag("no-method", name_span, "default", &p);
             }
         }
@@ -3529,8 +3642,8 @@ impl<'a> Checker<'a> {
                             None => {
                                 let p = [
                                     ("name", name.clone()),
-                                    ("found", print(&b2)),
-                                    ("expected", print(&rt)),
+                                    ("found", print_short(&b2)),
+                                    ("expected", print_short(&rt)),
                                 ];
                                 self.diag("arg-mismatch", bs, "body", &p)
                             }
@@ -3547,8 +3660,8 @@ impl<'a> Checker<'a> {
                             None => {
                                 let p = [
                                     ("name", name.clone()),
-                                    ("found", print(&b)),
-                                    ("expected", print(&rt)),
+                                    ("found", print_short(&b)),
+                                    ("expected", print_short(&rt)),
                                 ];
                                 self.diag("arg-mismatch", bs, "body", &p)
                             }
@@ -3578,7 +3691,7 @@ impl<'a> Checker<'a> {
                         Bound::Ordered => "ordered",
                         Bound::Number => "number",
                     };
-                    let p = [("name", name.clone()), ("found", print(&s))];
+                    let p = [("name", name.clone()), ("found", print_short(&s))];
                     self.diag("arg-mismatch", cs, template, &p)
                 }
                 Some(true) => {
@@ -3608,7 +3721,7 @@ impl<'a> Checker<'a> {
                         && !at.is_exactly_null()
                         && !e.is_exactly_null()
                     {
-                        let p = [("left", print(at)), ("right", print(rty))];
+                        let p = [("left", print_short(at)), ("right", print_short(rty))];
                         self.diag("never-equal", cs, "in", &p);
                     }
                 }
@@ -3685,7 +3798,7 @@ impl<'a> Checker<'a> {
 
     /// Begin a use of a `const`-bound lambda (13.9, 20.2, 20.3): `None` and
     /// `check-limit` when a limit is passed; else the state to restore.
-    fn begin_use(&mut self, l: NodeId, at: NodeId) -> Option<(Vec<Path>, i32)> {
+    fn begin_use(&mut self, l: NodeId, at: NodeId) -> Option<(Facts, i32)> {
         let lvl = self.ast.node(l).level as i32;
         let exp = self.expanded(at);
         // 20.2: E(U) + 1 + d(L) > 100, where d(L) is the greatest
@@ -3711,14 +3824,14 @@ impl<'a> Checker<'a> {
         }
         let facts = std::mem::replace(
             &mut self.facts,
-            self.lambda_facts.get(&l.0).cloned().unwrap_or_default(),
+            Facts::from_list(self.lambda_facts.get(&l.0).cloned().unwrap_or_default()),
         );
         let offset = self.offset;
         self.offset = exp + 1 - lvl;
         Some((facts, offset))
     }
 
-    fn end_use(&mut self, saved: (Vec<Path>, i32)) {
+    fn end_use(&mut self, saved: (Facts, i32)) {
         self.facts = saved.0;
         self.offset = saved.1;
     }
@@ -3881,7 +3994,7 @@ impl<'a> Checker<'a> {
             }
             Why::Extra(k, rec) => {
                 let p = [
-                    ("expected", print(&rec)),
+                    ("expected", print_short(&rec)),
                     ("key", crate::messages::json_string(&k)),
                 ];
                 self.diag(code, span, "extra", &p);
@@ -3898,7 +4011,10 @@ impl<'a> Checker<'a> {
                         Fit::Result => "result",
                         Fit::Arg => "argument",
                     };
-                    let p = [("expected", print(target)), ("found", print(at))];
+                    let p = [
+                        ("expected", print_short(target)),
+                        ("found", print_short(at)),
+                    ];
                     self.diag(code, span, template, &p);
                 }
             }
@@ -4290,6 +4406,17 @@ impl<'a> Checker<'a> {
     }
 }
 
+/// A path without its fact.
+type PathKey = (Root, Vec<String>);
+
+/// What the facts about a path made of a type that met them, one fact at a
+/// time (`Checker::type_facts`).
+struct Replay {
+    start: Ty,
+    /// Each fact, and what the facts up to it made of the type, where kept.
+    steps: Vec<(FactKind, Option<Ty>)>,
+}
+
 /// Which template a place of failure takes (`f08-errors.md` 3.5 item 2).
 #[derive(Clone)]
 enum Why {
@@ -4308,15 +4435,6 @@ fn op_text(op: BinaryOp) -> &'static str {
     }
 }
 
-fn union(mut a: Vec<Path>, b: Vec<Path>) -> Vec<Path> {
-    for p in b {
-        if !a.contains(&p) {
-            a.push(p);
-        }
-    }
-    a
-}
-
 /// A computation that a rule of facts makes (F17 12.5 item 10): `None` when
 /// it passed the bound. It never ends the check.
 fn of_facts<T>(f: impl FnOnce() -> T) -> Option<T> {
@@ -4327,10 +4445,6 @@ fn of_facts<T>(f: impl FnOnce() -> T) -> Option<T> {
     } else {
         Some(t)
     }
-}
-
-fn inter(a: Vec<Path>, b: Vec<Path>) -> Vec<Path> {
-    a.into_iter().filter(|p| b.contains(p)).collect()
 }
 
 /// The true facts of a left operand that a chain of `&&` and `||` carries.
@@ -4404,11 +4518,7 @@ fn or_true(ts: Vec<Vec<Path>>) -> Vec<Path> {
     }
     let mut it = ts.into_iter();
     let first = it.next().unwrap_or_default();
-    let rest: Vec<Vec<Path>> = it.collect();
-    let mut t: Vec<Path> = first
-        .into_iter()
-        .filter(|p| !matches!(p.kind, FactKind::Is(..)) && rest.iter().all(|r| r.contains(p)))
-        .collect();
+    let mut t: Vec<Path> = in_all(first, it.collect(), |p| !matches!(p.kind, FactKind::Is(..)));
     for j in joined {
         if !t.contains(&j) {
             t.insert(0, j);

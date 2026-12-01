@@ -308,7 +308,7 @@ pub fn add_alts(t: &mut Ty, u: &Ty) {
         (x, y) => x.or(y),
     };
     match (&mut t.str, &u.str) {
-        (Some(Strs::Lits(a)), Some(Strs::Lits(b))) => a.extend(b.iter().cloned()),
+        (Some(Strs::Lits(a)), Some(Strs::Lits(b))) => a.extend_from(b),
         (Some(a), Some(_)) => *a = Strs::All,
         (a @ None, b) => *a = b.clone(),
         (Some(_), None) => {}
@@ -377,7 +377,7 @@ impl Kinds {
 pub struct Memo {
     lists: HashMap<*const Ty, Arc<Ty>>,
     maps: HashMap<*const Rec, Arc<Rec>>,
-    variants: HashMap<*const Vec<Rec>, Arc<Vec<Rec>>>,
+    variants: HashMap<*const Vec<Arc<Rec>>, Arc<Vec<Arc<Rec>>>>,
 }
 
 /// The type with each reference, at any depth, replaced by what `f` gives
@@ -421,7 +421,11 @@ pub fn map_refs(t: &Ty, f: &mut dyn FnMut(&Ref) -> Option<Ref>, memo: &mut Memo)
         let n = match memo.variants.get(&k) {
             Some(n) => n.clone(),
             None => {
-                let n = Arc::new(vs.iter().map(|v| map_rec(v, f, memo)).collect::<Vec<_>>());
+                let n = Arc::new(
+                    vs.iter()
+                        .map(|v| Arc::new(map_rec(v, f, memo)))
+                        .collect::<Vec<_>>(),
+                );
                 memo.variants.insert(k, n.clone());
                 n
             }
@@ -467,7 +471,11 @@ pub fn has_refs_deep(t: &Ty) -> bool {
             }
         }
         let recs: Vec<&Rec> = match (&t.variants, &t.map) {
-            (Some(vs), Some(m)) => vs.iter().chain(std::iter::once(m.as_ref())).collect(),
+            (Some(vs), Some(m)) => vs
+                .iter()
+                .map(|v| &**v)
+                .chain(std::iter::once(m.as_ref()))
+                .collect(),
             (None, Some(m)) => vec![m.as_ref()],
             _ => Vec::new(),
         };
@@ -511,7 +519,7 @@ pub fn reach<'a>(ts: impl Iterator<Item = &'a Ty>) -> Vec<Ref> {
                 stack.push(e.as_ref().clone());
             }
         }
-        let mut recs: Vec<Rec> = Vec::new();
+        let mut recs: Vec<Arc<Rec>> = Vec::new();
         if let Some(vs) = &t.variants {
             if seen.insert(Arc::as_ptr(vs) as usize) {
                 recs.extend(vs.iter().cloned());
@@ -519,7 +527,7 @@ pub fn reach<'a>(ts: impl Iterator<Item = &'a Ty>) -> Vec<Ref> {
         }
         if let Some(m) = &t.map {
             if seen.insert(Arc::as_ptr(m) as usize) {
-                recs.push(m.as_ref().clone());
+                recs.push(m.clone());
             }
         }
         for r in recs {

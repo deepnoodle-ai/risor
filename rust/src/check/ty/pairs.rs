@@ -14,7 +14,7 @@
 //! depends on its two types alone.
 
 use super::refs::{add_alts, Kinds};
-use super::{Field, Num, Rec, SizeCache, Strs, Ty};
+use super::{Cache, Field, Num, Rec, Strs, Ty};
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{Hash, Hasher};
@@ -173,6 +173,23 @@ pub(super) struct Cx {
     /// The failed pairs by key.
     failed_at: HashMap<u64, Vec<usize>>,
     need: Option<(Kind, Ty, Ty, u64)>,
+    /// The outcomes of the rules of pairs of plain records (`Rec::plain`),
+    /// by the kind and the addresses of the two records. Such an outcome
+    /// depends on the two records alone and meets no pair, so a record
+    /// shared in a type is joined or compared once in a computation, not
+    /// once for each place it stands (issue #752). The two records are kept
+    /// with the outcome, so that their addresses stay theirs.
+    plain: HashMap<(u8, usize, usize), Kept>,
+}
+
+/// Two plain records and the outcome of a rule of them.
+type Kept = (Arc<Rec>, Arc<Rec>, Done);
+
+/// The outcome of a rule of two plain records.
+enum Done {
+    Rec(Arc<Rec>),
+    Fit(Option<bool>),
+    Bool(bool),
 }
 
 /// Run one computation. `root` is the rule that begins it; it may run more
@@ -379,9 +396,13 @@ impl Cx {
             };
             fit!(self.fits(e, te), used);
         }
-        if s.map.is_some() {
-            if t.map.is_none() {
+        if let Some(sm) = &s.map {
+            let Some(tm) = &t.map else {
                 return Ok(None);
+            };
+            if s.variants.is_none() && t.variants.is_none() {
+                fit!(self.fits_plain(sm, tm), used);
+                return self.fits_tail(s, t, used);
             }
             // F5 4.2: each variant of S fits some variant of T; the fit uses
             // any when some variant fits none without using any.
@@ -404,6 +425,11 @@ impl Cx {
                 }
             }
         }
+        self.fits_tail(s, t, used)
+    }
+
+    /// The alternatives of S after its map alternative, which fitted.
+    fn fits_tail(&mut self, s: &Ty, t: &Ty, used: bool) -> Step<Option<bool>> {
         if !s.opaque.is_subset(&t.opaque) {
             return Ok(None);
         }
@@ -415,6 +441,32 @@ impl Cx {
             return Ok(None);
         }
         Ok(Some(used))
+    }
+
+    /// The outcome of the rule of two plain records, kept; `None` when one
+    /// of them is not plain.
+    fn plain_done(&self, kind: Kind, a: &Arc<Rec>, b: &Arc<Rec>) -> Option<&Done> {
+        let k = (kind as u8, Arc::as_ptr(a) as usize, Arc::as_ptr(b) as usize);
+        self.plain.get(&k).map(|(_, _, d)| d)
+    }
+
+    fn keep_plain(&mut self, kind: Kind, a: &Arc<Rec>, b: &Arc<Rec>, d: Done) {
+        let k = (kind as u8, Arc::as_ptr(a) as usize, Arc::as_ptr(b) as usize);
+        self.plain.insert(k, (a.clone(), b.clone(), d));
+    }
+
+    /// `fits_rec` of two records that stand alone in their map
+    /// alternatives, kept when both are plain.
+    fn fits_plain(&mut self, s: &Arc<Rec>, t: &Arc<Rec>) -> Step<Option<bool>> {
+        if !(s.plain() && t.plain()) {
+            return self.fits_rec(s, t);
+        }
+        if let Some(Done::Fit(f)) = self.plain_done(Kind::Fits, s, t) {
+            return Ok(*f);
+        }
+        let f = self.fits_rec(s, t)?;
+        self.keep_plain(Kind::Fits, s, t, Done::Fit(f));
+        Ok(f)
     }
 
     /// Two records (12.5 item 6): T's fields in key order, the mark before
@@ -600,7 +652,7 @@ impl Cx {
         };
         let (map, variants) = match (&a.map, &b.map) {
             (Some(_), Some(_)) if same_union => (a.map.clone(), a.variants.clone()),
-            (Some(x), Some(y)) => (Some(Arc::new(self.join_rec(x, y)?)), None),
+            (Some(x), Some(y)) => (Some(self.join_plain(x, y)?), None),
             (Some(_), None) => (a.map.clone(), a.variants.clone()),
             (None, Some(_)) => (b.map.clone(), b.variants.clone()),
             (None, None) => (None, None),
@@ -614,9 +666,7 @@ impl Cx {
                 (x, y) => x.or(y),
             },
             str: match (&a.str, &b.str) {
-                (Some(Strs::Lits(x)), Some(Strs::Lits(y))) => {
-                    Some(Strs::Lits(x.union(y).cloned().collect()))
-                }
+                (Some(Strs::Lits(x)), Some(Strs::Lits(y))) => Some(Strs::Lits(x.union(y))),
                 (Some(_), Some(_)) => Some(Strs::All),
                 (x, y) => x.clone().or(y.clone()),
             },
@@ -626,6 +676,19 @@ impl Cx {
             opaque: a.opaque.union(&b.opaque).cloned().collect(),
             refs: a.refs.union(&b.refs).cloned().collect(),
         })
+    }
+
+    /// `join_rec`, kept when both records are plain.
+    fn join_plain(&mut self, a: &Arc<Rec>, b: &Arc<Rec>) -> Step<Arc<Rec>> {
+        if !(a.plain() && b.plain()) {
+            return Ok(Arc::new(self.join_rec(a, b)?));
+        }
+        if let Some(Done::Rec(r)) = self.plain_done(Kind::Join, a, b) {
+            return Ok(r.clone());
+        }
+        let r = Arc::new(self.join_rec(a, b)?);
+        self.keep_plain(Kind::Join, a, b, Done::Rec(r.clone()));
+        Ok(r)
     }
 
     /// The Join of two records: the keys of both in code point order, then
@@ -700,7 +763,7 @@ impl Cx {
             closable: (a.closable || b.closable)
                 && (a.closable || a.rest.is_never())
                 && (b.closable || b.rest.is_never()),
-            size: SizeCache::default(),
+            cache: Cache::default(),
             fills,
         })
     }
@@ -738,7 +801,11 @@ impl Cx {
         if a.map.is_some() != b.map.is_some() {
             return Ok(false);
         }
-        if a.map.is_some() {
+        if let (Some(x), Some(y), None, None) = (&a.map, &b.map, &a.variants, &b.variants) {
+            if !self.equal_plain(x, y)? {
+                return Ok(false);
+            }
+        } else if a.map.is_some() {
             let (av, bv) = (a.variants(), b.variants());
             if av.len() != bv.len() {
                 return Ok(false);
@@ -750,6 +817,19 @@ impl Cx {
             }
         }
         Ok(a.opaque == b.opaque && a.refs == b.refs && a.null == b.null)
+    }
+
+    /// `equal_rec`, kept when both records are plain.
+    fn equal_plain(&mut self, x: &Arc<Rec>, y: &Arc<Rec>) -> Step<bool> {
+        if Arc::ptr_eq(x, y) || !(x.plain() && y.plain()) {
+            return self.equal_rec(x, y);
+        }
+        if let Some(Done::Bool(b)) = self.plain_done(Kind::Equal, x, y) {
+            return Ok(*b);
+        }
+        let b = self.equal_rec(x, y)?;
+        self.keep_plain(Kind::Equal, x, y, Done::Bool(b));
+        Ok(b)
     }
 
     /// Two records' keys in code point order, each once, each field's mark
@@ -812,7 +892,11 @@ impl Cx {
         if a.list.is_some() && b.list.is_some() {
             return Ok(false);
         }
-        if a.map.is_some() && b.map.is_some() {
+        if let (Some(x), Some(y), None, None) = (&a.map, &b.map, &a.variants, &b.variants) {
+            if !self.disjoint_plain(x, y)? {
+                return Ok(false);
+            }
+        } else if a.map.is_some() && b.map.is_some() {
             // F5 4.5: they share a value unless every variant of A is
             // disjoint from every variant of B.
             let bv = b.variants();
@@ -831,6 +915,19 @@ impl Cx {
             return Ok(false);
         }
         Ok(true)
+    }
+
+    /// `disjoint_rec`, kept when both records are plain.
+    fn disjoint_plain(&mut self, x: &Arc<Rec>, y: &Arc<Rec>) -> Step<bool> {
+        if !(x.plain() && y.plain()) {
+            return self.disjoint_rec(x, y);
+        }
+        if let Some(Done::Bool(b)) = self.plain_done(Kind::Disjoint, x, y) {
+            return Ok(*b);
+        }
+        let b = self.disjoint_rec(x, y)?;
+        self.keep_plain(Kind::Disjoint, x, y, Done::Bool(b));
+        Ok(b)
     }
 
     /// The record row of disjoint (F4 6.2): disjoint when a key that either

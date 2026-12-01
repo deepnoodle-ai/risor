@@ -695,3 +695,201 @@ fn string_weights_are_kept_and_found_only_for_a_charge() {
         assert!(took < Duration::from_secs(1), "{src} took {took:?}");
     }
 }
+
+// ---- the cost of a check (issue #752) ----------------------------------------
+//
+// No limit applies to a check, so its cost must follow the size of the
+// source. Each program below took seconds, or gigabytes, to check before;
+// the bound is far above what the check takes now.
+
+/// Compiles `src` in an environment of the variables `vars` and returns how
+/// long it took and the code of the first error, if any.
+fn timed_check(vars: &[(&str, &str)], src: &str) -> (Duration, Option<&'static str>) {
+    let mut b = Env::builder();
+    for (n, t) in vars {
+        b = b.var(n, t);
+    }
+    let env = b.build().unwrap();
+    let ast = parse(src).unwrap();
+    let t0 = Instant::now();
+    let res = env.compile(&ast, CompileOptions::default());
+    (t0.elapsed(), res.err().map(|e| e.first().code))
+}
+
+/// Asserts that `src` checks within `secs` seconds, with the error `want`.
+fn assert_check_within(
+    name: &str,
+    vars: &[(&str, &str)],
+    src: &str,
+    want: Option<&str>,
+    secs: u64,
+) {
+    let (took, got) = timed_check(vars, src);
+    assert_eq!(got, want, "{name}");
+    assert!(
+        took < Duration::from_secs(secs),
+        "{name}: the check took {took:?}"
+    );
+}
+
+/// Asserts that `src` checks within 5 seconds, with the error `want`.
+fn assert_check_fast(name: &str, vars: &[(&str, &str)], src: &str, want: Option<&str>) {
+    assert_check_within(name, vars, src, want, 5);
+}
+
+/// `const a0 = {l: leaf, r: leaf}; const a1 = {l: a0, r: a0}; ...`: a record
+/// type of 2^(n+1) leaves written in n + 1 lines, each level shared.
+fn dag(name: &str, leaf: &str, n: usize) -> String {
+    let mut s = format!("const {name}0 = {{l: {leaf}, r: {leaf}}}; ");
+    for k in 1..=n {
+        s.push_str(&format!(
+            "const {name}{k} = {{l: {name}{p}, r: {name}{p}}}; ",
+            p = k - 1
+        ));
+    }
+    s
+}
+
+/// `type Un = {k: "a0", v: int} | ...; const u = x as Un; `
+fn tagged_union(n: usize) -> String {
+    let vs: Vec<String> = (0..n).map(|i| format!("{{k: \"a{i}\", v: int}}")).collect();
+    format!("type Un = {}; const u = x as Un; ", vs.join(" | "))
+}
+
+fn joined(n: usize, sep: &str, f: impl Fn(usize) -> String) -> String {
+    (0..n).map(f).collect::<Vec<_>>().join(sep)
+}
+
+/// Join, Fits and Equal of two shared record types: each computation keeps
+/// what it found for a pair of records, so a record shared at many places is
+/// looked at once. Before: 2 GB for `c ? a13 : b13` on 50 lines, and about
+/// 7 GB for one of `try`, `match`, `??` or `&&`/`||` on 200 elements.
+#[test]
+fn check_cost_joins_of_shared_records() {
+    let ab = format!("{}{}", dag("a", "1", 13), dag("b", "\"s\"", 13));
+    let lines = joined(50, " ", |i| format!("const j{i} = c ? a13 : b13;"));
+    assert_check_fast(
+        "join_shared",
+        &[("c", "bool")],
+        &format!("{ab}{lines} 1"),
+        None,
+    );
+    for (name, e) in [
+        ("try", "try { a13 } catch { b13 }"),
+        ("match", "match c { true => a13, false => b13 }"),
+        ("coalesce", "(c ? a13 : null) ?? b13"),
+        ("and_or", "c && a13 || b13"),
+    ] {
+        let src = format!("{ab}[{}]", joined(200, ", ", |_| e.to_string()));
+        assert_check_fast(name, &[("c", "bool")], &src, None);
+    }
+    // A shared type tested against a named type of the same shape.
+    let mut named = String::from("type A0 = {l: int, r: int}; ");
+    for k in 1..=13 {
+        named.push_str(&format!("type A{k} = {{l: A{p}, r: A{p}}}; ", p = k - 1));
+    }
+    named.push_str(&dag("a", "1", 13));
+    let is = format!("{named}[{}]", joined(400, ", ", |_| "a13 is A13".into()));
+    assert_check_fast("is_named", &[], &is, Some("always-truthy"));
+}
+
+/// A list of one shared type: the walks for `any` and opaque names, the
+/// depth and the size each look at a shared record once. Before: 15 s for
+/// 400 elements, and 3 s for a template of 1,600 parts.
+#[test]
+fn check_cost_list_of_a_shared_type() {
+    let src = format!(
+        "{}len([{}])",
+        dag("a", "1", 14),
+        joined(400, ", ", |_| "a14".into())
+    );
+    assert_check_fast("list_shared", &[], &src, None);
+    let src = format!("{}`{}`", dag("a", "1", 13), "${a13}".repeat(1600));
+    assert_check_fast("template_shared", &[], &src, None);
+}
+
+/// A diagnostic prints a type only as far as its cut at 64 code points.
+/// Before: 2 GB for a type of 64 KB that is shared 4,096 times.
+#[test]
+fn check_cost_a_diagnostic_prints_only_what_it_keeps() {
+    let mut s = format!("const a0 = {{l: \"{}\", r: 1}}; ", "x".repeat(65_536));
+    for k in 1..=12 {
+        s.push_str(&format!("const a{k} = {{l: a{p}, r: a{p}}}; ", p = k - 1));
+    }
+    for (name, e, code) in [
+        ("kind", "a12 + 1", "kind"),
+        ("list", "[a12] + 1", "kind"),
+        ("no_field", "a12.zz", "no-field"),
+        ("maybe_null", "(c ? a12 : null).l", "maybe-null"),
+    ] {
+        let src = format!("{s}{e}");
+        assert_check_fast(name, &[("c", "bool")], &src, Some(code));
+    }
+}
+
+/// A literal set is shared between the types of successive nodes, not
+/// copied at each. Before: 1.4 GB and 5 s for `??` on 8,000 terms, 2 GB for
+/// `?:` on 8,000, 17 s for a list of 32,000 strings, and 16 GB for 16,000
+/// tests of a literal union.
+#[test]
+fn check_cost_literal_sets() {
+    let src = format!("x ?? {}", joined(8000, " ?? ", |i| format!("\"a{i}\"")));
+    assert_check_fast("coalesce_lits", &[("x", "\"q\" | null")], &src, None);
+    let src = format!(
+        "{}\"z\"",
+        joined(16_000, "", |i| format!("c ? \"a{i}\" : "))
+    );
+    assert_check_fast("ternary_lits", &[("c", "bool")], &src, None);
+    let src = format!("[{}]", joined(32_000, ",", |i| format!("\"s{i}\"")));
+    assert_check_fast("list_strs", &[], &src, None);
+    let union = joined(16_000, " | ", |i| format!("\"a{i}\""));
+    let tests = joined(16_000, " && ", |i| format!("x != \"a{i}\""));
+    let src = format!("if ({tests}) {{ x }} else {{ x }}");
+    assert_check_fast("ne_and", &[("x", &union)], &src, None);
+}
+
+/// A read of a narrowed tagged union replays the facts about its path from
+/// the nearest type it kept, and a narrowed union shares the variants it
+/// keeps. Before: 17 s for `match u.k` over 200 variants, 5 s for `||` over
+/// 150, 6 s for `?:` over 150, and 5 s for `is` joined by `||` on 1,000
+/// terms. The last still unites the variants at each step (F17 12.5 item
+/// 9), so its bound is wider.
+#[test]
+fn check_cost_narrowed_tagged_unions() {
+    let un = tagged_union(200);
+    let arms = joined(200, ", ", |i| format!("\"a{i}\" => u.v"));
+    let src = format!("{un}match u.k {{{arms}}}");
+    assert_check_fast("match_tag", &[("x", "any")], &src, None);
+    let tests = joined(200, " || ", |i| format!("u.k == \"a{i}\""));
+    let src = format!("{un}if ({tests}) {{ u }} else {{ u }}");
+    assert_check_fast("or_tag", &[("x", "any")], &src, None);
+    let src = format!(
+        "{un}{}0",
+        joined(200, "", |i| format!("u.k == \"a{i}\" ? u.v : "))
+    );
+    assert_check_fast("ternary_tag", &[("x", "any")], &src, None);
+    let tests = joined(1000, " || ", |i| format!("v is {{tag: \"t{i}\"}}"));
+    let src = format!("if ({tests}) {{ 1 }} else {{ 2 }}");
+    assert_check_within("or_is", &[("v", "any")], &src, None, 15);
+}
+
+/// The facts of a spine of `&&`, `||` or `??` are carried from step to step,
+/// not gathered again at each, and a test for a fact looks at the facts
+/// about its path alone. Before: 23 s for `!= null` joined by `&&` on 32,000
+/// terms, about 20 s for `== null` joined by `||`, 6 s for 8,000 tests each
+/// followed by a read.
+#[test]
+fn check_cost_facts_on_a_spine() {
+    let m = [("m", "any")];
+    let src = joined(32_000, "&&", |i| format!("m.a{i}!=null"));
+    assert_check_fast("notnull_and", &m, &src, None);
+    let src = joined(32_000, "||", |i| format!("m.a{i}==null"));
+    assert_check_fast("null_or", &m, &src, None);
+    let src = format!(
+        "if ({}) {{1}} else {{2}}",
+        joined(32_000, "&&", |i| format!("m.a{i}!=null"))
+    );
+    assert_check_fast("if_and", &m, &src, None);
+    let src = joined(8000, "&&", |i| format!("m.a{i}!=null&&m.a{i}.b"));
+    assert_check_fast("notnull_read", &m, &src, None);
+}
