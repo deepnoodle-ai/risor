@@ -92,12 +92,35 @@ pub struct Limits {
     /// hover give their empty result. A run does not read it. A host whose
     /// programs are large sets a longer one or turns it off.
     pub check_deadline: Option<Duration>,
+    /// The links of one chain at most, from 1 to [`Limits::MAX_CHAIN`]
+    /// (default and most 256; `01-language.md` 13.3, `05-types.md` 20.9).
+    /// The parse always applies 256; the check applies a lower limit: a
+    /// chain past it is `check-limit`, template `chain`, the one
+    /// diagnostic of the check. A program compiled without a check is held
+    /// to 256.
+    pub chain: u32,
+    /// The variants of one union in a program type, and of the Unite of
+    /// two facts, at most, from 1 to [`Limits::MAX_VARIANTS`] (default and
+    /// most 256; F5 2.6). Over it a program type is `check-limit`, template
+    /// `variants`. Type text and schemas the host declares stay at 256.
+    pub variants: u32,
+    /// The entries of one map literal that are a spread or a computed key
+    /// at most, from 0 to [`Limits::MAX_MERGES`] (default and most 32;
+    /// `05-types.md` 20.9). Over it the map literal is `check-limit`,
+    /// template `merges`.
+    pub merges: u32,
 }
 
 impl Limits {
     /// The check deadline of an environment that gives none: one second
     /// (`05-types.md` 20.8 item 1).
     pub const DEFAULT_CHECK_DEADLINE: Duration = Duration::from_secs(1);
+    /// The default and the most of [`Limits::chain`].
+    pub const MAX_CHAIN: u32 = 256;
+    /// The default and the most of [`Limits::variants`].
+    pub const MAX_VARIANTS: u32 = 256;
+    /// The default and the most of [`Limits::merges`].
+    pub const MAX_MERGES: u32 = 32;
 }
 
 impl Default for Limits {
@@ -108,6 +131,9 @@ impl Default for Limits {
             depth: 200,
             deadline: None,
             check_deadline: Some(Limits::DEFAULT_CHECK_DEADLINE),
+            chain: Limits::MAX_CHAIN,
+            variants: Limits::MAX_VARIANTS,
+            merges: Limits::MAX_MERGES,
         }
     }
 }
@@ -993,6 +1019,32 @@ impl EnvBuilder {
             bad(
                 code::BAD_LIMIT,
                 format!("the depth limit {} is outside 1 to 400", limits.depth),
+            );
+        }
+        // 3.6.1: the three counts of `05-types.md` 20.9 may be lowered,
+        // never raised.
+        if !(1..=Limits::MAX_CHAIN).contains(&limits.chain) {
+            bad(
+                code::BAD_LIMIT,
+                format!(
+                    "the chain length limit {} is outside 1 to 256",
+                    limits.chain
+                ),
+            );
+        }
+        if !(1..=Limits::MAX_VARIANTS).contains(&limits.variants) {
+            bad(
+                code::BAD_LIMIT,
+                format!(
+                    "the union variant limit {} is outside 1 to 256",
+                    limits.variants
+                ),
+            );
+        }
+        if limits.merges > Limits::MAX_MERGES {
+            bad(
+                code::BAD_LIMIT,
+                format!("the map merge limit {} is outside 0 to 32", limits.merges),
             );
         }
         let reject = match self.reject {

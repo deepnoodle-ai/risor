@@ -1454,7 +1454,8 @@ func (m *Meter) Depth(t *Type) int {
 const MaxSize = 100000
 
 // MaxVariants is the most variants of one tagged union (package F5 2.6
-// item 3, 05-types.md 20.9). The specification fixes it.
+// item 3, 05-types.md 20.9): the default and the most. A host may set a
+// lower limit for program types and the Unite of facts (03-host.md 3.6.1).
 const MaxVariants = 256
 
 // UniteBound is a bound on the variants of the map alternative of a Unite
@@ -1467,6 +1468,12 @@ func UniteBound(a, b *Type) int { return len(ownVariants(a)) + len(ownVariants(b
 // fact (F5 5.4 item 4). The parts of t, from types within the limit, are
 // within it.
 func UnionOver(t *Type) bool { return t.uni != nil && len(t.uni.Variants) > MaxVariants }
+
+// UnionOverLimit is UnionOver with the environment's limit of variants,
+// from 1 to MaxVariants (F5 2.6 item 5).
+func UnionOverLimit(t *Type, limit int) bool {
+	return t.uni != nil && len(t.uni.Variants) > min(limit, MaxVariants)
+}
 
 // OverVariants reports whether a union in t, at any depth of its parts, has
 // more than MaxVariants variants (F5 2.6 item 3). Each union is counted
@@ -1515,6 +1522,49 @@ func (m *Meter) OverVariants(t *Type) bool {
 	}
 	atomic.StoreInt32(&t.vover, v)
 	return over
+}
+
+// OverVariantsLimit is OverVariants with a limit from 1 to MaxVariants: a
+// host's lower limit of variants, for a program type (F5 2.6 item 3). At
+// MaxVariants it is OverVariants. Below it, the answer is not kept with the
+// type, and each part is walked once.
+func (m *Meter) OverVariantsLimit(t *Type, limit int) bool {
+	if m.OverVariants(t) {
+		return true
+	}
+	if limit >= MaxVariants {
+		return false
+	}
+	seen := map[*Type]bool{}
+	var over func(t *Type) bool
+	over = func(t *Type) bool {
+		if t == nil || (t.list == nil && t.rec == nil) || seen[t] {
+			return false
+		}
+		seen[t] = true
+		m.Tick()
+		if len(ownVariants(t)) > limit {
+			return true
+		}
+		if t.list != nil && over(t.list) {
+			return true
+		}
+		if t.rec != nil {
+			for _, r := range ownVariants(t) {
+				m.Tick()
+				for _, f := range r.Fields {
+					if over(f.Type) {
+						return true
+					}
+				}
+				if over(r.Rest) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	return over(t)
 }
 
 // Size is the size of a type written out with no sharing (20.7), saturated

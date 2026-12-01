@@ -1839,12 +1839,15 @@ deadline for that (`02-evaluation.md` 8.3). A check has one too.
 
 ### 20.9 Counts
 
-Two counts are limited, because the work of the check on one construct grows
-with the count times the size of what stands beside it. The specification
-fixes both numbers, and a host cannot change them.
+Three counts are limited, because the work of the check on one construct
+grows with the count times the size of what stands beside it. Each limit
+below is the default and the most. A host may set a lower one (`03-host.md`
+3.6.1); the rules below then read the host's number, and the message's
+`limit` is that number.
 
 | Count | Limit | Over the limit |
 | --- | --- | --- |
+| The links of one chain (`01-language.md` 13.3) | 256 | Past 256, the parse refuses the text (`01-language.md` 13.3). Past a lower limit of the host: `check-limit`, template `chain`, at the node that is the link one past the limit, picked among chains as `01-language.md` 13.3 item 2 picks. It is tested before any other rule of the check, and it is the only diagnostic: no site is recorded, and the program has no type |
 | The entries of one map literal that are a spread or a computed key (7.5). The entries of a map literal nested in it are counted for that literal, not for this one | 32 | `check-limit`, template `merges`, on the `Map`. The count is tested before any entry is checked. The `Map` has type `never`, and its entries are not checked: inside it only the static rules (22) are reported, and no site is recorded |
 | The variants of one tagged union (package F5) | 256 | `spec/packages/f05-unions.md` 2.6 |
 
@@ -1857,11 +1860,13 @@ fixes both numbers, and a host cannot change them.
    of an exact record counts as a spread of a `map<int>` does.
 3. A list literal has no such limit: a spread in a list joins one element
    type (7.4).
-4. Without a type checker the count is not tested: the static rules (22) have
-   no Merge.
-5. The flat forms of `01-language.md` 13.1 have a limit of their own, which
-   the parse applies: a chain of the tree has at most 256 links
-   (`01-language.md` 13.3).
+4. Without a type checker the counts are not tested: the static rules (22)
+   have no Merge, and the parse applies only the default chain length.
+5. A host's lower limits hold for the program only. Type text and schemas
+   the host declares are held to the defaults (`spec/packages/f05-unions.md`
+   2.6).
+6. Completion and hover (package F12) are not changed by a host's lower
+   limits: they read the parse's chain length.
 
 ## 21. Worked examples
 

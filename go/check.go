@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"strconv"
 
 	"github.com/deepnoodle-ai/risor/go/v3/internal/check"
 	"github.com/deepnoodle-ai/risor/go/v3/internal/diag"
@@ -440,7 +441,22 @@ func (e *Env) analyze(ctx context.Context, x *Expr, names *static.Names, varName
 			}
 		}
 	}
-	res := static.Check(x.tree, names)
+	// A host's lower chain length: a chain past it is the one diagnostic of
+	// the check, tested before any other rule (05-types.md 20.9). The parse
+	// applied 256; without a check that is the only limit.
+	if checked && e.caps.chain < syntax.MaxLinks {
+		if n := syntax.ChainOver(e.caps.chain, x.tree); n != nil {
+			sp := n.Span()
+			fs := x.file.Span(sp.Start, sp.End)
+			return nil, nil, &Error{Diagnostics: []Diagnostic{{Phase: PhaseCheck, Code: "check-limit", Span: &fs,
+				Message: messages.Build("check-limit", "chain", messages.Word("limit", strconv.Itoa(e.caps.chain)))}}}
+		}
+	}
+	variants := types.MaxVariants
+	if checked {
+		variants = e.caps.variants
+	}
+	res := static.CheckVariants(x.tree, names, variants)
 	var ds []Diagnostic
 	// The message is built only when the check fails (package F8 3.5).
 	add := func(code string, s, end int, class, tmpl string, ps []messages.Param) {

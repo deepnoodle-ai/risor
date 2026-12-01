@@ -1,0 +1,435 @@
+{
+ "cases": [
+  {
+   "name": "chain length 4: a sum of four links is within it",
+   "source": "1 + 2 + 3 + 4 + 5",
+   "limits": {
+    "chain": 4
+   },
+   "expect": {
+    "type": "int",
+    "sites": []
+   }
+  },
+  {
+   "name": "chain length 4: a sum of five links",
+   "source": "1 + 2 + 3 + 4 + 5 + 6",
+   "limits": {
+    "chain": 4
+   },
+   "expect": {
+    "phase": "check",
+    "diagnostics": [
+     {
+      "code": "check-limit",
+      "span": [
+       1,
+       1,
+       1,
+       22
+      ],
+      "message": "this chain has more than 4 links"
+     }
+    ]
+   }
+  },
+  {
+   "name": "chain length 1: the chain is the only diagnostic",
+   "source": "const x = 1 + 2 + 3; x + \"s\"",
+   "limits": {
+    "chain": 1
+   },
+   "expect": {
+    "phase": "check",
+    "diagnostics": [
+     {
+      "code": "check-limit",
+      "span": [
+       1,
+       11,
+       1,
+       20
+      ],
+      "message": "this chain has more than 1 links"
+     }
+    ]
+   }
+  },
+  {
+   "name": "chain length 1: of two chains over the limit, the first is reported",
+   "source": "(1 + 2 + 3) * (4 + 5 + 6)",
+   "limits": {
+    "chain": 1
+   },
+   "expect": {
+    "phase": "check",
+    "diagnostics": [
+     {
+      "code": "check-limit",
+      "span": [
+       1,
+       2,
+       1,
+       11
+      ],
+      "message": "this chain has more than 1 links"
+     }
+    ]
+   }
+  },
+  {
+   "name": "chain length 1: a product of sums",
+   "source": "(1 + 2) * (3 + 4) * 5",
+   "limits": {
+    "chain": 1
+   },
+   "expect": {
+    "phase": "check",
+    "diagnostics": [
+     {
+      "code": "check-limit",
+      "span": [
+       1,
+       1,
+       1,
+       22
+      ],
+      "message": "this chain has more than 1 links"
+     }
+    ]
+   }
+  },
+  {
+   "name": "chain length 2: three steps",
+   "source": "r.a.a.a",
+   "env": "{r: {a: {a: {a: int}}}}",
+   "vars": {
+    "r": {
+     "a": {
+      "a": {
+       "a": 1
+      }
+     }
+    }
+   },
+   "limits": {
+    "chain": 2
+   },
+   "expect": {
+    "phase": "check",
+    "diagnostics": [
+     {
+      "code": "check-limit",
+      "span": [
+       1,
+       1,
+       1,
+       8
+      ],
+      "message": "this chain has more than 2 links"
+     }
+    ]
+   }
+  },
+  {
+   "name": "chain length 2: two steps are within it",
+   "source": "r.a.a",
+   "env": "{r: {a: {a: {a: int}}}}",
+   "vars": {
+    "r": {
+     "a": {
+      "a": {
+       "a": 1
+      }
+     }
+    }
+   },
+   "limits": {
+    "chain": 2
+   },
+   "expect": {
+    "type": "{a: int}",
+    "sites": []
+   }
+  },
+  {
+   "name": "chain length 1: two conditionals",
+   "source": "if (c) { 1 } else if (c) { 2 } else { 3 }",
+   "env": "{c: bool}",
+   "vars": {
+    "c": true
+   },
+   "limits": {
+    "chain": 1
+   },
+   "expect": {
+    "phase": "check",
+    "diagnostics": [
+     {
+      "code": "check-limit",
+      "span": [
+       1,
+       19,
+       1,
+       42
+      ],
+      "message": "this chain has more than 1 links"
+     }
+    ]
+   }
+  },
+  {
+   "name": "map merges 2: two spreads are within it",
+   "source": "{...m, ...m}",
+   "env": "{m: map<int>}",
+   "vars": {
+    "m": {}
+   },
+   "limits": {
+    "merges": 2
+   },
+   "expect": {
+    "type": "map<int>",
+    "sites": []
+   }
+  },
+  {
+   "name": "map merges 2: three spreads",
+   "source": "{...m, ...m, ...m}",
+   "env": "{m: map<int>}",
+   "vars": {
+    "m": {}
+   },
+   "limits": {
+    "merges": 2
+   },
+   "expect": {
+    "phase": "check",
+    "diagnostics": [
+     {
+      "code": "check-limit",
+      "span": [
+       1,
+       1,
+       1,
+       19
+      ],
+      "message": "this map literal has more than 2 spreads and computed keys"
+     }
+    ]
+   }
+  },
+  {
+   "name": "map merges 0: a plain entry is no merge",
+   "source": "{a: 1}",
+   "limits": {
+    "merges": 0
+   },
+   "expect": {
+    "type": "{a: int}",
+    "sites": []
+   }
+  },
+  {
+   "name": "map merges 0: a computed key",
+   "source": "{[k]: 1}",
+   "env": "{k: string}",
+   "vars": {
+    "k": "z"
+   },
+   "limits": {
+    "merges": 0
+   },
+   "expect": {
+    "phase": "check",
+    "diagnostics": [
+     {
+      "code": "check-limit",
+      "span": [
+       1,
+       1,
+       1,
+       9
+      ],
+      "message": "this map literal has more than 0 spreads and computed keys"
+     }
+    ]
+   }
+  },
+  {
+   "name": "union variants 2: three variants in a program type",
+   "source": "blob as {k: \"a\"} | {k: \"b\"} | {k: \"c\"}",
+   "env": "{blob: any}",
+   "vars": {
+    "blob": {
+     "k": "a"
+    }
+   },
+   "limits": {
+    "variants": 2
+   },
+   "expect": {
+    "phase": "check",
+    "diagnostics": [
+     {
+      "code": "check-limit",
+      "span": [
+       1,
+       9,
+       1,
+       39
+      ],
+      "message": "the union here has more than 2 variants"
+     }
+    ]
+   }
+  },
+  {
+   "name": "union variants 2: two variants are within it",
+   "source": "blob as {k: \"a\"} | {k: \"b\"}",
+   "env": "{blob: any}",
+   "vars": {
+    "blob": {
+     "k": "a"
+    }
+   },
+   "limits": {
+    "variants": 2
+   },
+   "expect": {
+    "type": "{k: \"a\"} | {k: \"b\"}",
+    "sites": [
+     {
+      "class": "value",
+      "span": [
+       1,
+       1,
+       1,
+       28
+      ]
+     }
+    ]
+   }
+  },
+  {
+   "name": "union variants 2: a host type of three variants is held to 256",
+   "source": "u",
+   "env": "{u: {k: \"a\"} | {k: \"b\"} | {k: \"c\"}}",
+   "vars": {
+    "u": {
+     "k": "a"
+    }
+   },
+   "limits": {
+    "variants": 2
+   },
+   "expect": {
+    "type": "{k: \"a\"} | {k: \"b\"} | {k: \"c\"}",
+    "sites": []
+   }
+  },
+  {
+   "name": "union variants 3: a Unite of three variants",
+   "source": "blob is UnA || blob is UnC ? blob : null",
+   "env": "{blob: any}",
+   "vars": {
+    "blob": {
+     "k": "a"
+    }
+   },
+   "types": [
+    {
+     "name": "UnA",
+     "type": "{k: \"a\"} | {k: \"b\"}"
+    },
+    {
+     "name": "UnC",
+     "type": "{k: \"c\"}"
+    }
+   ],
+   "limits": {
+    "variants": 3
+   },
+   "expect": {
+    "type": "{k: \"a\"} | {k: \"b\"} | {k: \"c\"} | null",
+    "sites": []
+   }
+  },
+  {
+   "name": "union variants 2: a host named type of three variants, written in a program type, is counted there",
+   "source": "blob is UnA",
+   "env": "{blob: any}",
+   "vars": {
+    "blob": {
+     "k": "a"
+    }
+   },
+   "types": [
+    {
+     "name": "UnA",
+     "type": "{k: \"a\"} | {k: \"b\"} | {k: \"c\"}"
+    }
+   ],
+   "limits": {
+    "variants": 2
+   },
+   "expect": {
+    "phase": "check",
+    "diagnostics": [
+     {
+      "code": "check-limit",
+      "span": [
+       1,
+       9,
+       1,
+       12
+      ],
+      "message": "the union here has more than 2 variants"
+     }
+    ]
+   }
+  },
+  {
+   "name": "union variants 2: a Unite past the limit gives no fact",
+   "source": "blob is UnA || blob is UnC ? blob : null",
+   "env": "{blob: any}",
+   "vars": {
+    "blob": {
+     "k": "a"
+    }
+   },
+   "types": [
+    {
+     "name": "UnA",
+     "type": "{k: \"a\"} | {k: \"b\"}"
+    },
+    {
+     "name": "UnC",
+     "type": "{k: \"c\"}"
+    }
+   ],
+   "limits": {
+    "variants": 2
+   },
+   "expect": {
+    "type": "any",
+    "sites": []
+   }
+  },
+  {
+   "name": "a program compiled without a check is held to the defaults",
+   "source": "{...m}",
+   "env": "{m: map<int>}",
+   "vars": {
+    "m": {}
+   },
+   "check": false,
+   "limits": {
+    "merges": 0
+   },
+   "expect": {
+    "value": {}
+   }
+  }
+ ]
+}

@@ -1186,7 +1186,8 @@ export const CATALOG: CatalogEntry[] = [
     "phase": "check",
     "caught": null,
     "params": {
-      "name": "word"
+      "name": "word",
+      "limit": "number"
     },
     "templates": {
       "nesting": "checking this use of {name} passes 100 levels of expanded nesting",
@@ -1196,8 +1197,9 @@ export const CATALOG: CatalogEntry[] = [
       "size": "the type here has more than 100000 parts",
       "deadline": "the check passed its deadline",
       "cancelled": "the host cancelled the check",
-      "merges": "this map literal has more than 32 spreads and computed keys",
-      "variants": "the union here has more than 256 variants",
+      "merges": "this map literal has more than {limit} spreads and computed keys",
+      "variants": "the union here has more than {limit} variants",
+      "chain": "this chain has more than {limit} links",
       "pairs": "comparing the types here takes more than 4096 pairs of types"
     }
   },

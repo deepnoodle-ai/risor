@@ -128,7 +128,7 @@ export function describeSample(sample: Record<string, unknown>, options: { group
     opaque: {},
     removed: [],
     reject: ["constant-condition"],
-    limits: { steps: 1_000_000, allocation: 1_000_000, depth: 200 },
+    limits: { steps: 1_000_000, allocation: 1_000_000, depth: 200, chain: 256, variants: 256, merges: 32 },
   };
   if (options.groups && options.groups.length > 0) d.groups = [...new Set(options.groups)].sort(compareCodePoints);
   return d;

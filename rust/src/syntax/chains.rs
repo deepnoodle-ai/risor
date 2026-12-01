@@ -133,10 +133,12 @@ fn children(k: &NodeKind, out: &mut Vec<NodeId>) {
     }
 }
 
-/// The span of the node that is link 257 of a chain of the trees under
-/// `roots`, when a chain has more than 256 links: of those nodes, the one
-/// whose span starts first, then the one that ends first (13.3 item 2).
-pub(crate) fn too_long(ast: &Ast, roots: &[NodeId]) -> Option<Range> {
+/// The span of the node that is link `max + 1` of a chain of the trees
+/// under `roots`, when a chain has more than `max` links: of those nodes,
+/// the one whose span starts first, then the one that ends first (13.3
+/// item 2). The parse gives [`MAX_LINKS`]; the check a host's lower limit
+/// (`05-types.md` 20.9).
+pub(crate) fn too_long(ast: &Ast, roots: &[NodeId], max: u32) -> Option<Range> {
     // The nodes in an order where each comes after the nodes it holds, each
     // once: a read of a projection is held both by its `Each` and, as its
     // `x`, by the read after it, so a walk that went down each child it
@@ -232,7 +234,7 @@ pub(crate) fn too_long(ast: &Ast, roots: &[NodeId]) -> Option<Range> {
     }
     order
         .iter()
-        .filter(|n| link[n.index()] == MAX_LINKS + 1)
+        .filter(|n| link[n.index()] == max.saturating_add(1))
         .map(|&n| ast.span(n))
         .min_by_key(|s| (s.start, s.end))
 }

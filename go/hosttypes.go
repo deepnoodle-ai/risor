@@ -599,8 +599,9 @@ func (e *Env) Describe() ([]byte, error) {
 		case "functions":
 			obj(sorted(funcNames), func(n string) { w(value.QuoteJSON(sigText(e.hostSigs[n]))) })
 		case "limits":
-			w(`{"allocation":` + limit(e.limits.Alloc) + `,"depth":` + fmt.Sprint(e.limits.Depth) +
-				`,"steps":` + limit(e.limits.Steps) + `}`)
+			w(`{"allocation":` + limit(e.limits.Alloc) + `,"chain":` + fmt.Sprint(e.caps.chain) +
+				`,"depth":` + fmt.Sprint(e.limits.Depth) + `,"merges":` + fmt.Sprint(e.caps.merges) +
+				`,"steps":` + limit(e.limits.Steps) + `,"variants":` + fmt.Sprint(e.caps.variants) + `}`)
 		case "opaque":
 			obj(sorted(opNames), func(n string) {
 				ms := map[string]bool{}
@@ -804,11 +805,11 @@ func FromDescription(data []byte) (Decl, error) {
 	}
 	decls = append(decls, Reject(reject...))
 	lm, ok := d["limits"].(map[string]any)
-	if !ok || len(lm) != 3 {
+	if !ok || len(lm) != 6 {
 		return bad("limits")
 	}
 	var lim Limits
-	for _, k := range []string{"steps", "allocation", "depth"} {
+	for _, k := range []string{"steps", "allocation", "depth", "chain", "variants", "merges"} {
 		v, ok := lm[k]
 		if !ok {
 			return bad("limits")
@@ -816,7 +817,7 @@ func FromDescription(data []byte) (Decl, error) {
 		var n int64
 		switch x := v.(type) {
 		case nil:
-			if k == "depth" {
+			if k != "steps" && k != "allocation" {
 				return bad("limits")
 			}
 			n = NoLimit
@@ -828,7 +829,7 @@ func FromDescription(data []byte) (Decl, error) {
 				continue
 			}
 			n = int64(x)
-			if n == 0 && k != "depth" {
+			if n == 0 && (k == "steps" || k == "allocation" || k == "merges") {
 				n = ZeroLimit
 			}
 		default:
@@ -844,6 +845,23 @@ func FromDescription(data []byte) (Decl, error) {
 				n = -1 // out of range: bad-limit
 			}
 			lim.Depth = int(n)
+		case "chain", "variants":
+			// 0 is out of range: bad-limit. A number past the range is
+			// bad-limit too, and stays one when made an int.
+			c := -1
+			if n >= 1 && n <= math.MaxInt32 {
+				c = int(n)
+			}
+			if k == "chain" {
+				lim.Chain = c
+			} else {
+				lim.Variants = c
+			}
+		case "merges":
+			if n > math.MaxInt32 {
+				n = -1
+			}
+			lim.Merges = int(n)
 		}
 	}
 	decls = append(decls, lim)

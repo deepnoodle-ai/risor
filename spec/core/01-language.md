@@ -1363,7 +1363,9 @@ below, and each node counted is a **link**.
    chain is too long, one diagnostic is reported: of the nodes that are link
    257 of a chain, the one whose span starts first, and of those that start
    together the one whose span ends first.
-3. Items 4 and 5 of 13.2 hold: the number is fixed.
+3. The parse's number is fixed: items 4 and 5 of 13.2 hold for it. A host
+   may set a lower chain length, which the check applies (`03-host.md`
+   3.6.1, `05-types.md` 20.9).
 4. A chain is of one kind and, for operators, of one level: in `a * b + c`
    the `+` is a chain of one link, and so is the `*`. A right operand, an
    argument, an index, a test, a first result and a branch with a `const`

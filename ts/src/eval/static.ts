@@ -51,6 +51,8 @@ export interface StaticEnv {
   constants?: ReadonlyMap<string, number>;
   /** Package F19: the library methods offered, by receiver kind (f19 3.4 row 3). */
   methods?: ReadonlyMap<string, ReadonlyMap<string, unknown>>;
+  /** The most variants of one union in a program type (03 3.6.1, f05 2.6); 256 when absent. */
+  variants?: number;
 }
 
 /**
@@ -355,7 +357,7 @@ class Walker {
       return best >= 0 ? best : xs[0];
     };
     const items: ListItem[] = lines.map((l) => ({ name: l.name, node: l.type.type, spans: l.type.spans, typeSpan: l.type.span, nameSpan: l.nameSpan }));
-    this.lines = resolveList(items, lookup, env);
+    this.lines = resolveList(items, lookup, env, this.env.variants);
   }
 
   /** Package F16: a type line (f16 3.1 items 2 to 6), resolved with the others (f17 12.3). */
@@ -390,7 +392,7 @@ class Walker {
 
   /** Package F16: resolve an annotation's program type in the type names in scope (f16 3.1 item 7). */
   private annotation(a: A.TypeAnn): Type | null {
-    const r = resolveProgramType(a.type, a.span, a.spans, this.typeNames);
+    const r = resolveProgramType(a.type, a.span, a.spans, this.typeNames, this.env.variants);
     if (r.ok) {
       this.res.annTypes.set(a, r.type);
       return r.type;
@@ -939,7 +941,7 @@ class Walker {
   /** Resolve the program type of an `As` node (f04 3.5, 6.1). */
   private programType(e: A.As): void {
     // f16 3.1 item 7: in the type lines before the line that holds it.
-    const r = resolveProgramType(e.type, e.typeSpan, e.typeSpans, this.typeNames);
+    const r = resolveProgramType(e.type, e.typeSpan, e.typeSpans, this.typeNames, this.env.variants);
     if (r.ok) this.res.asTypes.set(e, r.type);
     else {
       this.res.asTypes.set(e, null);

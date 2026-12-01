@@ -176,6 +176,28 @@ export interface Limits {
   checkDeadlineMs?: number | null;
   /** Maximum call and value-walk depth, from 1 to 400 (default 200). */
   depth?: number;
+  /**
+   * The most links of one chain in a program, from 1 to 256 (default 256):
+   * operators of one level, steps, and conditionals through their `else`
+   * (01 13.3). The check applies it; past it a check fails with one
+   * diagnostic, `check-limit`, at the link one past the limit. The parse
+   * applies 256 alone, so a program compiled without a check is held to 256.
+   * Completion and hover do not read it (03 3.6.1, 05 20.9).
+   */
+  chain?: number;
+  /**
+   * The most variants of one union in a program type, from 1 to 256 (default
+   * 256): `as`, `is`, annotations, `type` lines, and the union that `||` of
+   * two tests makes (f05 2.6). Type text and schemas the host declares stay at
+   * 256. Past it the check reports `check-limit`.
+   */
+  variants?: number;
+  /**
+   * The most entries of one map literal that are a spread or a computed key,
+   * from 0 to 32 (default 32). Past it the check reports `check-limit` on the
+   * literal (05 20.9).
+   */
+  merges?: number;
 }
 
 /** A named type (package F4, f04 3.1): by type text, by JSON Schema with F1's options, or by a `Type`. */
@@ -409,6 +431,9 @@ export function buildEnv(options: InternalEnvOptions = {}): Env {
       ...(limits.steps !== undefined ? { steps: limits.steps } : {}),
       ...(limits.allocation !== undefined ? { allocation: limits.allocation } : {}),
       ...(limits.depth !== undefined ? { depth: limits.depth } : {}),
+      ...(limits.chain !== undefined ? { chain: limits.chain } : {}),
+      ...(limits.variants !== undefined ? { variants: limits.variants } : {}),
+      ...(limits.merges !== undefined ? { merges: limits.merges } : {}),
     },
   };
   const removed = new Set(options.without ?? []);
@@ -472,7 +497,7 @@ export interface Description {
   /** Check classes rejected by this environment, sorted. */
   reject: string[];
   /** Execution limits (without wall-clock deadline). */
-  limits: { steps: number | null; allocation: number | null; depth: number };
+  limits: { steps: number | null; allocation: number | null; depth: number; chain: number; variants: number; merges: number };
   /** Package F4 (f04 8): each named type, printed by structure; only when there is one. */
   types?: Record<string, string>;
   /** Package F6 (f06 2.7): the groups that are on, in code point order; only when one is. */
@@ -887,7 +912,7 @@ let envTypeOfTextFn: (env: Env, text: string, atoms?: Map<string, InnerRef>) => 
 let envDeclaredTypeFn: (env: Env, text: string) => InnerType;
 let envResolveEntryExpected: (env: Env, entryExpected: Record<string, EntryExpected> | undefined) => Map<string, InnerType>;
 let envAssistCheckFn: (env: Env, program: A.Program, expected: Expected | undefined, sourceLength: number) => { resolution: Resolution; check: import("../types/check.ts").CheckResult };
-let envCompileParts: (env: Env) => { staticEnv: StaticEnv; checkEnv: CheckEnv; compileEnv: CompileEnv };
+let envCompileParts: (env: Env) => { staticEnv: StaticEnv; defaultStaticEnv: StaticEnv; checkEnv: CheckEnv; compileEnv: CompileEnv };
 
 /**
  * An immutable environment of declarations against which programs are checked,
@@ -898,6 +923,9 @@ export class Env<V = any, N = any> {
   readonly #compileEnv: CompileEnv;
   readonly #staticEnv: StaticEnv;
   readonly #checkEnv: CheckEnv;
+  /** The static and check environments with the defaults of the three counts (03 3.6.1 item 7). */
+  readonly #defaultStaticEnv: StaticEnv;
+  readonly #defaultCheckEnv: CheckEnv;
   readonly #classifier: Classifier;
   readonly #deadlineMs: number | null;
   /** 05 20.8: the deadline of each check, in milliseconds (1,000 when not given); null for none. */
@@ -949,6 +977,7 @@ export class Env<V = any, N = any> {
       library: new Map([...functionCounts()].filter(([k]) => !environment.removed.has(k)).concat(groupEntries.map(([k, e]) => [k, e.counts]))),
       typeNames: { opaque: environment.opaque, named: environment.named },
       constants,
+      variants: environment.limits.variants,
     };
     const hostSig = (name: string, sig: SigNode, recv: TypeNode | null, scope: TypeScope | undefined): CheckSig => ({
       name, kind: "host", recv, sig, narrows: false, tested: [], renders: [], ...(scope !== undefined ? { scope } : {}),
@@ -970,7 +999,13 @@ export class Env<V = any, N = any> {
       methods: methodSigs,
       reject: environment.reject,
       facts: environment.facts,
+      counts: { chain: environment.limits.chain, variants: environment.limits.variants, merges: environment.limits.merges },
     };
+    // 03 3.6.1 item 7, 05 20.9 items 4 and 6: a compile without a check, completion and hover are held to the
+    // defaults of the three counts, not to a host's lower limits.
+    const lowered = environment.limits.chain !== DEFAULT_LIMITS.chain || environment.limits.variants !== DEFAULT_LIMITS.variants || environment.limits.merges !== DEFAULT_LIMITS.merges;
+    this.#defaultStaticEnv = lowered ? { ...this.#staticEnv, variants: DEFAULT_LIMITS.variants } : this.#staticEnv;
+    this.#defaultCheckEnv = lowered ? { ...this.#checkEnv, counts: undefined } : this.#checkEnv;
   }
 
   static {
@@ -991,7 +1026,7 @@ export class Env<V = any, N = any> {
     envDeclaredTypeFn = (env, text) => env.#declaredType(text);
     envResolveEntryExpected = (env, entryExpected) => env.#resolveEntryExpected(entryExpected);
     envAssistCheckFn = (env, program, expected, sourceLength) => env.#assistCheck(program, expected, sourceLength);
-    envCompileParts = (env) => ({ staticEnv: env.#staticEnv, checkEnv: env.#checkEnv, compileEnv: env.#compileEnv });
+    envCompileParts = (env) => ({ staticEnv: env.#staticEnv, defaultStaticEnv: env.#defaultStaticEnv, checkEnv: env.#checkEnv, compileEnv: env.#compileEnv });
   }
 
   /**
@@ -1042,7 +1077,7 @@ export class Env<V = any, N = any> {
     const reject = list(d.reject, "reject");
     if (!isObj(d.limits)) bad("limits");
     const lim = d.limits as Record<string, unknown>;
-    const lk = ["steps", "allocation", "depth"];
+    const lk = ["steps", "allocation", "depth", "chain", "variants", "merges"];
     for (const k of Object.keys(lim)) if (!lk.includes(k)) bad(`the limit ${k}`);
     for (const k of lk) if (!(k in lim)) bad(`no limit ${k}`);
     const num = (v: unknown, nullable: boolean, what: string) => {
@@ -1064,6 +1099,9 @@ export class Env<V = any, N = any> {
         steps: num(lim.steps, true, "steps"),
         allocation: num(lim.allocation, true, "allocation"),
         depth: num(lim.depth, false, "depth") as number,
+        chain: num(lim.chain, false, "chain") as number,
+        variants: num(lim.variants, false, "variants") as number,
+        merges: num(lim.merges, false, "merges") as number,
       },
     });
     setEnvNoImpl(env, true);
@@ -1151,7 +1189,7 @@ export class Env<V = any, N = any> {
       opaque,
       removed: [...e.removed].sort(compareText),
       reject: [...e.reject].sort(compareText),
-      limits: { steps: e.limits.steps, allocation: e.limits.allocation, depth: e.limits.depth },
+      limits: { steps: e.limits.steps, allocation: e.limits.allocation, depth: e.limits.depth, chain: e.limits.chain, variants: e.limits.variants, merges: e.limits.merges },
       ...(types.size > 0 ? { types: sorted(types) } : {}),
       ...(e.groups.size > 0 ? { groups: [...e.groups].sort(compareText) } : {}),
       ...(e.facts.length > 0 ? { facts: describedFacts(e.facts) } : {}),
@@ -1255,8 +1293,9 @@ export class Env<V = any, N = any> {
     } catch {
       exp = { kind: "none" };
     }
-    const s = staticRules(program, this.#staticEnv);
-    const c = check(program, s.resolution, this.#checkEnv, exp, s.diagnostics, undefined, undefined, sourceLength);
+    // 05 20.9 item 6: completion and hover are not changed by a host's lower limits.
+    const s = staticRules(program, this.#defaultStaticEnv);
+    const c = check(program, s.resolution, this.#defaultCheckEnv, exp, s.diagnostics, undefined, undefined, sourceLength);
     return { resolution: s.resolution, check: c };
   }
 
@@ -1437,7 +1476,8 @@ export function tryCompile(env: Env, input: string | Expr, options: CompileOptio
   }
   const internals = envCompileParts(env);
   const cls = envClassifierFn(env);
-  const s = staticRules(xProg, internals.staticEnv, xSrc);
+  // 03 3.6.1 item 7: a program compiled without a check is held to the defaults of the three counts.
+  const s = staticRules(xProg, checked ? internals.staticEnv : internals.defaultStaticEnv, xSrc);
   let dynamicSpans: Set<SpanKey> | null = null;
   let hostSpans: Set<SpanKey> | null = null;
   let valueSpans: Set<SpanKey> | null = null;

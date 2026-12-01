@@ -218,7 +218,7 @@ fn parse_text(text: &str, core: bool) -> Result<Expr, Error> {
 /// links is `nesting-exceeded`, template `chain`, at the node that is link
 /// 257.
 fn chain_limit(source: &Source, ast: &Ast, roots: &[NodeId]) -> Result<(), Diagnostic> {
-    match super::chains::too_long(ast, roots) {
+    match super::chains::too_long(ast, roots, super::chains::MAX_LINKS) {
         None => Ok(()),
         Some(span) => {
             let msg =

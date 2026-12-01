@@ -1013,6 +1013,15 @@ fn build_env_in(
     if let Some(d) = case.limits.depth {
         limits.depth = d as u32;
     }
+    if let Some(n) = case.limits.chain {
+        limits.chain = n as u32;
+    }
+    if let Some(n) = case.limits.variants {
+        limits.variants = n as u32;
+    }
+    if let Some(n) = case.limits.merges {
+        limits.merges = n as u32;
+    }
     b = b.limits(limits);
     let mut errs = match b.build() {
         Ok(env) => {

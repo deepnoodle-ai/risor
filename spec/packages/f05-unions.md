@@ -193,8 +193,11 @@ structure. The order of variants does not matter.
 2. A union of two variants `{kind: "a", v: T}` and `{kind: "b", v: T}`, with T
    of size s, has size 2 × (s + 2): 1 for each record, 1 for each tag set of one
    string, and s for each `v`.
-3. **A union has at most 256 variants.** The specification fixes the number,
-   and a host cannot change it. The variants are counted after names are
+3. **A union has at most 256 variants.** That is the default and the most.
+   A host may set a lower limit (`03-host.md` 3.6.1). The lower limit holds
+   for program types (the third row of item 4) and for the Unite of item 5
+   only; declared type text and schemas are held to 256. So a host type of
+   200 variants may still reach a program whose limit is 16. The variants are counted after names are
    replaced (3.1 item 6): with `A` and `B` unions of 200 variants each,
    `A | B` has 400. A union inside a variant is counted alone: the limit is
    on each union, not on a sum.
@@ -214,8 +217,9 @@ structure. The order of variants does not matter.
 5. Join makes no union (4.1 item 1), and narrowing, Pick and the meet (5,
    8.3) give a union of the same variants or fewer. One rule can make a
    larger union: the Unite of two facts in `d || e` (5.4 item 1). A Unite
-   whose union would have more than 256 variants gives no fact (5.4 item
-   4). So a union the checker meets is within the limit.
+   whose union would have more than the environment's limit of variants
+   gives no fact (5.4 item 4). So a union the checker meets is within 256,
+   and a union the program makes is within the environment's limit.
 6. The limit is there for the cost of the check. A `match`, a test or a
    chain over a union does work for each variant at each arm, so a union of
    thousands of variants made one small program cost seconds

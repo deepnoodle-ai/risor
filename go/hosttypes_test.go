@@ -353,7 +353,7 @@ func TestDescriptionRoundTrip(t *testing.T) {
 	assert.NoError(t, err)
 	d1 := describe(t, e1)
 	assert.Equal(t, d1, `{"functions":{"big":"(a: T, b: T | null) => T where T: ordered","rate":"(code: string, n?: int) => float !"},`+
-		`"limits":{"allocation":0,"depth":50,"steps":null},`+
+		`"limits":{"allocation":0,"chain":256,"depth":50,"merges":32,"steps":null,"variants":256},`+
 		`"opaque":{"Point":{},"Time":{"add":"(d: Time, ...more: int[]) => Time !","format":"(layout: string) => string"}},`+
 		`"reject":["dynamic","value"],"removed":["abs","string.toUpperCase"],`+
 		`"variables":{"m":"map<float>","order":"{\"a-b\"?: int, id: int, note?: string, ...}","t":"Time | null"},"version":"3.0"}`)
@@ -400,27 +400,27 @@ func TestDescriptionRoundTrip(t *testing.T) {
 }
 
 func TestDescriptionErrors(t *testing.T) {
-	base := `{"functions":{},"limits":{"allocation":1,"depth":200,"steps":1},"opaque":{},"reject":[],"removed":[],"variables":{},"version":"3.0"}`
+	base := `{"functions":{},"limits":{"allocation":1,"chain":256,"depth":200,"merges":32,"steps":1,"variants":256},"opaque":{},"reject":[],"removed":[],"variables":{},"version":"3.0"}`
 	_, err := risor.FromDescription([]byte(base))
 	assert.NoError(t, err)
 	for _, bad := range []string{
 		`[]`, `{}`, `nope`,
-		`{"functions":{},"limits":{"allocation":1,"depth":200,"steps":1},"opaque":{},"reject":[],"removed":[],"variables":{},"version":3}`,
+		`{"functions":{},"limits":{"allocation":1,"chain":256,"depth":200,"merges":32,"steps":1,"variants":256},"opaque":{},"reject":[],"removed":[],"variables":{},"version":3}`,
 		`{"functions":{},"limits":{"allocation":1,"depth":200},"opaque":{},"reject":[],"removed":[],"variables":{},"version":"3.0"}`,
-		`{"functions":{},"limits":{"allocation":1,"depth":200,"steps":1},"opaque":{},"reject":[],"removed":[],"variables":{"a":1},"version":"3.0"}`,
-		`{"functions":{},"limits":{"allocation":1,"depth":200,"steps":1},"opaque":{},"reject":[],"removed":[],"variables":{},"version":"3.0","named":{}}`,
+		`{"functions":{},"limits":{"allocation":1,"chain":256,"depth":200,"merges":32,"steps":1,"variants":256},"opaque":{},"reject":[],"removed":[],"variables":{"a":1},"version":"3.0"}`,
+		`{"functions":{},"limits":{"allocation":1,"chain":256,"depth":200,"merges":32,"steps":1,"variants":256},"opaque":{},"reject":[],"removed":[],"variables":{},"version":"3.0","named":{}}`,
 	} {
 		_, err := risor.FromDescription([]byte(bad))
 		assert.NotNil(t, err, bad)
 	}
 	// Declaration errors are diagnostics.
 	for code, text := range map[string]string{
-		"bad-type":            `{"functions":{},"limits":{"allocation":1,"depth":200,"steps":1},"opaque":{},"reject":[],"removed":[],"variables":{"a":"intt"},"version":"3.0"}`,
-		"bad-signature":       `{"functions":{"f":"int"},"limits":{"allocation":1,"depth":200,"steps":1},"opaque":{},"reject":[],"removed":[],"variables":{},"version":"3.0"}`,
-		"bad-class":           `{"functions":{},"limits":{"allocation":1,"depth":200,"steps":1},"opaque":{},"reject":["x"],"removed":[],"variables":{},"version":"3.0"}`,
-		"bad-limit":           `{"functions":{},"limits":{"allocation":1.5,"depth":200,"steps":1},"opaque":{},"reject":[],"removed":[],"variables":{},"version":"3.0"}`,
-		"unsupported-version": `{"functions":{},"limits":{"allocation":1,"depth":200,"steps":1},"opaque":{},"reject":[],"removed":[],"variables":{},"version":"9.0"}`,
-		"bad-name":            `{"functions":{},"limits":{"allocation":1,"depth":200,"steps":1},"opaque":{},"reject":[],"removed":[],"variables":{"if":"int"},"version":"3.0"}`,
+		"bad-type":            `{"functions":{},"limits":{"allocation":1,"chain":256,"depth":200,"merges":32,"steps":1,"variants":256},"opaque":{},"reject":[],"removed":[],"variables":{"a":"intt"},"version":"3.0"}`,
+		"bad-signature":       `{"functions":{"f":"int"},"limits":{"allocation":1,"chain":256,"depth":200,"merges":32,"steps":1,"variants":256},"opaque":{},"reject":[],"removed":[],"variables":{},"version":"3.0"}`,
+		"bad-class":           `{"functions":{},"limits":{"allocation":1,"chain":256,"depth":200,"merges":32,"steps":1,"variants":256},"opaque":{},"reject":["x"],"removed":[],"variables":{},"version":"3.0"}`,
+		"bad-limit":           `{"functions":{},"limits":{"allocation":1.5,"chain":256,"depth":200,"merges":32,"steps":1,"variants":256},"opaque":{},"reject":[],"removed":[],"variables":{},"version":"3.0"}`,
+		"unsupported-version": `{"functions":{},"limits":{"allocation":1,"chain":256,"depth":200,"merges":32,"steps":1,"variants":256},"opaque":{},"reject":[],"removed":[],"variables":{},"version":"9.0"}`,
+		"bad-name":            `{"functions":{},"limits":{"allocation":1,"chain":256,"depth":200,"merges":32,"steps":1,"variants":256},"opaque":{},"reject":[],"removed":[],"variables":{"if":"int"},"version":"3.0"}`,
 	} {
 		decl, err := risor.FromDescription([]byte(text))
 		assert.NoError(t, err, code)

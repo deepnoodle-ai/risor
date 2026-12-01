@@ -152,6 +152,9 @@ var schemaOptions = set("closed", "absent-is-null", "defaults-applied")
 // environment.
 type Limits struct {
 	Steps, Allocation, Depth, Source *int64
+	// Chain, Variants and Merges are the chain length, union variant and
+	// map merge limits (03-host.md 3.6.1).
+	Chain, Variants, Merges *int64
 }
 
 // Stub is a host function given as a table of rows (3.10.4).
@@ -346,7 +349,7 @@ var (
 	stubFields         = set("type", "calls")
 	rowFields          = set("args", "result", "error", "charge", "allocate")
 	stubDiagFields     = set("code", "message", "data")
-	limitFields        = set("steps", "allocation", "depth", "source")
+	limitFields        = set("steps", "allocation", "depth", "chain", "variants", "merges", "source")
 	siteFields         = set("class", "span")
 	phases             = set("declare", "parse", "check", "run")
 	jsonFailCodes      = set("allocation-exceeded", "wrong-kind", "depth-exceeded", "number-range") // F6 11.2 item 7
@@ -589,7 +592,10 @@ func (v *validator) fields(m map[string]any, where string) error {
 		}
 		for k, val := range lm {
 			n, ok := isWhole(val)
-			if !ok || n < 0 || (k == "depth" && (n < 1 || n > diag.MaxDepth)) || (k == "source" && n > diag.MaxSource) {
+			// chain and variants are from 1 to 256, merges from 0 to 32
+			// (03-host.md 3.6.1, the schema of 3.10.13).
+			if !ok || n < 0 || (k == "depth" && (n < 1 || n > diag.MaxDepth)) || (k == "source" && n > diag.MaxSource) ||
+				((k == "chain" || k == "variants") && (n < 1 || n > 256)) || (k == "merges" && n > 32) {
 				return v.invalid("%s: limits.%s is out of range", where, k)
 			}
 		}
@@ -874,6 +880,12 @@ func (v *validator) build(m map[string]any, where string) (*Case, error) {
 				c.Limits.Depth = &n
 			case "source":
 				c.Limits.Source = &n
+			case "chain":
+				c.Limits.Chain = &n
+			case "variants":
+				c.Limits.Variants = &n
+			case "merges":
+				c.Limits.Merges = &n
 			}
 		}
 	}

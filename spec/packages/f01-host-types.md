@@ -608,7 +608,7 @@ The description of an environment is a JSON object with exactly these keys.
 | `opaque` | An object: each opaque type's name, and an object of its methods: each method's name and its signature printed (5.2). A type with no method has `{}` |
 | `removed` | An array of the names of the removed library entries (`03-host.md` 3.3.1), in code point order |
 | `reject` | An array of the rejected check classes: the whole set, in code point order, so a reader need not know the default |
-| `limits` | An object with the keys `steps`, `allocation` and `depth`. Each is a whole number, and `steps` and `allocation` are null when the limit is off |
+| `limits` | An object with the keys `steps`, `allocation`, `depth`, `chain`, `variants` and `merges` (`03-host.md` 3.6.1). Each is a whole number, and `steps` and `allocation` are null when the limit is off |
 
 1. It describes the whole environment: a child's description holds what its
    parents declare, with the child's replacements.
@@ -631,7 +631,7 @@ This environment, with `order` declared by the schema of 2.3's second row and
 a function `rate`:
 
 ```json
-{"functions":{"rate":"(code: string) => float !"},"limits":{"allocation":1000000,"depth":200,"steps":1000000},"opaque":{},"reject":["constant-condition"],"removed":[],"variables":{"order":"{a: string, ...}"},"version":"3.0"}
+{"functions":{"rate":"(code: string) => float !"},"limits":{"allocation":1000000,"chain":256,"depth":200,"merges":32,"steps":1000000,"variants":256},"opaque":{},"reject":["constant-condition"],"removed":[],"variables":{"order":"{a: string, ...}"},"version":"3.0"}
 ```
 
 ### 5.4 An environment from a description

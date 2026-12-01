@@ -193,6 +193,9 @@ impl Env {
                     ("steps".into(), limit(d.limits.steps)),
                     ("allocation".into(), limit(d.limits.allocation)),
                     ("depth".into(), Json::Num(d.limits.depth as f64)),
+                    ("chain".into(), Json::Num(d.limits.chain as f64)),
+                    ("variants".into(), Json::Num(d.limits.variants as f64)),
+                    ("merges".into(), Json::Num(d.limits.merges as f64)),
                 ]),
             ),
         ]);
@@ -319,7 +322,16 @@ impl Env {
         let l = get("limits")?;
         let lo = l.as_obj().ok_or_else(|| form("limits is not an object"))?;
         for (k, _) in lo {
-            if !["steps", "allocation", "depth"].contains(&k.as_str()) {
+            if ![
+                "steps",
+                "allocation",
+                "depth",
+                "chain",
+                "variants",
+                "merges",
+            ]
+            .contains(&k.as_str())
+            {
                 return Err(form(&format!("limits has no key {k:?}")));
             }
         }
@@ -346,6 +358,9 @@ impl Env {
         let steps = count("steps", true)?;
         let allocation = count("allocation", true)?;
         let depth = count("depth", false)?;
+        let chain = count("chain", false)?;
+        let variants = count("variants", false)?;
+        let merges = count("merges", false)?;
         let null_or = |k: &str| matches!(l.get(k), Some(Json::Null));
         let limits = Limits {
             steps: match steps {
@@ -368,6 +383,11 @@ impl Env {
             // its default: the run's off, the check's one second.
             deadline: defaults.deadline,
             check_deadline: defaults.check_deadline,
+            // `03-host.md` 3.6.1: a count out of its range is reported by
+            // the builder (an `as` saturates past `u32::MAX`).
+            chain: chain.map_or(defaults.chain, |n| n as u32),
+            variants: variants.map_or(defaults.variants, |n| n as u32),
+            merges: merges.map_or(defaults.merges, |n| n as u32),
         };
         b = b.limits(limits);
         match b.build() {

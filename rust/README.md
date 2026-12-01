@@ -127,6 +127,7 @@ let env = Env::builder()
         depth: 200,
         deadline: Some(Duration::from_millis(50)),
         check_deadline: Some(Duration::from_millis(50)),
+        ..Limits::default()
     })
     .build()
     .unwrap();

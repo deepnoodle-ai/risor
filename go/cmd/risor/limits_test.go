@@ -52,7 +52,7 @@ func TestDescriptionLimitsAndCLIOverrides(t *testing.T) {
 	dir := t.TempDir()
 	// A description with null steps/allocation turns both limits off; CLI flags
 	// replace only the limits named on the command line (F12 4.3 item 2).
-	desc := put(t, dir, "desc.json", `{"functions":{},"limits":{"allocation":null,"depth":50,"steps":null},"opaque":{},"reject":["constant-condition"],"removed":[],"variables":{},"version":"3.0"}`)
+	desc := put(t, dir, "desc.json", `{"functions":{},"limits":{"allocation":null,"depth":50,"merges":32,"steps":null,"variants":256,"chain":256},"opaque":{},"reject":["constant-condition"],"removed":[],"variables":{},"version":"3.0"}`)
 	prog := put(t, dir, "p.risor", "range(200).sum()\n")
 
 	code, out, errOut := runCLI("eval", prog, "--description", desc)
@@ -87,8 +87,8 @@ func TestDescriptionLimitsAndCLIOverrides(t *testing.T) {
 		assert.Equal(t, e.Diagnostics[0].Code, "bad-limit")
 	}
 	for _, text := range []string{
-		`{"functions":{},"limits":{"allocation":1,"depth":200,"steps":9007199254740992},"opaque":{},"reject":[],"removed":[],"variables":{},"version":"3.0"}`,
-		`{"functions":{},"limits":{"allocation":9007199254740992,"depth":200,"steps":1},"opaque":{},"reject":[],"removed":[],"variables":{},"version":"3.0"}`,
+		`{"functions":{},"limits":{"allocation":1,"chain":256,"depth":200,"merges":32,"steps":9007199254740992,"variants":256},"opaque":{},"reject":[],"removed":[],"variables":{},"version":"3.0"}`,
+		`{"functions":{},"limits":{"allocation":9007199254740992,"chain":256,"depth":200,"merges":32,"steps":1,"variants":256},"opaque":{},"reject":[],"removed":[],"variables":{},"version":"3.0"}`,
 	} {
 		decl, err := risor.FromDescription([]byte(text))
 		assert.NoError(t, err)

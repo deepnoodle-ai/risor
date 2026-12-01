@@ -2,6 +2,7 @@ package check
 
 import (
 	"slices"
+	"strconv"
 
 	"github.com/deepnoodle-ai/risor/go/v3/internal/static"
 	"github.com/deepnoodle-ai/risor/go/v3/internal/syntax"
@@ -178,7 +179,7 @@ func (c *checker) factsOf(n syntax.Node) (t, f facts) {
 		case "||":
 			td, fd := c.factsOf(n.X)
 			te, fe := c.factsOf(n.Y)
-			return orFacts(c.mt, td, te), union(fd, fe)
+			return orFacts(c.mt, td, te, c.env.variants()), union(fd, fe)
 		case "in", "not-in":
 			// F5 5.2: q in [L1, ..., Ln] gives the facts of q == L1 || ...
 			l, ok := n.Y.(*syntax.List)
@@ -425,12 +426,13 @@ func (b *mapBuild) merge(t *types.Type) {
 }
 
 // MaxMerges is the most entries of one map literal that are a spread or a
-// computed key (7.5, 20.9).
+// computed key (7.5, 20.9): the default and the most. A host may set a
+// lower limit (03-host.md 3.6.1).
 const MaxMerges = 32
 
-// overMerges reports whether a map literal has more than MaxMerges entries
-// that are a spread or a computed key, counted as written (20.9 item 2).
-func overMerges(n *syntax.Map) bool {
+// overMerges reports whether a map literal has more than limit entries that
+// are a spread or a computed key, counted as written (20.9 item 2).
+func overMerges(n *syntax.Map, limit int) bool {
 	k := 0
 	for _, e := range n.Entries {
 		switch e := e.(type) {
@@ -442,14 +444,14 @@ func overMerges(n *syntax.Map) bool {
 			}
 		}
 	}
-	return k > MaxMerges
+	return k > limit
 }
 
 func (c *checker) mapLit(n *syntax.Map, fs facts) *types.Type {
 	// 20.9: the count is tested before any entry is checked; over it, the
 	// literal is never and nothing in it is checked.
-	if overMerges(n) {
-		c.m("merges").diag("check-limit", n.Span())
+	if lim := c.env.merges(); overMerges(n, lim) {
+		c.m("merges", word("limit", strconv.Itoa(lim))).diag("check-limit", n.Span())
 		return types.Never
 	}
 	b := &mapBuild{c: c, base: &types.Record{Rest: types.Never}, set: map[string]setField{}}
@@ -725,7 +727,7 @@ func (s *spineFacts) step(b *syntax.Binary, next string) {
 			if s.hasInF && !shared {
 				s.inF = s.inF.with(fe)
 			}
-			s.tf, s.ff, s.hasInT = orFacts(s.c.mt, s.tf, te), union(s.ff, fe), false
+			s.tf, s.ff, s.hasInT = orFacts(s.c.mt, s.tf, te, s.c.env.variants()), union(s.ff, fe), false
 			if shared {
 				s.inF = s.ff
 			}

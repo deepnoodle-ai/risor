@@ -154,7 +154,7 @@ func TestChildEnvironmentsReplace(t *testing.T) {
 	assert.Contains(t, d, `"opaque":{"Time":{"format":"(layout: string) => string"}}`)
 	assert.Contains(t, d, `"variables":{"Time":"bool","f":"string"}`)
 	// Limits, rejected classes and removals are inherited unless given.
-	assert.Contains(t, d, `"limits":{"allocation":1000000,"depth":50,"steps":500}`)
+	assert.Contains(t, d, `"limits":{"allocation":1000000,"chain":256,"depth":50,"merges":32,"steps":500,"variants":256}`)
 	assert.Contains(t, d, `"reject":["value"]`)
 	assert.Contains(t, d, `"removed":["len"]`)
 	// Removals add up and are not undone; a child's own limits and classes
@@ -164,7 +164,7 @@ func TestChildEnvironmentsReplace(t *testing.T) {
 	d = describe(child2)
 	assert.Contains(t, d, `"removed":["abs","len"]`)
 	assert.Contains(t, d, `"reject":[]`)
-	assert.Contains(t, d, `"limits":{"allocation":1000000,"depth":50,"steps":9}`)
+	assert.Contains(t, d, `"limits":{"allocation":1000000,"chain":256,"depth":50,"merges":32,"steps":9,"variants":256}`)
 	// A clash with something inherited: a variable geo beside the inherited
 	// function geo.distance.
 	_, err = parent.With(risor.Var("geo", "int"))

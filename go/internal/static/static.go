@@ -203,6 +203,14 @@ type selfRef struct {
 
 // Check applies the static rules to a program and resolves its names.
 func Check(prog *syntax.Program, names *Names) *Result {
+	return CheckVariants(prog, names, types.MaxVariants)
+}
+
+// CheckVariants is Check with a limit of variants for the program's types,
+// from 1 to types.MaxVariants: a host's lower limit, which a check applies
+// (03-host.md 3.6.1; F5 2.6 item 3). Without a check the limit is
+// types.MaxVariants.
+func CheckVariants(prog *syntax.Program, names *Names, variants int) *Result {
 	w := &walker{names: names, seen: map[diagKey]bool{}, res: &Result{
 		Idents:    map[*syntax.Ident]*Binding{},
 		Calls:     map[syntax.Node]*Callee{},
@@ -213,7 +221,7 @@ func Check(prog *syntax.Program, names *Names) *Result {
 		AnnTypes:  map[*syntax.PType]*types.Type{},
 		SelfRefs:  map[syntax.Node]bool{},
 	}}
-	w.types = &types.Scope{Opaque: map[string]bool{}, Named: map[string]*types.Type{}}
+	w.types = &types.Scope{Opaque: map[string]bool{}, Named: map[string]*types.Type{}, Variants: variants}
 	if names.Types != nil {
 		for k, v := range names.Types.Opaque {
 			w.types.Opaque[k] = v
@@ -426,7 +434,7 @@ type lineResult struct {
 // name-clash names nothing, and its name stays the environment's type.
 func (w *walker) resolveTypeLines(lines []*syntax.TypeLine) {
 	w.lines = map[*syntax.TypeLine]*lineResult{}
-	env := &types.Scope{Opaque: map[string]bool{}, Named: map[string]*types.Type{}}
+	env := &types.Scope{Opaque: map[string]bool{}, Named: map[string]*types.Type{}, Variants: w.types.Variants}
 	for k, v := range w.types.Opaque {
 		env.Opaque[k] = v
 	}
@@ -496,7 +504,7 @@ func (w *walker) resolveTypeLines(lines []*syntax.TypeLine) {
 		for _, d := range ds {
 			switch d.Code {
 			case "check-limit":
-				res[i].diags = append(res[i].diags, Diag{Code: d.Code, Span: d.Span, Tmpl: d.Tmpl})
+				res[i].diags = append(res[i].diags, Diag{Code: d.Code, Span: d.Span, Tmpl: d.Tmpl, Params: limitParams(d)})
 			default:
 				res[i].diags = append(res[i].diags, Diag{Code: d.Code, Span: d.Span})
 			}
@@ -581,7 +589,7 @@ func (w *walker) resolve(pt *syntax.PType) *types.Type {
 		case "undefined-name":
 			w.diagm(d.Code, d.Span, "type", nameP(d.Name))
 		case "check-limit":
-			w.diagm(d.Code, d.Span, d.Tmpl)
+			w.diagm(d.Code, d.Span, d.Tmpl, limitParams(d)...)
 		default:
 			w.diag(d.Code, d.Span)
 		}
@@ -590,6 +598,15 @@ func (w *walker) resolve(pt *syntax.PType) *types.Type {
 		w.res.AnnTypes[pt] = t
 	}
 	return t
+}
+
+// limitParams are the parameters of a check-limit of a program type: the
+// limit of variants for template variants (F5 2.6 item 3).
+func limitParams(d types.PDiag) []messages.Param {
+	if d.Tmpl != "variants" {
+		return nil
+	}
+	return []messages.Param{messages.Word("limit", strconv.Itoa(d.Limit))}
 }
 
 // annotation resolves the program type of an annotation, if there is one.

@@ -164,7 +164,7 @@ describe("localService", () => {
     assert.equal(!c.ok && c.stage, "compile");
     const r = await env.run(`fail("no")`, { order: { total: 1, items: [] } });
     assert.equal(!r.ok && r.stage, "run");
-    const tight = service.environment({ ...describeSample({}), limits: { steps: 100, allocation: null, depth: 200 } });
+    const tight = service.environment({ ...describeSample({}), limits: { steps: 100, allocation: null, depth: 200, chain: 256, variants: 256, merges: 32 } });
     const l = await tight.run("range(1000).map(i => i)");
     assert.equal(!l.ok && l.problems[0].code, "steps-exceeded");
   });
@@ -182,7 +182,7 @@ describe("localService", () => {
     assert.deepEqual(r.problems, [{ phase: "run", code: "allocation-exceeded", class: "limit", message: "the run needed more than its limit of 1000000 allocation units" }]);
     assert.ok(r.usage !== undefined && r.usage.allocated < 100);
     // The description's allocation limit is the text's: 8 levels weigh 2,045 code units, size 31.
-    const lim = (allocation: number) => service.environment({ ...describeSample({}), limits: { steps: 1_000_000, allocation, depth: 200 } });
+    const lim = (allocation: number) => service.environment({ ...describeSample({}), limits: { steps: 1_000_000, allocation, depth: 200, chain: 256, variants: 256, merges: 32 } });
     let eight = "const a0 = [1, 2];";
     for (let i = 1; i <= 8; i++) eight += ` const a${i} = [a${i - 1}, a${i - 1}];`;
     const over = await lim(30).run(`${eight} a8`);
@@ -192,7 +192,7 @@ describe("localService", () => {
   });
 
   test("run: the deadline ends a long run", async () => {
-    const free = service.environment({ ...describeSample({}), limits: { steps: null, allocation: null, depth: 200 } });
+    const free = service.environment({ ...describeSample({}), limits: { steps: null, allocation: null, depth: 200, chain: 256, variants: 256, merges: 32 } });
     const t0 = Date.now();
     const r = await free.run("len(range(100000).map(i => len(range(1000).map(j => j))))", {}, { timeoutMs: 50 });
     assert.equal(!r.ok && r.problems[0].code, "deadline-exceeded");

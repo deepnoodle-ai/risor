@@ -349,6 +349,9 @@ Configure execution limits on `EnvBuilder::limits(Limits { ... })`. A limit not 
 | `deadline` | `None` (off) | `None` | `deadline-exceeded` |
 | `check_deadline` | `Some(Limits::DEFAULT_CHECK_DEADLINE)` (1 s) | `None` | `check-limit`, phase `check` |
 | `depth` | `200` | `1..=400` (cannot disable) | `depth-exceeded` |
+| `chain` | `Limits::MAX_CHAIN` (256 links) | `1..=256` (cannot raise or disable) | `check-limit`, template `chain`; past 256 the parse's `nesting-exceeded` |
+| `variants` | `Limits::MAX_VARIANTS` (256) | `1..=256` (cannot raise or disable) | `check-limit`, template `variants` |
+| `merges` | `Limits::MAX_MERGES` (32) | `0..=32` (cannot raise or disable) | `check-limit`, template `merges` |
 | `ParseOptions::source_limit` | `SOURCE_LIMIT` (1,048,576) | Option on `parse_with`, `parse_template_with`, `format_with`, `load_with`, `complete_with`, `hover_with` | `source-too-large` |
 
 Two more limits apply after a run, to a whole value that leaves it. Each is a number of allocation units: a text of UTF-16 weight `w` has size `w / 64`, rounded down, so a limit `L` admits a weight up to `64·L + 63`. Each fails with `allocation-exceeded`, class `limit`, no span and no path, and the catalog's message.
@@ -361,6 +364,8 @@ Two more limits apply after a run, to a whole value that leaves it. Each is a nu
 The copy limit counts a value before it is copied ([`spec/packages/f10-config.md`](../../spec/packages/f10-config.md) 6.1 item 12): a list of `n` counts `1 + n`, a map of `n` counts `1 + n` plus the size of each key, a string counts its size, and a number, bool or null counts 0. A part counts at each place it stands, so a string held 50 times counts 50 times. A hand-written `Decode` impl needs no change: `decode` counts the whole value before it calls `Decode::decode`.
 
 `check_deadline` bounds the wall-clock time of each check, measured from its start: `check`, `check_with`, `compile` with the check, the check step of `load`, a template's check, and completion and hover. It is one second by default: an ordinary program checks in milliseconds, and a check that takes a second is a shape no other limit names, better refused than waited for. A check past it fails with one diagnostic, `check-limit` of phase `check` with no span (`the check passed its deadline`), and nothing else; completion and hover give their empty result instead. A run does not read it. A host whose programs are large sets a longer one, `Limits { check_deadline: Some(Duration::from_secs(10)), ..Limits::default() }`, or turns it off with `check_deadline: None`. A deadline of zero fails every check. A runner of conformance cases (`risor::testing`, the `outcome` command) turns it off in each environment it builds, so a case's result does not depend on the machine. `CompileOptions { cancel: Some(Arc<AtomicBool>), .. }` cancels a check or a compile the same way (`the host cancelled the check`), and a load's `RunOptions { cancel }` cancels its check as well as its run.
+
+`chain`, `variants` and `merges` bound the work of a check ([`spec/core/05-types.md`](../../spec/core/05-types.md) 20.9): the links of one chain (`a + b + c`, `x.a.b`, `if ... else if ...`), the variants of one union, and the spreads and computed keys of one map literal. Each default is the most a host may set; a host that checks programs it does not trust may set a lower one. A value out of range is `bad-limit` when the environment is built. The check applies them, to the program only: a variable's type text, a host signature, a named type and a schema are still held to 256 variants, so a host type may reach a program with more variants than the program may write. A chain past `chain` is the check's one diagnostic, `check-limit` (`this chain has more than 4 links`), at the link one past the limit, with no sites; the parse keeps its own fixed limit of 256. A union past `variants` in a program type (`as`, `is`, a `type` line, an annotation) is `check-limit` on the type, and a Unite of facts in `d || e` past it gives no fact. A map literal past `merges` is `check-limit` on the literal. A program compiled without a check, and completion and hover, are held to the defaults. The environment description (F1) holds all three, and `Env::from_description` reads them back.
 
 Pass `RunOptions { cancel: Some(Arc<AtomicBool>) }` to `prog.run_with` or `prog.measure_with` to cancel a run (`cancelled`). `prog.measure` / `prog.measure_with` return `(Result<Value<'_>, Error>, Usage)` so you always receive usage counts even on failure. Limit errors cannot be caught by `try { ... } catch`.
 
@@ -382,6 +387,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             deadline: Some(Duration::from_millis(500)),
             check_deadline: Some(Duration::from_millis(500)),
             depth: 50,
+            // Programs this host does not trust: shorter chains, smaller
+            // unions and fewer spreads than the defaults (256, 256, 32).
+            chain: 64,
+            variants: 32,
+            merges: 8,
         })
         .build()?;
 

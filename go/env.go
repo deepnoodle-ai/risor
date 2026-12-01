@@ -24,8 +24,8 @@ import (
 // NoLimit turns off a step or allocation limit.
 const NoLimit = eval.NoLimit
 
-// ZeroLimit in Limits.Steps or Limits.Allocation sets a limit of zero, since a
-// zero field keeps the default.
+// ZeroLimit in Limits.Steps, Limits.Allocation or Limits.Merges sets a limit
+// of zero, since a zero field keeps the default.
 const ZeroLimit = -2
 
 // DefaultCheckDeadline is the check deadline of an environment that gives
@@ -140,11 +140,12 @@ type OpaqueType struct {
 
 func (o OpaqueType) apply(e *Env) { e.addOpaque(o) }
 
-// Limits declares the limits of a run (03-host.md 3.6), and the check
-// deadline. A zero field keeps the default, or what a parent environment
-// set: 1,000,000 steps, 1,000,000 units, no deadline, depth 200, a check
-// deadline of 1 second. NoLimit turns the step or allocation limit or the
-// check deadline off; ZeroLimit sets a limit of 0.
+// Limits declares the limits of a run (03-host.md 3.6), the check deadline
+// and the three counts of a check. A zero field keeps the default, or what a
+// parent environment set: 1,000,000 steps, 1,000,000 units, no deadline,
+// depth 200, a check deadline of 1 second, 256 links in a chain, 256
+// variants in a union, 32 map merges. NoLimit turns the step or allocation
+// limit or the check deadline off; ZeroLimit sets a limit of 0.
 type Limits struct {
 	// Steps is the step limit (0 keeps the default 1,000,000; NoLimit turns
 	// it off; ZeroLimit sets 0).
@@ -167,6 +168,23 @@ type Limits struct {
 	// every check. A run does not read it. A host whose programs are large
 	// sets a longer one or turns it off.
 	CheckDeadline time.Duration
+	// Chain is the most links of one chain (01-language.md 13.3), from 1 to
+	// 256 (0 keeps the default 256 or the parent's). It cannot be raised
+	// past 256. The check applies a lower limit: a chain past it fails the
+	// check with one check-limit diagnostic, template chain, and nothing
+	// else. The parse applies 256 alone, so NoCheck keeps 256.
+	Chain int
+	// Variants is the most variants of one union in a type the program
+	// writes, and of the Unite of facts (package F5 2.6), from 1 to 256 (0
+	// keeps the default 256 or the parent's). Past it the check reports
+	// check-limit, template variants. Type text and schemas the host
+	// declares are held to 256 whatever it is.
+	Variants int
+	// Merges is the most spreads and computed keys of one map literal
+	// (05-types.md 20.9), from 0 to 32 (0 keeps the default 32 or the
+	// parent's; ZeroLimit sets 0). Past it the check reports check-limit,
+	// template merges.
+	Merges int
 }
 
 func (l Limits) apply(e *Env) {
@@ -196,6 +214,29 @@ func (l Limits) apply(e *Env) {
 			e.errf(diag.CodeBadLimit, fmt.Sprintf("the depth limit must be from 1 to %d", diag.MaxDepth))
 		}
 		e.limits.Depth = l.Depth
+	}
+	if l.Chain != 0 {
+		if l.Chain < 1 || l.Chain > syntax.MaxLinks {
+			e.errf(diag.CodeBadLimit, fmt.Sprintf("the chain length must be from 1 to %d", syntax.MaxLinks))
+		} else {
+			e.caps.chain = l.Chain
+		}
+	}
+	if l.Variants != 0 {
+		if l.Variants < 1 || l.Variants > types.MaxVariants {
+			e.errf(diag.CodeBadLimit, fmt.Sprintf("the union variant limit must be from 1 to %d", types.MaxVariants))
+		} else {
+			e.caps.variants = l.Variants
+		}
+	}
+	switch m := l.Merges; {
+	case m == 0:
+	case m == ZeroLimit:
+		e.caps.merges = 0
+	case m < 0 || m > check.MaxMerges:
+		e.errf(diag.CodeBadLimit, fmt.Sprintf("the map merge limit must be from 0 to %d", check.MaxMerges))
+	default:
+		e.caps.merges = m
 	}
 	switch d := l.CheckDeadline; {
 	case d == 0:
@@ -311,6 +352,9 @@ type Env struct {
 	// turned it off.
 	checkDeadline time.Duration
 	checkTimed    bool
+	// caps are the chain length, union variant and map merge limits a check
+	// applies (03-host.md 3.6.1).
+	caps caps
 	// untyped turns the typed layer off (package F11).
 	untyped bool
 	// parent is the environment a child was made from; scopeKeys holds
@@ -334,9 +378,24 @@ func NewEnv(decls ...Decl) (*Env, error) {
 	e := &Env{
 		version: "3.0", vars: map[string]*varDecl{}, funcs: map[string]*funcDecl{},
 		opaque: map[string]*opaqueDecl{}, removed: map[string]bool{}, limits: eval.DefaultLimits,
-		checkDeadline: DefaultCheckDeadline, checkTimed: true,
+		checkDeadline: DefaultCheckDeadline, checkTimed: true, caps: defaultCaps,
 	}
 	return e.build(decls)
+}
+
+// caps are the three counts of 05-types.md 20.9 an environment sets.
+type caps struct{ chain, variants, merges int }
+
+// defaultCaps are the defaults, which are also the most.
+var defaultCaps = caps{chain: syntax.MaxLinks, variants: types.MaxVariants, merges: check.MaxMerges}
+
+// checkCaps are the limits of variants and merges for the type rules, or
+// nil at the defaults.
+func (c caps) checkCaps() *check.Caps {
+	if c.variants == defaultCaps.variants && c.merges == defaultCaps.merges {
+		return nil
+	}
+	return &check.Caps{Variants: c.variants, Merges: c.merges}
 }
 
 // With returns a child environment: its declarations replace the parent's
@@ -346,7 +405,7 @@ func NewEnv(decls ...Decl) (*Env, error) {
 // parent does not change.
 func (e *Env) With(decls ...Decl) (*Env, error) {
 	c := &Env{version: e.version, versionSet: e.versionSet, reject: e.reject, limits: e.limits, untyped: e.untyped, parent: e,
-		checkDeadline: e.checkDeadline, checkTimed: e.checkTimed,
+		checkDeadline: e.checkDeadline, checkTimed: e.checkTimed, caps: e.caps,
 		facts: e.facts,
 		vars:  map[string]*varDecl{}, funcs: map[string]*funcDecl{}, opaque: map[string]*opaqueDecl{},
 		removed: map[string]bool{}}

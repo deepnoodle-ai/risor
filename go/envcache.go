@@ -32,7 +32,12 @@ type envCache struct {
 
 // checkEnv is the environment the type rules read, made once.
 func (c *envCache) checkEnv(e *Env) *check.Env {
-	c.ceOnce.Do(func() { c.ce = e.checkEnv(c.names, c.varNames) })
+	c.ceOnce.Do(func() {
+		c.ce = e.checkEnv(c.names, c.varNames)
+		// The host's lower limits hold for a check, not for completion and
+		// hover (05-types.md 20.9 item 6), which build their own.
+		c.ce.Caps = e.caps.checkCaps()
+	})
 	return c.ce
 }
 
