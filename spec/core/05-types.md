@@ -1800,8 +1800,8 @@ deadline for that (`02-evaluation.md` 8.3). A check has one too.
 
 1. **The check deadline** is a limit of the environment (`03-host.md` 3.6.1):
    a duration of wall-clock time, measured from the start of each check. It
-   is off by default. It is not the deadline of a run, and a run does not
-   read it.
+   is one second by default. A host sets another duration, or turns it off.
+   It is not the deadline of a run, and a run does not read it.
 2. **Cancellation.** The check and the compile of a binding take a
    cancellation signal, in the form in which its run takes one.
 3. **Where it is tested.** An implementation tests the deadline and the
@@ -1817,16 +1817,22 @@ deadline for that (`02-evaluation.md` 8.3). A check has one too.
    way. Where a check is both past its deadline and cancelled, a binding
    reports either.
 5. **Not deterministic.** The same program can pass on one machine and fail
-   on another (`03-host.md` 3.6.2). A case cannot give a check deadline, and
-   each binding tests it with tests of its own. A check deadline of zero
-   fails every check at its first test.
+   on another (`03-host.md` 3.6.2). A case cannot give a check deadline: a
+   runner of the cases of `03-host.md` 3.10 turns it off in every
+   environment it builds, so that the result of a case does not depend on
+   the machine. Each binding tests the deadline with tests of its own. A
+   check deadline of zero fails every check at its first test.
 6. **What it covers.** Check and compile, and every call that checks a
    program: the load of F10, a template of F2, the test runner. Completion
    and hover never fail: past the deadline they give their empty result. A
    binding may give them a signal too. Parse, the static rules alone (22) and the formatter do
    work in proportion to the source, and take no deadline.
-7. A host that checks text it did not write sets a check deadline. A
-   service gives each request one (`15-build-rulings.md` R423).
+7. **Why one second.** A program of this language is an expression over
+   host data, and its check takes milliseconds. A check that takes a
+   second is a shape that no limit here names, and the host is better
+   served by a refusal than by the wait. A host that knows its programs
+   are large and its own sets a longer deadline or turns it off
+   (`15-build-rulings.md` R423, R431).
 
 ### 20.9 Counts
 
