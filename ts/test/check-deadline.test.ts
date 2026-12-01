@@ -224,9 +224,10 @@ describe("cancelling a check (05 20.8)", () => {
 describe("the check deadline is one second by default (05 20.8 item 1, R431)", () => {
   /**
    * Run f under a clock that moves on `step` ms at each read: the check
-   * deadline reads it when a check starts and at each of its tests. So a
-   * check that tests the deadline once passes its deadline exactly when
-   * step is the deadline or more, whatever the speed of the machine.
+   * deadline reads it when a check starts and at each of its tests. A
+   * small check reads it twice more, at its first node and as its last
+   * test, so it passes its deadline exactly when two steps are the
+   * deadline or more, whatever the speed of the machine.
    */
   function underClock<T>(step: number, f: () => T): T {
     let reads = 0;
@@ -256,15 +257,15 @@ describe("the check deadline is one second by default (05 20.8 item 1, R431)", (
     assert.equal(deadlineOf(Env.fromDescription(off.describe())), 1_000);
   });
 
-  test("a check that reaches 1,000 ms by the clock fails under the default, and passes with null or a longer one", () => {
+  test("a check that reaches 1,000 ms by the clock at its last test fails under the default, and passes with null or a longer one", () => {
     const x = parse("n + 1");
     const dflt = createEnv({ vars });
-    assert.equal(underClock(999, () => dflt.check(x).type.toString()), "int");
-    assert.deepEqual(underClock(1_000, () => diagnostics(() => dflt.check(x))), [PASSED]);
+    assert.equal(underClock(499, () => dflt.check(x).type.toString()), "int");
+    assert.deepEqual(underClock(500, () => diagnostics(() => dflt.check(x))), [PASSED]);
     assert.equal(underClock(1e9, () => createEnv({ vars, limits: { checkDeadlineMs: null } }).check(x).type.toString()), "int");
     const set = createEnv({ vars, limits: { checkDeadlineMs: 5_000 } });
-    assert.equal(underClock(4_999, () => set.check(x).type.toString()), "int");
-    assert.deepEqual(underClock(5_000, () => diagnostics(() => set.check(x))), [PASSED]);
+    assert.equal(underClock(2_499, () => set.check(x).type.toString()), "int");
+    assert.deepEqual(underClock(2_500, () => diagnostics(() => set.check(x))), [PASSED]);
     // A deadline of zero fails every check, even under a clock that stands still.
     assert.deepEqual(underClock(0, () => diagnostics(() => createEnv({ vars, limits: { checkDeadlineMs: 0 } }).check(x))), [PASSED]);
   });
