@@ -824,6 +824,48 @@ fn deepest_programs(depth: u32) {
         assert_eq!(run(&at(d - 1)), Ok(want.into()), "{src}");
         assert_eq!(run(&at(d)), Err("depth-exceeded".into()), "{src}");
     }
+    // What opens no level (`01-language.md` 13.1) between the body of a
+    // self-recursive lambda and its call: the call adds 1 at each level,
+    // however long the chain, and must cost no stack for each link. The
+    // costliest length of each form: an `else` chain of 48 conditionals,
+    // the walk running the first and closures the rest; 45 operators on
+    // the call, closures all; 25 pairs of `as` and `in` in a test, the walk
+    // running the first; and a chain of 60 steps on the call, below two
+    // operators and the test of a conditional, the walk running each of the
+    // three at every level, the costliest form of all (`DESIGN.md`, Stack).
+    let d_n = "const d = (n: int): int =>";
+    let s_n = "const d = (n: int): string => n <= 0 ? \"\" :";
+    for (src, want) in [
+        (
+            format!(
+                "{d_n} {}n <= 0 ? 0 : d(n - 1); d(N)",
+                "n < 0 ? 0 : ".repeat(47)
+            ),
+            "0",
+        ),
+        (
+            format!("{d_n} n <= 0 ? 0 : d(n - 1){}; d(N)", " + 0".repeat(45)),
+            "0",
+        ),
+        (
+            format!(
+                "{d_n} n <= 0 ? 0 : d(n - 1) as int in [0]{} ? 0 : 0; d(N)",
+                " as bool in [true]".repeat(24)
+            ),
+            "0",
+        ),
+        (
+            format!(
+                "{s_n} d(n - 1){} + \"\" == \"\" ? \"\" : \"x\"; const r = d(N); len(r)",
+                ".trim()".repeat(60)
+            ),
+            "0",
+        ),
+    ] {
+        let at = |n: usize| src.replace('N', &n.to_string());
+        assert_eq!(run(&at(d - 1)), Ok(want.into()), "{src}");
+        assert_eq!(run(&at(d)), Err("depth-exceeded".into()), "{src}");
+    }
     // F17 13.4 item 6, the two forms of `03-host.md` 3.9.1: calls through
     // function parameters. In the first, `d` and `down` call each other,
     // `down` through its function parameter: a count of 2N + 2. In the
@@ -919,6 +961,139 @@ fn a_hint_parameter_is_one_of_a_const_bound_lambda() {
         ("{ const g = (xs) => xs.map(x => x(1)); 1 }", plain),
     ] {
         assert_eq!(messages(src), vec![want.to_string()], "{src}");
+    }
+}
+
+/// A closure runs an `else` chain and a spine of operators, `as` and `is` in
+/// a loop (`eval/code.rs`). Each program is written with chains short enough
+/// for closures alone and long enough that the walk runs their top: the
+/// values, the steps and the units are those Go and TypeScript give.
+#[test]
+fn spines_and_else_chains_run_in_a_loop_as_the_walk_does() {
+    let env = Env::default();
+    let none = BTreeMap::new();
+    let long = "x".repeat(70);
+    let cases: Vec<(String, Result<&str, &str>, u64, u64)> = vec![
+        (
+            format!(
+                "const n = 3; n as int in [3]{} ? 1 : 2",
+                " as bool in [true]".repeat(46)
+            ),
+            Ok("1"),
+            94,
+            94,
+        ),
+        (
+            format!(
+                "const n = 3; const m = 4; n as int in [m, 3]{}",
+                " as bool in [true, n == 3]".repeat(20)
+            ),
+            Ok("true"),
+            63,
+            63,
+        ),
+        (
+            format!(
+                "const s = \"{long}\"; s{} == \"{long}\"",
+                " + \"\"".repeat(47)
+            ),
+            Ok("true"),
+            96,
+            94,
+        ),
+        (
+            format!(
+                "const s = \"{long}\"; s{} != \"{long}y\"",
+                " + \"\"".repeat(60)
+            ),
+            Ok("true"),
+            122,
+            120,
+        ),
+        (
+            format!("const t = true; t{} && false && 1", " && t".repeat(46)),
+            Ok("false"),
+            0,
+            0,
+        ),
+        (
+            format!("const z = null; z{} ?? 7", " ?? z".repeat(60)),
+            Ok("7"),
+            0,
+            0,
+        ),
+        (
+            format!(
+                "const n = 3; n{} <= 100",
+                " * 2 - 1 % 2 + 100 - n".repeat(47)
+            ),
+            Ok("false"),
+            236,
+            0,
+        ),
+        (
+            format!(
+                "const n = 3; {}n == 3 ? 11 : 99",
+                "n == 4 ? 0 : ".repeat(47)
+            ),
+            Ok("11"),
+            48,
+            0,
+        ),
+        (
+            format!(
+                "const n = 3; if (n == 0) {{ 0 }}{} else if (n == 3) {{ 12 }} else {{ 13 }}",
+                " else if (n == 4) { 1 }".repeat(120)
+            ),
+            Ok("12"),
+            122,
+            0,
+        ),
+        (
+            format!(
+                "const n = 3; n == 4 ? 0 : n{} > 60 ? 1 : 2",
+                " + 1".repeat(60)
+            ),
+            Ok("1"),
+            62,
+            0,
+        ),
+        (
+            format!(
+                "const f = (n: int): int => n <= 0 ? 0 : {}f(n - 1){}; f(5)",
+                "n == -1 ? 0 : ".repeat(46),
+                " + 1".repeat(46)
+            ),
+            Ok("230"),
+            708,
+            0,
+        ),
+        (
+            format!("const n = 3; n{} + \"a\" + 1", " + 1".repeat(46)),
+            Err("wrong-kind"),
+            46,
+            0,
+        ),
+        (
+            format!("const v = [1]; (v{}) as string", " ?? v".repeat(20)),
+            Err("not-conforming"),
+            1,
+            2,
+        ),
+    ];
+    for (src, want, steps, units) in cases {
+        let p = program(&env, &src);
+        let out = p.outcome(&none);
+        let got = match &out.result {
+            Ok(v) => Ok(format!("{v:?}")),
+            Err(f) => Err(f.code.to_string()),
+        };
+        assert_eq!(got, want.map(String::from).map_err(String::from), "{src}");
+        assert_eq!(
+            (out.usage.steps, out.usage.allocated),
+            (steps, units),
+            "{src}"
+        );
     }
 }
 

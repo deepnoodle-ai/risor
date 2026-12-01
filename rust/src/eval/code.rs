@@ -7,11 +7,20 @@
 //! and the resolution. A node of another kind has no closure, and the walk
 //! evaluates it; `Run::eval` tries the closure of a node first.
 //!
-//! **Stack.** The walk runs a left-associative chain of operators, the steps
-//! of a chain and the `else` of a conditional in a loop. A closure recurses
-//! into its children instead. So a node gets a closure only when the depth
-//! of its subtree is at most [`MAX_DEPTH`]; above it, the walk runs the node
-//! as before, and the closures it reaches below are bounded by that depth.
+//! **Stack.** What opens no level (`01-language.md` 13.1) costs no stack in a
+//! closure either, as in the walk: a closure runs the steps of a chain, the
+//! `else` chain of a conditional, and a spine of three or more operators,
+//! `as` and `is` (the left operands, which open no level) in a loop. A node
+//! such a loop passes through gets no closure of its own. Every other child
+//! is a call, so a node gets a closure only when the depth of its subtree is
+//! at most [`MAX_DEPTH`]; above it, the walk runs the node as before, and
+//! the closures it reaches below are bounded by that depth.
+//!
+//! A closure that recursed through what opens no level would cost a native
+//! frame for each link of such a chain, at each call of a recursive lambda,
+//! and the depth count does not see those links: 48 conditionals in the body
+//! of a lambda that calls itself 200 times needed 1.3 MiB, and 25 pairs of
+//! `as` and `in` 3 MiB, where 1 MiB is stated (`DESIGN.md`, Stack).
 
 use super::{Arg, Run, R};
 use crate::compile::{Place, Res};
@@ -190,6 +199,20 @@ pub(crate) fn build(
             }
         }
     }
+    // The nodes below a closure that loops over a chain that opens no level:
+    // its loop runs them. A child comes before its parent, so this pass goes
+    // from the last node to the first, and meets the top of a chain first.
+    for i in (0..n).rev() {
+        let id = NodeId(i as u32);
+        if depth[i] > MAX_DEPTH || inner[i] || !loops(ast, id) {
+            continue;
+        }
+        let mut below = link_below(ast, id);
+        while let Some(b) = below {
+            inner[b.index()] = true;
+            below = link_below(ast, b);
+        }
+    }
     let mut code: Vec<Option<Code>> = Vec::with_capacity(n);
     for i in 0..n {
         let id = NodeId(i as u32);
@@ -201,6 +224,36 @@ pub(crate) fn build(
         code.push(c);
     }
     code
+}
+
+/// Whether a node is on a spine: an operator, an `as` or an `is`.
+fn on_spine(ast: &Ast, n: NodeId) -> bool {
+    matches!(ast.kind(n), NodeKind::Binary { .. } | NodeKind::As { .. })
+}
+
+/// The next link of a chain that opens no level, below a node: the `else`
+/// of a conditional when it is a conditional, or the left operand of a node
+/// of a spine when it is one too.
+fn link_below(ast: &Ast, n: NodeId) -> Option<NodeId> {
+    match ast.kind(n) {
+        NodeKind::Cond { else_, .. } if matches!(ast.kind(*else_), NodeKind::Cond { .. }) => {
+            Some(*else_)
+        }
+        NodeKind::Binary { x, .. } | NodeKind::As { x, .. } if on_spine(ast, *x) => Some(*x),
+        _ => None,
+    }
+}
+
+/// Whether the closure of a node loops over a chain that opens no level: a
+/// conditional whose `else` is a conditional, or a spine of three nodes or
+/// more. Two nodes of a spine keep a closure each, the upper calling the
+/// lower: one frame more, and the commonest spine (`x * 2 + 1`) makes no
+/// call it did not make before.
+fn loops(ast: &Ast, n: NodeId) -> bool {
+    match ast.kind(n) {
+        NodeKind::Cond { .. } => link_below(ast, n).is_some(),
+        _ => link_below(ast, n).is_some_and(|x| link_below(ast, x).is_some()),
+    }
 }
 
 /// The closure of a child: its own, or the walk.
@@ -253,80 +306,14 @@ fn node(
                 r.unary(op, v, span)
             })
         }
-        NodeKind::Binary { op, x, y } => {
-            let (x_id, y_id) = (*x, *y);
-            let (x, y) = (child(code, *x), child(code, *y));
-            match *op {
-                BinaryOp::And => mk(move |r| {
-                    let v = x(r)?;
-                    if v.truthy() {
-                        release(v);
-                        y(r)
-                    } else {
-                        Ok(v)
-                    }
-                }),
-                BinaryOp::Or => mk(move |r| {
-                    let v = x(r)?;
-                    if v.truthy() {
-                        Ok(v)
-                    } else {
-                        release(v);
-                        y(r)
-                    }
-                }),
-                BinaryOp::Coalesce => mk(move |r| {
-                    let v = x(r)?;
-                    if v.is_null() {
-                        std::mem::forget(v);
-                        y(r)
-                    } else {
-                        Ok(v)
-                    }
-                }),
-                // `x in [a, b, ...]`: the list's elements are tested where
-                // they are, and the list itself is never built. Its charge
-                // stands where the literal makes it.
-                // Every item a scalar written in place: evaluating them
-                // charges nothing and cannot fail, so each is tested where it
-                // is written.
-                op @ (BinaryOp::In | BinaryOp::NotIn)
-                    if literal_list(ast, y_id)
-                        .is_some_and(|items| items.iter().all(|i| scalar(ast, *i).is_some())) =>
-                {
-                    let items: Box<[Scalar]> = literal_list(ast, y_id)
-                        .unwrap_or_default()
-                        .iter()
-                        .filter_map(|&i| scalar(ast, i))
-                        .collect();
-                    let units = 1 + items.len() as u64;
-                    mk(move |r| {
-                        let v = x(r)?;
-                        let found = r.in_scalars(&v, &items, units);
-                        release(v);
-                        Ok(Value(ValueInner::Bool(found? == (op == BinaryOp::In))))
-                    })
-                }
-                op @ (BinaryOp::In | BinaryOp::NotIn) if literal_list(ast, y_id).is_some() => {
-                    let items: Box<[Code]> = literal_list(ast, y_id)
-                        .unwrap_or_default()
-                        .iter()
-                        .map(|&i| child(code, i))
-                        .collect();
-                    mk(move |r| {
-                        let v = x(r)?;
-                        let found = r.in_literal(&v, &items, span);
-                        release(v);
-                        let found = found?;
-                        Ok(Value(ValueInner::Bool(found == (op == BinaryOp::In))))
-                    })
-                }
-                op => operator(ast, res, place, code, op, x_id, y_id, span),
-            }
+        // A spine of three nodes or more: its left operands in a loop.
+        NodeKind::Binary { .. } | NodeKind::As { .. } if loops(ast, id) => {
+            spine(ast, res, place, code, id)
         }
+        NodeKind::Binary { op, x, y } => binary(ast, res, place, code, *op, *x, *y, span),
         NodeKind::Cond {
             test, then, else_, ..
-        } => {
+        } if !loops(ast, id) => {
             let (t, a, b) = (child(code, *test), child(code, *then), child(code, *else_));
             mk(move |r| {
                 let v = t(r)?;
@@ -337,6 +324,31 @@ fn node(
                 } else {
                     b(r)
                 }
+            })
+        }
+        // A conditional and the conditionals of its `else` chain, in a loop.
+        NodeKind::Cond { .. } => {
+            let mut arms = Vec::new();
+            let mut n = id;
+            while let NodeKind::Cond {
+                test, then, else_, ..
+            } = ast.kind(n)
+            {
+                arms.push((child(code, *test), child(code, *then)));
+                n = *else_;
+            }
+            let arms: Box<[(Code, Code)]> = arms.into();
+            let last = child(code, n);
+            mk(move |r| {
+                for (t, a) in arms.iter() {
+                    let v = t(r)?;
+                    let truthy = v.truthy();
+                    release(v);
+                    if truthy {
+                        return a(r);
+                    }
+                }
+                last(r)
             })
         }
         NodeKind::Member { .. } if matches!(res[id.index()], Res::Constant(_)) => {
@@ -547,6 +559,91 @@ fn node(
     })
 }
 
+/// The closure of an operator that reaches its left operand by that
+/// operand's closure: every operator but those of a spine that loops
+/// (`loops`), and the one at the bottom of such a spine.
+#[allow(clippy::too_many_arguments)]
+fn binary(
+    ast: &Ast,
+    res: &[Res],
+    place: &[Place],
+    code: &[Option<Code>],
+    op: BinaryOp,
+    x: NodeId,
+    y: NodeId,
+    span: Range,
+) -> Code {
+    let (x_id, y_id) = (x, y);
+    let (x, y) = (child(code, x), child(code, y));
+    match op {
+        BinaryOp::And => mk(move |r| {
+            let v = x(r)?;
+            if v.truthy() {
+                release(v);
+                y(r)
+            } else {
+                Ok(v)
+            }
+        }),
+        BinaryOp::Or => mk(move |r| {
+            let v = x(r)?;
+            if v.truthy() {
+                Ok(v)
+            } else {
+                release(v);
+                y(r)
+            }
+        }),
+        BinaryOp::Coalesce => mk(move |r| {
+            let v = x(r)?;
+            if v.is_null() {
+                std::mem::forget(v);
+                y(r)
+            } else {
+                Ok(v)
+            }
+        }),
+        // `x in [a, b, ...]`: the list's elements are tested where
+        // they are, and the list itself is never built. Its charge
+        // stands where the literal makes it.
+        // Every item a scalar written in place: evaluating them
+        // charges nothing and cannot fail, so each is tested where it
+        // is written.
+        op @ (BinaryOp::In | BinaryOp::NotIn)
+            if literal_list(ast, y_id)
+                .is_some_and(|items| items.iter().all(|i| scalar(ast, *i).is_some())) =>
+        {
+            let items: Box<[Scalar]> = literal_list(ast, y_id)
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|&i| scalar(ast, i))
+                .collect();
+            let units = 1 + items.len() as u64;
+            mk(move |r| {
+                let v = x(r)?;
+                let found = r.in_scalars(&v, &items, units);
+                release(v);
+                Ok(Value(ValueInner::Bool(found? == (op == BinaryOp::In))))
+            })
+        }
+        op @ (BinaryOp::In | BinaryOp::NotIn) if literal_list(ast, y_id).is_some() => {
+            let items: Box<[Code]> = literal_list(ast, y_id)
+                .unwrap_or_default()
+                .iter()
+                .map(|&i| child(code, i))
+                .collect();
+            mk(move |r| {
+                let v = x(r)?;
+                let found = r.in_literal(&v, &items, span);
+                release(v);
+                let found = found?;
+                Ok(Value(ValueInner::Bool(found == (op == BinaryOp::In))))
+            })
+        }
+        op => operator(ast, res, place, code, op, x_id, y_id, span),
+    }
+}
+
 /// An operand of an operator, as its closure reaches it: a number written
 /// in place, a slot, or another closure.
 enum Operand {
@@ -563,6 +660,28 @@ fn operand(ast: &Ast, res: &[Res], place: &[Place], code: &[Option<Code>], n: No
     }
 }
 
+/// The operators with a case for two numbers, each with that case, given to
+/// the macro `$on`; `$other` for every other operator.
+macro_rules! numeric_ops {
+    ($op:expr, $on:ident, $other:expr) => {{
+        use crate::number;
+        match $op {
+            BinaryOp::Add => $on!(|p, q| number::add(p, q).ok().map(|x| Value(ValueInner::Num(x)))),
+            BinaryOp::Sub => $on!(|p, q| number::sub(p, q).ok().map(|x| Value(ValueInner::Num(x)))),
+            BinaryOp::Mul => $on!(|p, q| number::mul(p, q).ok().map(|x| Value(ValueInner::Num(x)))),
+            BinaryOp::Div => $on!(|p, q| number::div(p, q).ok().map(|x| Value(ValueInner::Num(x)))),
+            BinaryOp::Rem => $on!(|p, q| number::rem(p, q).ok().map(|x| Value(ValueInner::Num(x)))),
+            BinaryOp::Lt => $on!(|p, q| Some(Value(ValueInner::Bool(p < q)))),
+            BinaryOp::Le => $on!(|p, q| Some(Value(ValueInner::Bool(p <= q)))),
+            BinaryOp::Gt => $on!(|p, q| Some(Value(ValueInner::Bool(p > q)))),
+            BinaryOp::Ge => $on!(|p, q| Some(Value(ValueInner::Bool(p >= q)))),
+            BinaryOp::Eq => $on!(|p, q| Some(Value(ValueInner::Bool(p == q)))),
+            BinaryOp::Ne => $on!(|p, q| Some(Value(ValueInner::Bool(p != q)))),
+            _ => $other,
+        }
+    }};
+}
+
 /// An operator that is not `&&`, `||` or `??`: a closure for each operator
 /// and each form of its operands, with the case of two numbers in place.
 /// Every other case goes to `Run::operate`, as before.
@@ -577,37 +696,17 @@ fn operator(
     y: NodeId,
     span: Range,
 ) -> Code {
-    use crate::number;
     let (a, b) = (
         operand(ast, res, place, code, x),
         operand(ast, res, place, code, y),
     );
     // `==` and `!=` against a string written in place.
     if let (BinaryOp::Eq | BinaryOp::Ne, NodeKind::String { value, .. }) = (op, ast.kind(y)) {
-        let lit: Box<str> = value.as_str().into();
+        let lit = Lit::new(op, value.as_str());
         let x = child(code, x);
-        let eq = op == BinaryOp::Eq;
-        // A common prefix of fewer than 64 code points has size 0.
-        let short = lit.len() < 64;
         return mk(move |r| {
             let v = x(r)?;
-            if let Value(ValueInner::Str(s)) = &v {
-                let s = s.as_str();
-                let sz = if short {
-                    0
-                } else {
-                    crate::value::lcp_size(s, &lit)
-                };
-                let charged = r.charge(1 + sz);
-                let equal = crate::value::str_eq(s, &lit);
-                release(v);
-                charged?;
-                return Ok(Value(ValueInner::Bool(equal == eq)));
-            }
-            let NodeKind::String { value, .. } = r.ast.kind(y) else {
-                return Err(r.internal(span));
-            };
-            r.operate(op, v, Value(ValueInner::Str(Str::Lent(value))), span)
+            lit.test(r, op, v, y, span)
         });
     }
     macro_rules! num {
@@ -615,26 +714,292 @@ fn operator(
             numeric(op, a, b, span, $f)
         };
     }
+    numeric_ops!(op, num, {
+        let (x, y) = (child(code, x), child(code, y));
+        mk(move |r| {
+            let v = x(r)?;
+            let w = y(r)?;
+            r.operate(op, v, w, span)
+        })
+    })
+}
+
+/// `==` or `!=` against a string written in place.
+struct Lit {
+    text: Box<str>,
+    eq: bool,
+    /// A common prefix of fewer than 64 code points has size 0.
+    short: bool,
+}
+
+impl Lit {
+    fn new(op: BinaryOp, text: &str) -> Lit {
+        Lit {
+            text: text.into(),
+            eq: op == BinaryOp::Eq,
+            short: text.len() < 64,
+        }
+    }
+
+    /// The comparison with the left operand `v`; `y` is the literal's node.
+    #[inline(always)]
+    fn test<'h>(
+        &self,
+        r: &mut Run<'h>,
+        op: BinaryOp,
+        v: Value<'h>,
+        y: NodeId,
+        span: Range,
+    ) -> R<'h, Value<'h>> {
+        if let Value(ValueInner::Str(s)) = &v {
+            let s = s.as_str();
+            let sz = if self.short {
+                0
+            } else {
+                crate::value::lcp_size(s, &self.text)
+            };
+            let charged = r.charge(1 + sz);
+            let equal = crate::value::str_eq(s, &self.text);
+            release(v);
+            charged?;
+            return Ok(Value(ValueInner::Bool(equal == self.eq)));
+        }
+        let NodeKind::String { value, .. } = r.ast.kind(y) else {
+            return Err(r.internal(span));
+        };
+        r.operate(op, v, Value(ValueInner::Str(Str::Lent(value))), span)
+    }
+}
+
+/// What one node of a spine below its top does with the value of its left
+/// operand.
+type Link =
+    Arc<dyn for<'h> Fn(&mut Run<'h>, Value<'h>) -> R<'h, Value<'h>> + Send + Sync + 'static>;
+
+/// What `link` makes of the work of one node of a spine, given as a closure
+/// of the node's left value: a [`Link`], or the closure of the whole spine
+/// with the work of its top node in place.
+trait Wrap {
+    type Out;
+    fn wrap<F>(self, f: F) -> Self::Out
+    where
+        F: for<'h> Fn(&mut Run<'h>, Value<'h>) -> R<'h, Value<'h>> + Send + Sync + 'static;
+}
+
+/// A node of a spine below its top.
+struct ToLink;
+
+impl Wrap for ToLink {
+    type Out = Link;
+    fn wrap<F>(self, f: F) -> Link
+    where
+        F: for<'h> Fn(&mut Run<'h>, Value<'h>) -> R<'h, Value<'h>> + Send + Sync + 'static,
+    {
+        Arc::new(f)
+    }
+}
+
+/// The top of a spine: its closure evaluates the left value in a loop
+/// ([`Left`]), then does the top node's work in place. So a spine of `k`
+/// nodes calls `k - 1` links, as `k` nested closures made `k - 1` calls.
+struct ToTop(Left);
+
+impl Wrap for ToTop {
+    type Out = Code;
+    fn wrap<F>(self, f: F) -> Code
+    where
+        F: for<'h> Fn(&mut Run<'h>, Value<'h>) -> R<'h, Value<'h>> + Send + Sync + 'static,
+    {
+        let left = self.0;
+        mk(move |r| {
+            let v = left.eval(r)?;
+            f(r, v)
+        })
+    }
+}
+
+/// The left value of a spine's top node: the operand at the bottom, then
+/// each node below the top, from the bottom up.
+struct Left {
+    start: Operand,
+    links: Box<[Link]>,
+}
+
+impl Left {
+    #[inline(always)]
+    fn eval<'h>(&self, r: &mut Run<'h>) -> R<'h, Value<'h>> {
+        let mut v = match &self.start {
+            Operand::Num(c) => Value(ValueInner::Num(*c)),
+            Operand::Slot(s) => r.slots[r.at(*s)].dup(),
+            Operand::Code(x) => x(r)?,
+        };
+        for l in self.links.iter() {
+            v = l(r, v)?;
+        }
+        Ok(v)
+    }
+}
+
+/// The closure of a spine: the operators, `as` and `is` from `top` down
+/// through their left operands, which open no level (`01-language.md` 13.1,
+/// F4 2.8). It evaluates the operand at the bottom, then each node from the
+/// bottom up, as `Run::spine` does, in a loop.
+fn spine(ast: &Ast, res: &[Res], place: &[Place], code: &[Option<Code>], top: NodeId) -> Code {
+    let mut nodes = Vec::new();
+    let mut n = top;
+    while let NodeKind::Binary { x, .. } | NodeKind::As { x, .. } = ast.kind(n) {
+        nodes.push(n);
+        n = *x;
+    }
+    // An operator at the bottom keeps the closure it would have alone, with
+    // its operands in place; an `as` or an `is` there is a link.
+    let (start, middle) = match nodes.last().map(|&b| (b, ast.kind(b))) {
+        Some((b, NodeKind::Binary { op, x, y })) => (
+            Operand::Code(binary(ast, res, place, code, *op, *x, *y, ast.span(b))),
+            &nodes[1..nodes.len() - 1],
+        ),
+        _ => (operand(ast, res, place, code, n), &nodes[1..]),
+    };
+    let links: Box<[Link]> = middle
+        .iter()
+        .rev()
+        .map(|&b| link(ast, res, place, code, b, ToLink))
+        .collect();
+    link(ast, res, place, code, top, ToTop(Left { start, links }))
+}
+
+/// The work of one node of a spine on its left value, as the closure of
+/// that node does it after its left operand.
+fn link<W: Wrap>(
+    ast: &Ast,
+    res: &[Res],
+    place: &[Place],
+    code: &[Option<Code>],
+    b: NodeId,
+    w: W,
+) -> W::Out {
+    let span = ast.span(b);
+    let (op, y_id) = match ast.kind(b) {
+        NodeKind::Binary { op, y, .. } => (*op, *y),
+        NodeKind::As { form, .. } => {
+            let form = *form;
+            return w.wrap(move |r, v| r.as_step(b, form, v));
+        }
+        _ => return w.wrap(move |r, _| Err(r.internal(span))),
+    };
     match op {
-        BinaryOp::Add => num!(|p, q| number::add(p, q).ok().map(|x| Value(ValueInner::Num(x)))),
-        BinaryOp::Sub => num!(|p, q| number::sub(p, q).ok().map(|x| Value(ValueInner::Num(x)))),
-        BinaryOp::Mul => num!(|p, q| number::mul(p, q).ok().map(|x| Value(ValueInner::Num(x)))),
-        BinaryOp::Div => num!(|p, q| number::div(p, q).ok().map(|x| Value(ValueInner::Num(x)))),
-        BinaryOp::Rem => num!(|p, q| number::rem(p, q).ok().map(|x| Value(ValueInner::Num(x)))),
-        BinaryOp::Lt => num!(|p, q| Some(Value(ValueInner::Bool(p < q)))),
-        BinaryOp::Le => num!(|p, q| Some(Value(ValueInner::Bool(p <= q)))),
-        BinaryOp::Gt => num!(|p, q| Some(Value(ValueInner::Bool(p > q)))),
-        BinaryOp::Ge => num!(|p, q| Some(Value(ValueInner::Bool(p >= q)))),
-        BinaryOp::Eq => num!(|p, q| Some(Value(ValueInner::Bool(p == q)))),
-        BinaryOp::Ne => num!(|p, q| Some(Value(ValueInner::Bool(p != q)))),
-        _ => {
-            let (x, y) = (child(code, x), child(code, y));
-            mk(move |r| {
-                let v = x(r)?;
-                let w = y(r)?;
-                r.operate(op, v, w, span)
+        BinaryOp::And => {
+            let y = child(code, y_id);
+            w.wrap(move |r, v| {
+                if v.truthy() {
+                    release(v);
+                    y(r)
+                } else {
+                    Ok(v)
+                }
             })
         }
+        BinaryOp::Or => {
+            let y = child(code, y_id);
+            w.wrap(move |r, v| {
+                if v.truthy() {
+                    Ok(v)
+                } else {
+                    release(v);
+                    y(r)
+                }
+            })
+        }
+        BinaryOp::Coalesce => {
+            let y = child(code, y_id);
+            w.wrap(move |r, v| {
+                if v.is_null() {
+                    std::mem::forget(v);
+                    y(r)
+                } else {
+                    Ok(v)
+                }
+            })
+        }
+        // As the closures of `x in [a, b, ...]` in `node`.
+        op @ (BinaryOp::In | BinaryOp::NotIn)
+            if literal_list(ast, y_id)
+                .is_some_and(|items| items.iter().all(|i| scalar(ast, *i).is_some())) =>
+        {
+            let items: Box<[Scalar]> = literal_list(ast, y_id)
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|&i| scalar(ast, i))
+                .collect();
+            let units = 1 + items.len() as u64;
+            w.wrap(move |r, v| {
+                let found = r.in_scalars(&v, &items, units);
+                release(v);
+                Ok(Value(ValueInner::Bool(found? == (op == BinaryOp::In))))
+            })
+        }
+        op @ (BinaryOp::In | BinaryOp::NotIn) if literal_list(ast, y_id).is_some() => {
+            let items: Box<[Code]> = literal_list(ast, y_id)
+                .unwrap_or_default()
+                .iter()
+                .map(|&i| child(code, i))
+                .collect();
+            w.wrap(move |r, v| {
+                let found = r.in_literal(&v, &items, span);
+                release(v);
+                let found = found?;
+                Ok(Value(ValueInner::Bool(found == (op == BinaryOp::In))))
+            })
+        }
+        op => {
+            if let (BinaryOp::Eq | BinaryOp::Ne, NodeKind::String { value, .. }) =
+                (op, ast.kind(y_id))
+            {
+                let lit = Lit::new(op, value.as_str());
+                return w.wrap(move |r, v| lit.test(r, op, v, y_id, span));
+            }
+            let b = operand(ast, res, place, code, y_id);
+            macro_rules! num {
+                ($f:expr) => {
+                    numeric_link(op, b, span, $f, w)
+                };
+            }
+            numeric_ops!(op, num, {
+                let y = into_code(b);
+                w.wrap(move |r, v| {
+                    let w = y(r)?;
+                    r.operate(op, v, w, span)
+                })
+            })
+        }
+    }
+}
+
+/// The work of a numeric operator on its left value, as `numeric` does it.
+fn numeric_link<W: Wrap, F>(op: BinaryOp, b: Operand, span: Range, f: F, w: W) -> W::Out
+where
+    F: Fn(f64, f64) -> Option<Value<'static>> + Copy + Send + Sync + 'static,
+{
+    macro_rules! body {
+        ($r:ident, $w:expr) => {
+            w.wrap(move |$r, v| {
+                let w = $w;
+                if let (Value(ValueInner::Num(p)), Value(ValueInner::Num(q))) = (&v, &w) {
+                    if let Some(z) = f(*p, *q) {
+                        std::mem::forget(v);
+                        std::mem::forget(w);
+                        $r.charge(1)?;
+                        return Ok(z);
+                    }
+                }
+                $r.operate(op, v, w, span)
+            })
+        };
+    }
+    match b {
+        Operand::Num(c) => body!(r, Value(ValueInner::Num(c))),
+        Operand::Slot(t) => body!(r, r.slots[r.at(t)].dup()),
+        Operand::Code(y) => body!(r, y(r)?),
     }
 }
 

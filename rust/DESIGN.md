@@ -299,10 +299,16 @@ closure first and walks the node when it has none. The walk stays the
 definition of every form, and every failure is built by the walk's own
 functions.
 
-- **Stack.** A closure recurses where the walk loops (an operator chain, a
-  chain's steps, an `else` chain), so a node gets a closure only when its
-  subtree is at most 48 levels deep. Above that, the walk runs the node as
-  before.
+- **Stack.** What opens no level costs no stack in a closure either, as in
+  the walk (`01-language.md` 13.1): the closure of a chain's steps, of an
+  `else` chain and of a spine of three or more operators, `as` and `is`
+  runs them in a loop, and a node such a loop passes through has no
+  closure of its own. The top node of a spine does its work in the loop's
+  closure, and an operator at the bottom keeps its own closure, so a spine
+  makes as many calls as nested closures made. A spine of two operators
+  keeps a closure each, the upper calling the lower. Every other child is
+  a call, so a node gets a closure only when its subtree is at most 48
+  levels deep. Above that, the walk runs the node as before.
 - **Lambdas.** For a lambda whose parameters are all plain names,
   `Program::params` holds the index of each one's slot in the lambda's
   frame, so a call binds them without the walk of patterns. Arguments are
@@ -337,32 +343,54 @@ and macOS usually has 8 MiB.
 
 | Depth limit | Optimized | Unoptimized |
 | --- | --- | --- |
-| 200, the default | 1 MiB (2.5 times the need) | 2 MiB (1.9 times) |
-| 400, the largest | 2 MiB (2.8 times) | 4 MiB (2.1 times) |
+| 200, the default | 1 MiB (1.9 times the need) | 2 MiB (1.7 times) |
+| 400, the largest | 2 MiB (1.9 times) | 4 MiB (1.9 times) |
 
 **Measured.** rustc 1.100.0 (the pinned toolchain), aarch64 macOS; optimized
 is the release profile and unoptimized the dev profile. The least stack, to
 4 KiB, of a thread on which the work succeeds; the program is compiled before
-the thread starts. The worst form is a chain of lambdas that each take a
-pattern parameter (`({v}) => ...`) and call the next through `mapValues`, the
-last nesting 98 map literals (`{a: ...}.a`). `sortBy` and `some` cost 0 to 4%
-less; `filter` and `reduce`, 4 to 17% less (measured before F17 step E1).
+the thread starts. There are two worst forms, one for each build:
+
+- **Optimized: a chain under a test.** A typed lambda that calls itself at
+  the start of a chain of 60 steps, below two operators and the test of a
+  conditional: `n <= 0 ? "" : d(n - 1).trim()...trim() + "" == "" ? "" :
+  "x"`. None of it opens a level, so each call adds 1 to the depth count,
+  and each part is too deep for closures, so the walk runs the conditional,
+  the operators and the chain, each with a frame of its own, at every call.
+- **Unoptimized: lambdas through `mapValues`.** A chain of lambdas that each
+  take a pattern parameter (`({v}) => ...`) and call the next through
+  `mapValues`, the last nesting 98 map literals (`{a: ...}.a`). `sortBy` and
+  `some` cost 0 to 4% less; `filter` and `reduce`, 4 to 17% less (measured
+  before F17 step E1).
 
 | Work | Optimized | Unoptimized |
 | --- | --- | --- |
 | Parse at the nesting limit (`{a: {a: ...}}`, 100 levels) | 83 KiB | 611 KiB |
-| Run the worst form at depth limit 200 | 404 KiB | 1,092 KiB |
-| Run the worst form at depth limit 400 | 724 KiB | 1,940 KiB |
+| The chain under a test at depth limits 200 and 400 | 548, 1,092 KiB | 948, 1,908 KiB |
+| The lambdas through `mapValues` at depth limits 200 and 400 | 404, 708 KiB | 1,204, 2,164 KiB |
+| What else opens no level between a self-recursive lambda's body and its call, at depth limit 200: 48 conditionals; 45 operators; 25 pairs of `as` and `in` in a test | 292, 324, 436 KiB | 484, 708, 724 KiB |
+| The same at depth limit 400 | 612, 660, 884 KiB | 980, 1,428, 1,444 KiB |
 | Self-recursion (F17 11.6) at depth limit 200: by name, through `map`, through `flatMap` | 180, 244, 260 KiB | 372, 676, 756 KiB |
 | The same at depth limit 400 | 372, 500, 532 KiB | 756, 1,364, 1,524 KiB |
 | Function parameters (F17 13.4 item 6) at depth limit 200: a recursion through a call of a function parameter; a chain of lambdas given on | 180, 180 KiB | 500, 500 KiB |
 | The same at depth limit 400 | 356, 356 KiB | 1,012, 1,012 KiB |
 
-Frames for each call (F17 11.5) raised the worst form from 387 and 691 KiB
-optimized, 1,043 and 1,859 KiB unoptimized, by 4% to 5%: a call by name
-keeps its frame's place while its body runs. The frame helpers are inlined
-only when `debug_assertions` is off, and the drop of a frame's slots is out
-of line, for the reason the last item below gives.
+The rows of the chain under a test, of the lambdas through `mapValues` and of
+what else opens no level were measured at 3.0.0-rc.2, with the closures of
+The compiled form looping. Before, a closure recursed through an `else`
+chain and a spine, one frame for each link at every call, and the depth
+count does not see those links: 48 conditionals needed 1,364 and 2,740 KiB
+optimized, and 25 pairs of `as` and `in` 3,060 and 6,164 KiB, far past the
+figures above. The lambdas through `mapValues` measured 388, 676, 1,204 and
+2,164 KiB on that code too; the 1,092 and 1,940 KiB once stated for them
+unoptimized were measured earlier, and the stack of one frame moves by a
+few words from one build to the next.
+
+Frames for each call (F17 11.5) raised the lambdas through `mapValues` from
+387 and 691 KiB optimized, 1,043 and 1,859 KiB unoptimized, by 4% to 5%: a
+call by name keeps its frame's place while its body runs. The frame helpers
+are inlined only when `debug_assertions` is off, and the drop of a frame's
+slots is out of line, for the reason the last item below gives.
 
 The cost of one unit: the stack of a chain at the limit divided by the limit,
 optimized at depth 400 and unoptimized at depth 200, so it carries a share of
@@ -371,6 +399,7 @@ next, read with lldb.
 
 | Unit | Optimized | Unoptimized |
 | --- | --- | --- |
+| A call by name at the start of the chain under a test | 2.7 KB | 4.7 KB |
 | A call through `mapValues` of a lambda with a pattern parameter | 1.5 KB | 4.2 KB |
 | A call through `sortBy` or `some` of a lambda with a pattern parameter | 1.5 KB | 4.0 KB |
 | A call through `flatMap` of a lambda by name | 1.3 KB | 3.4 KB |
@@ -423,11 +452,13 @@ the limit and one link past; and the three forms of self-recursion of F17
 `flatMap`, each call adding 1, to the limit and one call past; and the two
 forms of F17 13.4 item 6 (`03-host.md` 3.9.1), a recursion through a call of
 a function parameter at every level and a chain of lambdas given at function
-parameters, each with N the largest within the limit and one more. It runs
-each
-limit on a thread of two thirds of the stated figure, so the figure has a
-margin of 1.5. CI runs it unoptimized and optimized. Unoptimized at depth 200, the test passes on 13/16 of that thread
-and overflows on 12/16 (aarch64 and x86_64 macOS).
+parameters, each with N the largest within the limit and one more; and the
+forms of what opens no level above, each with a lambda that calls itself to
+the limit and one call past. It runs each limit on a thread of two thirds of
+the stated figure, so the figure has a margin of 1.5. CI runs it unoptimized
+and optimized. Measured at 3.0.0-rc.2 (aarch64 macOS), the test passes on a
+thread of 10/16 of the stated figure unoptimized and overflows on 9/16;
+optimized, it passes on 8/16 and overflows on 7/16.
 
 ## Known departures from the work bound
 
