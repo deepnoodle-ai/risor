@@ -5880,5 +5880,162 @@
   "expect": {
    "type": "{tag: \"a\", x: S1, y: Pa, z: Pa} | {tag: \"b\", x: any} | {tag: \"c\", x: T1, y: Qa, z: Qa} | null"
   }
+ },
+ {
+  "name": "facts: match on a field whose hit passes the bound keeps the subject in later arms even when all fits",
+  "types": [
+   {"name": "S1", "type": "{a: S2, b: S2}"},
+   {"name": "S2", "type": "{a: S3, b: S3}"},
+   {"name": "S3", "type": "{a: S4, b: S4}"},
+   {"name": "S4", "type": "{a: S5, b: S5}"},
+   {"name": "S5", "type": "{a: S6, b: S6}"},
+   {"name": "S6", "type": "{a: S7, b: S7}"},
+   {"name": "S7", "type": "{a: S8, b: S8}"},
+   {"name": "S8", "type": "{a: S9, b: S9}"},
+   {"name": "S9", "type": "{a: S10, b: S10}"},
+   {"name": "S10", "type": "{a: S11, b: S11}"},
+   {"name": "S11", "type": "{a: S12, b: S12}"},
+   {"name": "S12", "type": "{a: S1, b: S1}"},
+   {"name": "T1", "type": "{a: T2, b: T2}"},
+   {"name": "T2", "type": "{a: T3, b: T3}"},
+   {"name": "T3", "type": "{a: T4, b: T4}"},
+   {"name": "T4", "type": "{a: T5, b: T5}"},
+   {"name": "T5", "type": "{a: T6, b: T6}"},
+   {"name": "T6", "type": "{a: T7, b: T7}"},
+   {"name": "T7", "type": "{a: T8, b: T8}"},
+   {"name": "T8", "type": "{a: T9, b: T9}"},
+   {"name": "T9", "type": "{a: T10, b: T10}"},
+   {"name": "T10", "type": "{a: T11, b: T11}"},
+   {"name": "T11", "type": "{a: T12, b: T12}"},
+   {"name": "T12", "type": "{a: T1, b: T1}"},
+   {"name": "Pa", "type": "{p: Pa}"},
+   {"name": "Qa", "type": "{p: Qa}"}
+  ],
+  "env": "{v: {tag: \"a\", sub: \"s\", x: S1, y: Pa, z: Pa} | {tag: \"b\", sub: \"t\"} | {tag: \"c\", sub: \"s\" | \"u\", x: T1, y: Qa, z: Qa}}",
+  "source": "match v.sub { \"s\" => false, _ => v.tag == \"a\" }",
+  "expect": {
+   "type": "bool",
+   "sites": []
+  }
+ },
+ {
+  "name": "closed schema with a recursive $ref inside a tagged union closes the ref before unfolding",
+  "schemas": {
+   "v": {
+    "schema": {
+     "$defs": {
+      "Node": {
+       "type": "object",
+       "properties": {
+        "val": {"type": "integer"},
+        "next": {"$ref": "#/$defs/Node"}
+       },
+       "required": ["val"]
+      }
+     },
+     "oneOf": [
+      {
+       "type": "object",
+       "properties": {
+        "tag": {"const": "a"},
+        "x": {"$ref": "#/$defs/Node"}
+       },
+       "required": ["tag", "x"]
+      },
+      {
+       "type": "object",
+       "properties": {
+        "tag": {"const": "b"},
+        "x": {"type": "string"}
+       },
+       "required": ["tag", "x"]
+      }
+     ]
+    },
+    "options": ["closed"]
+   }
+  },
+  "source": "v.tag == \"a\" ? v.x.undeclared : \"\"",
+  "expect": {
+   "phase": "check",
+   "diagnostics": [
+    {
+     "code": "no-field",
+     "span": [1, 20, 1, 30]
+    }
+   ]
+  }
+ },
+ {
+  "name": "closed named schema with a recursive $ref inside a tagged union rejects extra keys at run time",
+  "types": [
+   {
+    "name": "Val",
+    "schema": {
+     "$defs": {
+      "Node": {
+       "type": "object",
+       "properties": {
+        "val": {"type": "integer"},
+        "next": {"$ref": "#/$defs/Node"}
+       },
+       "required": ["val"]
+      }
+     },
+     "oneOf": [
+      {
+       "type": "object",
+       "properties": {
+        "tag": {"const": "a"},
+        "x": {"$ref": "#/$defs/Node"}
+       },
+       "required": ["tag", "x"]
+      },
+      {
+       "type": "object",
+       "properties": {
+        "tag": {"const": "b"},
+        "x": {"type": "string"}
+       },
+       "required": ["tag", "x"]
+      }
+     ]
+    },
+    "options": ["closed"]
+   }
+  ],
+  "env": "{v: any}",
+  "vars": {
+   "v": {"tag": "a", "x": {"val": 1, "undeclared": 999}}
+  },
+  "source": "v is Val",
+  "expect": {
+   "type": "bool",
+   "sites": [],
+   "value": false
+  }
+ },
+ {
+  "name": "union variants 2: a recursive type line unfolding a host recursive union is checked against the lower limit",
+  "types": [
+   {
+    "name": "HostRec",
+    "type": "{k: \"a\", next?: HostRec} | {k: \"b\"} | {k: \"c\"}"
+   }
+  ],
+  "limits": {
+   "variants": 2
+  },
+  "source": "type Top = HostRec | Top[]; 1",
+  "expect": {
+   "phase": "check",
+   "diagnostics": [
+    {
+     "code": "check-limit",
+     "span": [1, 12, 1, 27],
+     "message": "the union here has more than 2 variants"
+    }
+   ]
+  }
  }
 ]

@@ -344,8 +344,9 @@ The **record of** a type whose map alternative is a union is flat(U)
 3. A method call (13.3). A union has the map methods. The receiver is fitted to
    its `Recv` by 4.2 and bound by the rows below.
 4. bind (13.4). "A has a record" holds when A's map alternative is a union, and
-   A's record is flat(A). When P's map alternative is a union, the row "P is
-   another record" is applied to each variant of P in turn, against A's record.
+   A's record is flat(A). A parameter type of a host signature may not place a
+   `Var` inside a tagged union (`05-types.md` 19.2, 19.5; `15-build-rulings.md`
+   R434).
 
 ### 4.4 Truthy and Falsy
 
@@ -509,10 +510,14 @@ The facts of 5.2 and 5.3 are of F4's two kinds, so `!`, `&&`, `||`, `? :` and an
 `if` chain combine them by `05-types.md` 10.5 and F4 6.4. One rule changes:
 
 1. **F4 6.4 item 4 reads Unite for Join.** In T(d || e), one conforms fact about
-   a path p on each side, {p: A} and {p: B}, give the one fact {p: Unite(A, B)}.
-   So `s.kind == "circle" || s.kind == "rect"` with three variants gives `s` the
-   union of the first two, and `v is Circle || v is Rect` gives `v` the union of
-   the two records. Without a tag, Unite is the Join, as before.
+   a path p on each side, {p: A} and {p: B}, give the one fact {p: Unite(A, B)},
+   provided both facts agree on whether they came from a test of a field (5.2,
+   5.3). When one came from a field test and the other did not, there is no
+   conforms fact about p (`15-build-rulings.md` R435); when both agree, the
+   combined fact keeps that origin. So `s.kind == "circle" || s.kind == "rect"`
+   with three variants gives `s` the union of the first two, and `v is Circle
+   || v is Rect` gives `v` the union of the two records. Without a tag, Unite
+   is the Join, as before.
 2. **The failing side** of `d || e` is F(d) ∪ F(e), applied in order, as before:
    each does-not-conform fact removes its variants in turn.
 3. A test checked under earlier facts computes its M under them: in `d && e` and
@@ -753,7 +758,10 @@ These rules replace F1 3.9 and its row of F1 3.11.
    each key that variant does not list, when Close made that variant exact
    (`closed`), and has filled each key that variant marks as filled and the
    object lacked (`absent-is-null`, `defaults-applied`, F1 4.4). The tag itself
-   is never filled (8.1 item 6).
+   is never filled (8.1 item 6). When a union is flattened (`flat(U)`, 2.3),
+   fills are dropped: a field filled in only one variant is optional in the flat
+   record, including when the union is flattened into an outer untagged `anyOf`
+   (F1 4.4 item 3; `15-build-rulings.md` R433).
 
 ### 8.3 Pick, and the meet of a record with a union
 
