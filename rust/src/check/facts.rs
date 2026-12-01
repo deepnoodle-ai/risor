@@ -40,6 +40,10 @@ struct Node {
     facts: Vec<usize>,
     /// The places of those that are facts of `is` (F4 6.4), in order.
     typed: Vec<usize>,
+    /// The places of those that are facts of a test of a field (F5 5.2
+    /// item 3), in order: whether one is in force is a look at the first,
+    /// not a scan of every fact about the path (review of #766).
+    fields: Vec<usize>,
     /// The number of non-null facts about this path or a path below it.
     below: usize,
 }
@@ -62,6 +66,11 @@ fn fact_hash(k: &FactKind) -> u64 {
 /// Whether a fact is a fact of `is` (F4 6.4).
 fn typed(k: &FactKind) -> bool {
     matches!(k, FactKind::Is(..) | FactKind::IsNot(..))
+}
+
+/// Whether a fact is a fact of a test of a field (F5 5.2 item 3).
+fn of_field(k: &FactKind) -> bool {
+    matches!(k, FactKind::Is(_, true) | FactKind::IsNot(_, true))
 }
 
 /// A node of the trie: a path that a fact named, while the stack lives.
@@ -134,6 +143,9 @@ impl Facts {
         if typed(&p.kind) {
             self.nodes[n].typed.push(i);
         }
+        if of_field(&p.kind) {
+            self.nodes[n].fields.push(i);
+        }
         if matches!(p.kind, FactKind::NonNull) {
             self.count(n, true);
         }
@@ -163,6 +175,9 @@ impl Facts {
             self.nodes[n].facts.pop();
             if typed(&p.kind) {
                 self.nodes[n].typed.pop();
+            }
+            if of_field(&p.kind) {
+                self.nodes[n].fields.pop();
             }
             if matches!(p.kind, FactKind::NonNull) {
                 self.count(n, false);
@@ -230,6 +245,12 @@ impl Facts {
     /// order.
     pub(super) fn typed_at(&self, at: Option<At>) -> &[usize] {
         at.map_or(&[], |a| &self.nodes[a.0].typed)
+    }
+
+    /// The place of the first fact of a test of a field about exactly the
+    /// path of a node.
+    pub(super) fn first_field_at(&self, at: Option<At>) -> Option<usize> {
+        at.and_then(|a| self.nodes[a.0].fields.first().copied())
     }
 
     /// The serial of the fact at a place.

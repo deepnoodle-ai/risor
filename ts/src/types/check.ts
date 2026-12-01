@@ -1375,6 +1375,9 @@ class Checker {
     // it. Without this each entry copies the fields before it, and the work is the square of the count.
     // Merge gives a map of its own, which takes the place of `own`.
     let own: Map<string, Field> = r.fields as Map<string, Field>;
+    // The keys of `own` set since the last Merge with `any` (null: every key). Each other field is what that
+    // Merge made, `any` with its mark kept, and a Merge with `any` again leaves it as it is.
+    let fresh: string[] | null = [];
     for (const en of e.entries) {
       tick();
       if (en.kind === "Spread") {
@@ -1386,16 +1389,23 @@ class Checker {
         const u = unfold(t);
         if (isAny(u)) {
           if (!this.site("dynamic", en.value.span, en.span)) {
-            r = merge(r, ANY);
-            own = r.fields as Map<string, Field>;
+            // merge(r, any) (4.3), written into `own`: each field any, its mark kept, in its place; the rest any.
+            const ks = fresh ?? [...own.keys()];
+            ticks(ks.length);
+            for (const k of ks) own.set(k, { type: ANY, optional: own.get(k)!.optional });
+            fresh = [];
+            r = { fields: own, rest: ANY };
           }
         } else if (isNever(u)) {
           // nothing
         } else if (kindCount(u) === 1 && u.map) {
-          if (isNever(u.map.rest)) r = { fields: own, rest: mergeInto(own, r.rest, u.map) };
-          else {
+          if (isNever(u.map.rest)) {
+            r = { fields: own, rest: mergeInto(own, r.rest, u.map) };
+            if (fresh !== null) for (const k of u.map.fields.keys()) fresh.push(k);
+          } else {
             r = merge(r, u.map);
             own = r.fields as Map<string, Field>;
+            fresh = null;
           }
         } else this.kind(en.value.span, "spread-map", { type: t });
         continue;
@@ -1412,11 +1422,13 @@ class Checker {
         else if (fit === 2) this.site("dynamic", en.key.expr.span, en.span);
         r = merge(r, { fields: new Map(), rest: v });
         own = r.fields as Map<string, Field>;
+        fresh = null;
         continue;
       }
       const key = en.key.kind === "word" ? en.key.text : en.key.value;
       const v = this.synth(en.value, f);
       own.set(key, { type: v, optional: false });
+      fresh?.push(key);
     }
     return this.sizeLimit(this.depthLimit({ map: r }, e.span), e.span);
   }
@@ -2526,10 +2538,14 @@ class Checker {
       if (fl !== undefined) return { sure: !fl.optional, type: fl.type };
       return isNever(it.m.rest) ? null : { sure: false, type: it.m.rest };
     };
-    // The entries that can give a key, in order: the written entries of that key and every spread. An
-    // entry written with another key gives nothing for it, so each key is found without a scan of all.
+    // The entries that can give a key, in order. An entry written with another key gives nothing for it, nor
+    // does a spread of an exact record without the key, so each key is found without a scan of all: the
+    // written entries of the key, the spreads of exact records with a field of the key, and the spreads of
+    // open records. A spread of `any` gives `any` for every key and is never sure; it is tested apart.
     const writtenAt = new Map<string, number[]>();
-    const spreadAt: number[] = [];
+    const fieldAt = new Map<string, number[]>();
+    const openAt: number[] = [];
+    const anyAt: number[] = [];
     const keys = new Set<string>();
     for (const k of r.fields.keys()) {
       tick();
@@ -2545,26 +2561,39 @@ class Checker {
         else at.push(i);
         continue;
       }
-      spreadAt.push(i);
-      if (it.m !== null && it.m !== "any") for (const k of it.m.fields.keys()) {
-        tick();
-        keys.add(k);
+      if (it.m === "any") anyAt.push(i);
+      else if (it.m !== null) {
+        const open = !isNever(it.m.rest);
+        if (open) openAt.push(i);
+        for (const k of it.m.fields.keys()) {
+          tick();
+          keys.add(k);
+          if (open) continue;
+          const at = fieldAt.get(k);
+          if (at === undefined) fieldAt.set(k, [i]);
+          else at.push(i);
+        }
       }
     }
-    const givers = (k: string | null): number[] => {
-      const w = k === null ? undefined : writtenAt.get(k);
-      if (w === undefined) return spreadAt;
-      if (spreadAt.length === 0) return w;
+    const merge = (x: number[], y: number[]): number[] => {
+      if (x.length === 0) return y;
+      if (y.length === 0) return x;
       const out: number[] = [];
       let a = 0;
       let b = 0;
-      while (a < w.length || b < spreadAt.length) {
+      while (a < x.length || b < y.length) {
         tick();
-        if (b >= spreadAt.length || (a < w.length && w[a] < spreadAt[b])) out.push(w[a++]);
-        else out.push(spreadAt[b++]);
+        if (b >= y.length || (a < x.length && x[a] < y[b])) out.push(x[a++]);
+        else out.push(y[b++]);
       }
       return out;
     };
+    const none: number[] = [];
+    const givers = (k: string | null): number[] =>
+      k === null ? openAt : merge(merge(writtenAt.get(k) ?? none, fieldAt.get(k) ?? none), openAt);
+    // The spreads of `any` not yet reported are the first `anyLeft` of anyAt: a key reports every one after
+    // its last sure entry, so those left are always the earliest.
+    let anyLeft = anyAt.length;
     // Each required field of R is surely given by some entry: else the whole of e, once.
     // f08 3.5 item 2: the least key by code point of the required fields with no entry.
     const missing: string[] = [];
@@ -2591,10 +2620,12 @@ class Checker {
       });
       // The last entry that surely gives the key, as a position in `at`; the entries from it on are tested.
       let first = 0;
+      let sure = false;
       for (let j = gs.length - 1; j >= 0; j--) {
         tick();
         if (gs[j]?.sure === true) {
           first = j;
+          sure = true;
           break;
         }
       }
@@ -2630,6 +2661,31 @@ class Checker {
             this.fitFail(code(g.type, rt), it.spread.value.span, g.type, rt);
           }
         } else if (fit === 2 && it.m !== "any") dynSpreads.add(it.spread);
+      }
+      // A spread of `any` after the last sure entry: Fits(any, T) is 1 for T any and 2 otherwise, so it
+      // fails only where the fit is strict, and then for every key it is tested for; it is reported at the
+      // first, here, in key order.
+      if (anyLeft > 0 && this.strict && !isAny(rt)) {
+        const after = sure ? at[first] : -1;
+        let lo = 0;
+        let hi = anyLeft;
+        while (lo < hi) {
+          tick();
+          const mid = (lo + hi) >>> 1;
+          if (anyAt[mid] > after) hi = mid;
+          else lo = mid + 1;
+        }
+        for (let j = lo; j < anyLeft; j++) {
+          tick();
+          const it = items[anyAt[j]] as { spread: A.Spread };
+          reported.add(it.spread);
+          if (k !== null && fl === undefined && isNever(r.rest)) {
+            this.say(code(NEVER, NEVER) === "result-mismatch" ? "result-mismatch" : "arg-mismatch", it.spread.value.span, "extra", { expected: printCut(extraShown()), key: k });
+          } else {
+            this.fitFail(code(ANY, rt), it.spread.value.span, ANY, rt);
+          }
+        }
+        anyLeft = lo;
       }
     }
     for (const sp of dynSpreads) {

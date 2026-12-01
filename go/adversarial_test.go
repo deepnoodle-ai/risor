@@ -627,6 +627,13 @@ func TestAdversarialCheckCost(t *testing.T) {
 	for _, m := range strings.Split(members, ",") {
 		factDecls = append(factDecls, risor.Var(m, "int | null"))
 	}
+	// The expected result of the cases that fit a map literal to a type.
+	expect := map[string]string{
+		"fit of spreads of a record":       "map<int>",
+		"fit of spreads of any":            "map<int>",
+		"fit to a record of 64,000 fields": "{" + gen(64000, func(i int) string { return fmt.Sprintf("a%d: int", i) }, ", ") + "}",
+		"fit to a map of 64,000 entries":   "map<int>",
+	}
 	for _, tc := range []struct {
 		name  string
 		decls []risor.Decl
@@ -707,6 +714,27 @@ func TestAdversarialCheckCost(t *testing.T) {
 				"; if (" + gen(300, func(i int) string { return fmt.Sprintf(`p is "x%d"`, i) }, " || ") + " || " +
 				gen(300, func(i int) string { return fmt.Sprintf(`q is "y%d"`, i) }, " || ") + ") { [] } else { [" +
 				gen(8000, func(i int) string { return []string{"p", "q"}[i%2] }, ", ") + "] }", false},
+		// A map literal fitted to a record or a map scanned every entry
+		// for the contributors of each key, and for each required field:
+		// 4 s for 16,000 spreads, 1.2 s for 16,000 entries, for the
+		// outcome command. A spread of any made each field so far any
+		// again: 1.6 s for 8,000 spreads.
+		{"fit of spreads of a record", []risor.Decl{risor.Var("m", "{q: string}")}, "{" + gen(32000, func(i int) string { return fmt.Sprintf(`...m, a%d: "x"`, i) }, ", ") + "}", false},
+		{"fit of spreads of any", []risor.Decl{risor.Var("y", "any")}, "{" + gen(32000, func(i int) string { return fmt.Sprintf(`...y, a%d: "x"`, i) }, ", ") + "}", false},
+		{"map of spreads of any", []risor.Decl{risor.Var("y", "any")}, "{" + gen(32000, func(i int) string { return fmt.Sprintf("...y, a%d: 1", i) }, ", ") + "}", false},
+		{"fit to a record of 64,000 fields", nil, "{" + gen(64000, func(i int) string { return fmt.Sprintf(`a%d: "x"`, i) }, ", ") + "}", false},
+		{"fit to a map of 64,000 entries", nil, "{" + gen(64000, func(i int) string { return fmt.Sprintf(`a%d: "x"`, i) }, ", ") + "}", false},
+		// Each list of facts on the way kept the index it had, and the
+		// facts for the right operands were a second list: 308 MB for
+		// the outcome command.
+		{"|| of two && chains of is", []risor.Decl{risor.Var("m", "any")},
+			"if ((" + gen(16000, func(i int) string { return fmt.Sprintf("m.a%d is int", i) }, " && ") + ") || (" +
+				gen(16000, func(i int) string { return fmt.Sprintf("m.a%d is int", i) }, " && ") + ")) { 1 } else { 2 }", false},
+		{"tests of a tag on a long history", []risor.Decl{risor.Var("x", "any")}, union(2016) +
+			gen(1000, func(i int) string { return fmt.Sprintf(`u.k != "a%d" && `, i) }, "") + "[" +
+			gen(1000, func(i int) string {
+				return gen(4, func(j int) string { return fmt.Sprintf(`u.k != "a%d" && `, 2000+8*(i%2)+j) }, "") + "u.v"
+			}, ", ") + "] != null", false},
 	} {
 		env, err := risor.NewEnv(tc.decls...)
 		assert.NoError(t, err, tc.name)
@@ -720,7 +748,11 @@ func TestAdversarialCheckCost(t *testing.T) {
 			x, err := risor.Parse(tc.src)
 			assert.NoError(t, err, tc.name)
 			code = ""
-			if _, err := env.Check(x); err != nil {
+			var opts []risor.CheckOption
+			if want, ok := expect[tc.name]; ok {
+				opts = append(opts, risor.Expect(want))
+			}
+			if _, err := env.Check(x, opts...); err != nil {
 				code = risorErrCode(t, err)
 			}
 		})
@@ -729,9 +761,13 @@ func TestAdversarialCheckCost(t *testing.T) {
 		// program passes but these, whose diagnostic is the case's point
 		// or comes with its shape. A hover has a result (above).
 		want := map[string]string{
-			"is any chain":               "always-truthy",
-			"diagnostic of a large type": "check-limit",
-			"|| chain of literals":       "always-truthy",
+			"is any chain":                     "always-truthy",
+			"diagnostic of a large type":       "check-limit",
+			"|| chain of literals":             "always-truthy",
+			"fit of spreads of a record":       "result-mismatch",
+			"fit of spreads of any":            "result-mismatch",
+			"fit to a record of 64,000 fields": "result-mismatch",
+			"fit to a map of 64,000 entries":   "result-mismatch",
 		}[tc.name]
 		if tc.hover {
 			want = "none"

@@ -55,7 +55,17 @@ impl Table {
 
     /// Set the definitions, in the order of the references' indexes. The
     /// references of this table within them become weak.
+    ///
+    /// The table outlives the check that resolves it, so nothing computed
+    /// past the check deadline (`05-types.md` 20.8) is published: a mapping
+    /// cut short would leave a reference of the table strong in its own
+    /// definitions, a cycle of `Arc`s that is never freed, or a definition
+    /// in part. Past the deadline the definitions stay unset, and the
+    /// check, which fails, reads none of them.
     pub fn set(&self, defs: Vec<Ty>) {
+        if crate::check::clock::stopped() {
+            return;
+        }
         let id = self.id;
         let mut memo = Memo::default();
         let mut out = Vec::with_capacity(defs.len());
@@ -78,6 +88,9 @@ impl Table {
                 }
             }
             out.push(Def { ty, top });
+        }
+        if crate::check::clock::stopped() {
+            return;
         }
         let _ = self.defs.set(out.into_boxed_slice());
     }
@@ -669,4 +682,52 @@ fn beside_walk(t: &Ty, at: Beside, seen: &mut HashSet<usize>) -> Option<(String,
         (None, None) => {}
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::check::ty::{Field, Rec};
+    use std::collections::BTreeMap;
+
+    /// `{next: Link | null}`, with `Link` the reference of index 0 of the
+    /// table, held strongly.
+    fn link(table: &Arc<Table>) -> Ty {
+        let next = Ty {
+            refs: [Ref::new(table, 0, "Link")].into(),
+            null: true,
+            ..Ty::default()
+        };
+        let mut fields = BTreeMap::new();
+        fields.insert(
+            "next".to_string(),
+            Field {
+                ty: next,
+                optional: false,
+                doc: Default::default(),
+            },
+        );
+        Ty::rec(Rec::new(fields, Ty::never()))
+    }
+
+    /// A table set past the check deadline keeps no definition, so none
+    /// holds the table: no cycle outlives the check. Set with no stop, its
+    /// definitions hold it weakly (review of #766).
+    #[test]
+    fn a_stopped_check_publishes_no_table() {
+        let table = Table::new();
+        let r = Ref::new(&table, 0, "Link");
+        {
+            let _c = crate::check::clock::stop_after(0);
+            table.set(vec![link(&table)]);
+        }
+        assert!(!r.complete());
+        drop(r);
+        assert_eq!(Arc::strong_count(&table), 1);
+        let r = Ref::new(&table, 0, "Link");
+        table.set(vec![link(&table)]);
+        assert!(r.complete());
+        drop(r);
+        assert_eq!(Arc::strong_count(&table), 1);
+    }
 }

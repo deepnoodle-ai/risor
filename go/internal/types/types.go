@@ -163,6 +163,9 @@ func sortStrings(m *Meter, ss []string) {
 // comparison.
 func (m *Meter) SortStrings(ss []string) { sortStrings(m, ss) }
 
+// SortFields sorts fields by key, testing the meter at each comparison.
+func (m *Meter) SortFields(fs []Field) { sortKeys(m, fs) }
+
 // sortKeys sorts fields by key, testing the meter at each comparison.
 func sortKeys(m *Meter, fs []Field) {
 	slices.SortFunc(fs, func(a, b Field) int { m.Tick(); return strings.Compare(a.Key, b.Key) })

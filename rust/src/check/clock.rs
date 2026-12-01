@@ -17,6 +17,12 @@
 //! ends early with whatever it holds: the check then gives the one
 //! diagnostic of 20.8 item 4, and nothing it computed is read.
 //!
+//! Nothing made once a check has stopped outlives it. The places a check
+//! writes that do outlive it keep nothing made after [`stopped`] says so:
+//! the definitions of a table (`Table::set`), the hash and the scalar mark
+//! a record keeps (its size, depth and plain mark take no tick, so they
+//! are exact), and the union Unite made last (`keep_united`).
+//!
 //! With no clock armed the budget counts down from `u32::MAX`, so a tick or
 //! a node costs a subtraction and nothing else, and no work stops.
 
@@ -243,20 +249,37 @@ mod tests {
         assert_eq!(stop(), Some(Stop::Cancelled));
     }
 
-    /// A deadline that passes is seen at the next node, and at the end of
-    /// the check whatever its size (review of #766).
+    /// Move the armed deadline to now, so that it has passed at the next
+    /// reading: a controlled clock, with no wait on the scheduler.
+    fn pass_deadline() {
+        let now = Instant::now();
+        ARMED.with(|a| {
+            if let Some(s) = a.borrow_mut().as_mut() {
+                s.deadline = Some(now);
+            }
+        });
+    }
+
+    /// A deadline that passes is seen at the next node, though a tick in a
+    /// loop does not read the clock at once (review of #766).
     #[test]
-    fn a_passed_deadline_is_seen_within_a_few_nodes() {
-        let c = start(Some(Duration::from_millis(5)), None);
-        assert!(!read());
-        std::thread::sleep(Duration::from_millis(10));
-        // A tick in a loop does not read the clock at once; a node does.
+    fn a_passed_deadline_is_seen_at_the_next_node() {
+        let _c = start(Some(Duration::from_secs(3600)), None);
+        assert!(!node());
+        assert!(!tick());
+        pass_deadline();
         assert!(!tick());
         assert!(node());
-        drop(c);
-        let c = start(Some(Duration::from_millis(5)), None);
+        assert_eq!(stop(), Some(Stop::Deadline));
+    }
+
+    /// A deadline that passes after the last test is seen when the check
+    /// ends (review of #766).
+    #[test]
+    fn a_passed_deadline_is_seen_at_the_end() {
+        let c = start(Some(Duration::from_secs(3600)), None);
         assert!(!node());
-        std::thread::sleep(Duration::from_millis(10));
+        pass_deadline();
         assert_eq!(c.finish(), Some(Stop::Deadline));
     }
 

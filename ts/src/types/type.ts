@@ -686,9 +686,11 @@ class FieldLine {
   field(p: number): Field {
     return p >= 0 ? this.backFields[p] : this.frontFields[-p - 1];
   }
-  /** Add the fields after the last place, in order. Their measures are made first, so a stop leaves the line whole. */
-  pushBack(add: readonly [string, Field][]): void {
-    const ms = add.map(([k, f]) => measure(k, f));
+  /**
+   * Add the fields after the last place, in order. Their measures are made first, so a stop leaves the line
+   * whole; a caller that reads the line's end again after measuring passes them.
+   */
+  pushBack(add: readonly [string, Field][], ms: readonly Measure[] = add.map(([k, f]) => measure(k, f))): void {
     for (let i = 0; i < add.length; i++) {
       const [k, f] = add[i];
       this.index.set(k, this.backKeys.length);
@@ -697,9 +699,8 @@ class FieldLine {
       this.sum(ms[i], false);
     }
   }
-  /** Add the fields before the first place, so that they stand in order before it. */
-  pushFront(add: readonly [string, Field][]): void {
-    const ms = add.map(([k, f]) => measure(k, f));
+  /** Add the fields before the first place, so that they stand in order before it. As pushBack, for the measures. */
+  pushFront(add: readonly [string, Field][], ms: readonly Measure[] = add.map(([k, f]) => measure(k, f))): void {
     for (let i = add.length - 1; i >= 0; i--) {
       const [k, f] = add[i];
       this.frontKeys.push(k);
@@ -844,10 +845,13 @@ function joinRecAfter(a: Rec, b: Rec): Rec | null {
   let fields: FieldView;
   if (add.length === 0) fields = av ?? FieldView.of(a.fields);
   else {
-    // A test above may run a host's signal getter, whose Join can extend the line: then the general Join.
+    // A test above, or in measuring the fields added, may run a host's signal getter, whose Join can extend the
+    // line: then the general Join. So the measures are made before the line is read again, and no test stands
+    // between that read and the change of the line.
+    const ms = add.map(([k, f]) => measure(k, f));
     if (av !== null && av.hi !== av.line.hi) return null;
     const base = av ?? FieldView.of(a.fields);
-    base.line.pushBack(add);
+    base.line.pushBack(add, ms);
     fields = new FieldView(base.line, base.lo, base.line.hi);
   }
   const out: Rec = { fields, rest };
@@ -876,10 +880,12 @@ function joinRecBefore(a: Rec, b: Rec): Rec | null {
     add.push([k, oneSide(fa, b.rest)]);
   }
   const rest = join(a.rest, b.rest);
-  // As in joinRecAfter: a Join run by a test above may have extended the line at its front.
+  // As in joinRecAfter: a Join run by a test above, or in measuring the fields added, may have extended the
+  // line at its front.
+  const ms = add.map(([k, f]) => measure(k, f));
   if (bv !== null && bv.lo !== bv.line.lo) return null;
   const base = bv ?? FieldView.of(b.fields);
-  base.line.pushFront(add);
+  base.line.pushFront(add, ms);
   const out: Rec = { fields: new FieldView(base.line, base.line.lo, base.hi), rest };
   closableJoin(a, b, out);
   return out;
@@ -2669,13 +2675,43 @@ function disjoint0(a: Alts, b: Alts): boolean {
   return true;
 }
 
-function recordsDisjoint(r: Rec, s: Rec): boolean {
-  const keys = new Set<string>();
-  ticks(r.fields.size + s.fields.size);
-  for (const [k, f] of r.fields) if (!f.optional) keys.add(k);
-  for (const [k, f] of s.fields) if (!f.optional) keys.add(k);
-  for (const k of keys) {
+/**
+ * The keys required in r or in s, each once, in code point order: the two
+ * sorted key lists merged. The walk stops where a key settles Disjoint, so a
+ * test that the first key settles costs little however wide the records.
+ */
+function* requiredKeys(r: Rec, s: Rec): Generator<string> {
+  const a = sortedKeys(r);
+  const b = sortedKeys(s);
+  let i = 0;
+  let j = 0;
+  while (i < a.length || j < b.length) {
     tick();
+    const c = i >= a.length ? 1 : j >= b.length ? -1 : compareText(a[i], b[j]);
+    const k = c <= 0 ? a[i] : b[j];
+    if (c <= 0) i++;
+    if (c >= 0) j++;
+    if (r.fields.get(k)?.optional === false || s.fields.get(k)?.optional === false) yield k;
+  }
+}
+
+/** Disjoint of two records with no reference (types do not change): wide pairs are kept, each walked once. */
+const disjointMemo = new WeakMap<Rec, WeakMap<Rec, boolean>>();
+const DISJOINT_MEMO_MIN = 32;
+
+function recordsDisjoint(r: Rec, s: Rec): boolean {
+  if (r.fields.size + s.fields.size < DISJOINT_MEMO_MIN) return recordsDisjoint0(r, s);
+  let m = disjointMemo.get(r);
+  const kept = m?.get(s);
+  if (kept !== undefined) return kept;
+  const out = recordsDisjoint0(r, s);
+  if (m === undefined) disjointMemo.set(r, (m = new WeakMap()));
+  m.set(s, out);
+  return out;
+}
+
+function recordsDisjoint0(r: Rec, s: Rec): boolean {
+  for (const k of requiredKeys(r, s)) {
     const a = r.fields.get(k)?.type ?? r.rest;
     const b = s.fields.get(k)?.type ?? s.rest;
     if (disjoint(a, b)) return true;
@@ -2732,12 +2768,7 @@ function* altsDisjointG(c: Comp, a: Alts, b: Alts): G<boolean> {
 }
 
 function* recordsDisjointG(c: Comp, r: Rec, s: Rec): G<boolean> {
-  const keys = new Set<string>();
-  ticks(r.fields.size + s.fields.size);
-  for (const [k, f] of r.fields) if (!f.optional) keys.add(k);
-  for (const [k, f] of s.fields) if (!f.optional) keys.add(k);
-  for (const k of [...keys].sort(compareText)) {
-    tick();
+  for (const k of requiredKeys(r, s)) {
     const a = r.fields.get(k)?.type ?? r.rest;
     const b = s.fields.get(k)?.type ?? s.rest;
     if ((yield disjointG(c, a, b)) as boolean) return true;

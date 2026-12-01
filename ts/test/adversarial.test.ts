@@ -561,12 +561,12 @@ describe("adversarial: the cost of a check", () => {
   }
 
   /** The type text of a checked program, or the code and message of its first diagnostic; and the time of the check. */
-  function checkTimed(varRecord: string, src: string): [string, number] {
+  function checkTimed(varRecord: string, src: string, expected?: string): [string, number] {
     const env = createEnv({ varRecord });
     const x = parse(src);
     return timed(() => {
       try {
-        return String(env.check(x).type);
+        return String(env.check(x, expected).type);
       } catch (e) {
         if (e instanceof RisorError) return `${e.diagnostics[0].code}: ${e.diagnostics[0].message}`;
         throw e;
@@ -578,8 +578,8 @@ describe("adversarial: the cost of a check", () => {
     return checkTimed(varRecord, src)[0];
   }
 
-  function within(varRecord: string, src: string, want: string, ms: number, what: string): void {
-    const [got, took] = checkTimed(varRecord, src);
+  function within(varRecord: string, src: string, want: string, ms: number, what: string, expected?: string): void {
+    const [got, took] = checkTimed(varRecord, src, expected);
     assert.equal(got, want, what);
     assert.ok(took < ms, `${what} took ${took} ms`);
   }
@@ -708,6 +708,29 @@ describe("adversarial: the cost of a check", () => {
     const n = 20_000;
     const src = `const m: map<int> = {${Array.from({ length: n }, (_, i) => `a${i}: ${i === n - 1 ? '"x"' : "1"}`).join(", ")}}; m`;
     within("{}", src, 'result-mismatch: expected int, found "x"', 1_500, "a map literal of 20,000 keys");
+  });
+
+  test("a test of a wide record by is is settled at the first key that settles it, once for each pair", () => {
+    // A record of 20,000 fields, tested against a record type 4,000 times. Before: 3 s, and 4.9 s where the key that
+    // settles it comes late in key order; each test made a set of the required keys of both. After: 35 ms; 63 ms
+    // with --no-opt, 3 at once.
+    const a = "{a: {" + Array.from({ length: 20_000 }, (_, i) => `k${i}: int`).join(", ") + "}}";
+    const tests = "[" + Array(4_000).fill("a is Tt").join(", ") + "]";
+    const falsy = /^always-falsy: a is Tt is always false for a value of type \{k0: int, k1: int, k10: int, /;
+    for (const tt of ["{k0: string, ...}", "{k9999: string, ...}"]) {
+      const [got, took] = checkTimed(a, `type Tt = ${tt}; ${tests}`);
+      assert.match(got, falsy, tt);
+      assert.ok(took < 1_500, `a is ${tt} took ${took} ms`);
+    }
+  });
+
+  test("a map literal of spreads and keys is fitted, and merged, in time for each entry", () => {
+    // Before: 4.5 s, 9.2 s and 4.5 s; each key looked at every spread, and each Merge with any copied every field.
+    // After: 160 ms, 60 ms and 30 ms; 210, 110 and 45 ms with --no-opt, 3 at once.
+    const lit = (spread: string, value: string) => "{" + Array.from({ length: 16_000 }, (_, i) => `...${spread}, a${i}: ${value}`).join(", ") + "}";
+    within("{m: {q: string}}", lit("m", '"x"'), 'result-mismatch: expected int, found "x"', 1_500, "spreads of a record, fitted to map<int>", "map<int>");
+    within("{y: any}", lit("y", '"x"'), 'result-mismatch: expected int, found "x"', 1_500, "spreads of any, fitted to map<int>", "map<int>");
+    within("{y: any}", `len(${lit("y", "1")})`, "int", 1_500, "spreads of any");
   });
 
   test("a read by a computed key of a record of many literal fields Joins them in time for each", () => {

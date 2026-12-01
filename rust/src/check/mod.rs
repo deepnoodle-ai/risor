@@ -1949,9 +1949,10 @@ impl<'a> Checker<'a> {
 
     /// `has_field_fact`, with the node of the path in the facts' trie.
     fn has_field_fact_at(&self, at: Option<At>) -> bool {
-        self.facts.about_at(at).any(|(i, g)| {
-            i < self.visible && matches!(g.kind, FactKind::Is(_, true) | FactKind::IsNot(_, true))
-        })
+        // The places are in order: one is visible when the first is.
+        self.facts
+            .first_field_at(at)
+            .is_some_and(|i| i < self.visible)
     }
 
     /// A rendered expression (7.3): has-opaque is `kind`, has-any a
@@ -4743,8 +4744,10 @@ fn or_true(ts: Vec<Vec<Path>>) -> Vec<Path> {
             };
             let mut acc: Option<Ty> = None;
             for (i, side) in sides.iter().enumerate() {
+                // Past the deadline the facts are not read: no fact made
+                // of part of the sides, and no more work.
                 if clock::tick() {
-                    break;
+                    return Vec::new();
                 }
                 acc = match (side.get(&(&f.root, f.keys.as_slice())), acc) {
                     (Some(&(1, g)), acc) => match (&g.kind, acc) {
@@ -4767,6 +4770,10 @@ fn or_true(ts: Vec<Vec<Path>>) -> Vec<Path> {
                 });
             }
         }
+    }
+    // A Unite that met the stop has no test after it.
+    if clock::stopped() {
+        return Vec::new();
     }
     let mut it = ts.into_iter();
     let first = it.next().unwrap_or_default();
@@ -4869,5 +4876,30 @@ fn bind(p: &text::Type, a: &Ty, sol: &mut Solutions) {
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod review_tests {
+    use super::*;
+
+    /// A conforms fact about `m.a<i>` of type `t`.
+    fn is_fact(i: usize, t: Ty) -> Path {
+        Path {
+            root: Root::Var(0),
+            keys: vec![format!("a{i}")],
+            kind: FactKind::Is(t, false),
+        }
+    }
+
+    /// A stop while `||` folds the conforms facts of its sides ends it with
+    /// no facts: none made of part of the sides (review of #766).
+    #[test]
+    fn a_stop_ends_the_facts_of_or() {
+        let side = |t: Ty| (0..100).map(|i| is_fact(i, t.clone())).collect::<Vec<_>>();
+        let sides = vec![side(Ty::int()), side(Ty::string())];
+        assert_eq!(or_true(sides.clone()).len(), 100);
+        let _c = clock::stop_after(260);
+        assert!(or_true(sides).is_empty());
     }
 }

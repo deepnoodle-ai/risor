@@ -18,13 +18,22 @@ import (
 // no fact's path starts with ends the walk. nil is no facts.
 type facts = *factList
 
+// factList is the head of a list of facts. Only the head holds the index:
+// the nodes of the list hold none, so a list made one fact at a time, as
+// the facts of a long chain of && are, does not keep the index of each
+// list on the way once nothing else holds that list.
 type factList struct {
-	f    fact
-	prev *factList
-	n    int    // the facts in the list
-	idx  *hnode // the index of the list, by root; set on its head
-	// nulls counts the paths with a null fact (F14 4.1), on the head too.
+	last *factNode // the newest fact
+	n    int       // the facts in the list
+	idx  *hnode    // the index of the list, by root
+	// nulls counts the paths with a null fact (F14 4.1).
 	nulls int
+}
+
+// factNode is one fact of a list, and the older ones.
+type factNode struct {
+	f    fact
+	prev *factNode
 }
 
 // pnode is the node of a path in the index: the facts about the path, and
@@ -60,15 +69,41 @@ type appFact struct {
 	prev  *appFact
 	depth int // the facts in the list from this one back, this one included
 	memo  map[applyKey]*types.Type
+	// next are the facts added after this one so far, the first maxNext
+	// of them, so that one fact added again after it is the same appFact,
+	// and its memos serve both: the reads of two lists of facts that are
+	// one list (two arms that test the same after the same tests) share
+	// what apply gives, as they share the types it gives.
+	next []*appFact
 }
 
-// pushApplied adds fact x to the list of facts that apply narrows by.
+// maxNext is the most facts an appFact keeps as next.
+const maxNext = 4
+
+// PlainApplied turns the reuse of pushApplied off, for the test that
+// compares it with the plain rule: a new appFact for each fact added.
+var PlainApplied bool
+
+// pushApplied adds fact x to the list of facts that apply narrows by. A
+// fact already added after l is the same fact when it is one by each part,
+// its type the same type: then apply gives the same for both.
 func pushApplied(l *appFact, x fact) *appFact {
 	d := 1
 	if l != nil {
 		d = l.depth + 1
+		if !PlainApplied && x.unite == nil {
+			for _, n := range l.next {
+				if n.f.kind == x.kind && n.f.t == x.t && n.f.field == x.field && n.f.unite == nil && n.f.p.equal(x.p) {
+					return n
+				}
+			}
+		}
 	}
-	return &appFact{f: x, prev: l, depth: d}
+	a := &appFact{f: x, prev: l, depth: d}
+	if l != nil && len(l.next) < maxNext && x.unite == nil && !PlainApplied {
+		l.next = append(l.next, a)
+	}
+	return a
 }
 
 type applyKey struct {
@@ -90,7 +125,10 @@ func (f facts) len() int {
 // slice gives the facts, oldest first.
 func (f facts) slice() []fact {
 	out := make([]fact, f.len())
-	for x, i := f, f.len()-1; x != nil; x, i = x.prev, i-1 {
+	if f == nil {
+		return out
+	}
+	for x, i := f.last, f.n-1; x != nil; x, i = x.prev, i-1 {
 		out[i] = x.f
 	}
 	return out
@@ -113,22 +151,21 @@ func push(f facts, fs []fact) facts {
 		return f
 	}
 	var idx *hnode
+	var cur *factNode
 	n, nulls := 0, 0
 	if f != nil {
-		idx, n, nulls = f.idx, f.n, f.nulls
+		cur, idx, n, nulls = f.last, f.idx, f.n, f.nulls
 	}
-	cur := f
 	for _, x := range fs {
 		n++
-		cur = &factList{f: x, prev: cur, n: n}
+		cur = &factNode{f: x, prev: cur}
 		var isNew bool
 		idx, isNew = indexFact(idx, x)
 		if isNew && x.kind == factNull {
 			nulls++
 		}
 	}
-	cur.idx, cur.nulls = idx, nulls
-	return cur
+	return &factList{last: cur, n: n, idx: idx, nulls: nulls}
 }
 
 // nullCount is the number of paths with a null fact.

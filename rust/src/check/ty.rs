@@ -1477,6 +1477,10 @@ fn flat_scalar(recs: &[Arc<Rec>], given: Option<(&String, Field)>) -> Option<Rec
         };
         fields.push((k.clone(), field));
     }
+    // The last Join may have met the stop, with no test after it.
+    if crate::check::clock::stopped() {
+        return stopped();
+    }
     fields.extend(given.map(|(k, f)| (k.clone(), f)));
     let fields: Fields = fields.into_iter().collect();
     Some(Rec {
@@ -2827,5 +2831,32 @@ mod tests {
             let whole: String = print(&t).chars().take(65).collect();
             assert_eq!(print_short(&t), whole);
         }
+    }
+
+    /// A stop in the last Join of `flat_scalar`, which has no test after
+    /// it, still ends it before the fields are built (review of #766).
+    #[test]
+    fn a_stop_in_the_last_join_ends_the_flat() {
+        use crate::check::clock::stop_after;
+        let field = |ty: Ty| Field {
+            ty,
+            optional: false,
+            doc: Default::default(),
+        };
+        let mut first = BTreeMap::new();
+        for i in 0..10 {
+            first.insert(format!("k{i}"), field(Ty::int()));
+        }
+        first.insert("zz".to_string(), field(Ty::int()));
+        let mut recs = vec![Arc::new(Rec::new(first, Ty::never()))];
+        for i in 0..299 {
+            let mut f = BTreeMap::new();
+            f.insert("zz".to_string(), field(Ty::lit(&format!("s{i}"))));
+            recs.push(Arc::new(Rec::new(f, Ty::never())));
+        }
+        assert_eq!(flat_scalar(&recs, None).unwrap().fields.len(), 11);
+        // About 330 ticks come before the Join of the 300 types of `zz`.
+        let _c = stop_after(450);
+        assert!(flat_scalar(&recs, None).unwrap().fields.is_empty());
     }
 }

@@ -906,10 +906,15 @@ fn check_cost_chains_of_records() {
 /// A read of a long path walks the facts by path one key at a time; a read
 /// under facts that changed only at their end finds the facts it shares by
 /// their place, not by comparing them; a fact already held is found by its
-/// hash; and `||` keeps a literal set with no empty string as it is. Before:
-/// over 30 s for a read of 50,000 steps under a fact about it, 1 s for
-/// 16,000 branches of `else if (x is ...)`, 7 s for `is` joined by `||` on
-/// 4,000 terms, and 1 s for `||` over 16,000 strings.
+/// hash; whether a fact of a test of a field is in force is a look at the
+/// first such fact about the path, not a scan of every fact about it; and
+/// `||` keeps a literal set with no empty string as it is. Before: over 30
+/// s for a read of 50,000 steps under a fact about it, 1 s for 16,000
+/// branches of `else if (x is ...)`, 7 s for `is` joined by `||` on 4,000
+/// terms, and 1 s for `||` over 16,000 strings. The scan for a fact of a
+/// field made each read of `x` in the branches cost the branches before it:
+/// 6.8 s on CI, in a build without optimization, for the 16,000 branches,
+/// and 12 s here for 24,000 that read `x` in their bodies (review of #766).
 #[test]
 fn check_cost_facts_by_path() {
     let path = ".x".repeat(50_000);
@@ -924,6 +929,14 @@ fn check_cost_facts_by_path() {
         ))
     );
     assert_check_fast("elseif_islit", &[("x", "any")], &src, None);
+    let src = format!(
+        "if (x is \"a0\") {{ x }}{} else {{ x }}",
+        joined(24_000, "", |i| format!(
+            " else if (x is \"a{}\") {{ [x, x, x] }}",
+            i + 1
+        ))
+    );
+    assert_check_fast("elseif_islit_reads", &[("x", "any")], &src, None);
     let tests = joined(4000, " || ", |i| format!("v is {{tag: \"t{i}\"}}"));
     let src = format!("if ({tests}) {{ v.tag }} else {{ null }}");
     assert_check_fast("or_is_read", &[("v", "any")], &src, None);
@@ -941,12 +954,13 @@ fn check_cost_facts_by_path() {
 /// union's, and finds which variants a test of the tag holds by their
 /// literal sets. Before: 2 s each for `match`, `else if`, `&&` and `||` over
 /// 2,000 variants, and 30 s for `match` over 1,000 variants of distinct
-/// fields. Each is still n squared work, with a small factor: 700 variants
-/// keep the test well inside its bound in a build without optimization.
+/// fields. Each is still n squared work, with a small factor: 500 variants
+/// keep the test well inside its bound in a build without optimization,
+/// and each passed 30 s on the code before (review of #766).
 #[test]
 fn check_cost_tagged_unions_narrowed_one_at_a_time() {
     let x = [("x", "any")];
-    let n = 700;
+    let n = 500;
     let un = tagged_union(n);
     let arms = joined(n, ", ", |i| format!("\"a{i}\" => u.v"));
     assert_check_fast("match_tag", &x, &format!("{un}match u.k {{{arms}}}"), None);
@@ -999,10 +1013,10 @@ fn check_cost_facts_on_a_spine() {
 /// key, 7.4 s; 4,000 spreads of `any` with keys fitted to `map<int>`, 1.2
 /// s, and 8,000 with no expected type, 2.7 s; 32,000 rejected `index` sites,
 /// 3.7 s; 2,000 tests `a is T` of a record of 20,000 fields whose first key
-/// T rules out, 0.6 s; `||` of two sides of 8,000 conforms facts each, 1.6
-/// s; and reads under two histories of facts in alternation, 300 and 300
-/// long, 1.6 s. A debug build, which the tests use, is ten times slower or
-/// more.
+/// T rules out, 0.6 s; `||` of two sides of 12,000 conforms facts each,
+/// 1.7 s; and reads under two histories of facts in alternation, 240 and 240
+/// long, 1.1 s. A debug build, which the tests use, is ten times slower or
+/// more: each passed 5 s there.
 #[test]
 fn check_cost_found_in_the_review_of_766() {
     let check = |name: &str, env: Env, src: &str, expected: &str, want: Option<&str>| {
@@ -1080,12 +1094,12 @@ fn check_cost_found_in_the_review_of_766() {
         "",
         Some("always-falsy"),
     );
-    let side = joined(n, " && ", |i| format!("m.a{i} is int"));
+    let side = joined(12_000, " && ", |i| format!("m.a{i} is int"));
     let or = format!("if (({side}) || ({side})) {{ 1 }} else {{ 2 }}");
     check("or_conforms", env(&[("m", "any")]), &or, "", None);
-    // A union narrowed by 300 tests, then read under two histories of four
-    // more facts each, in alternation, 300 times.
-    let k = 300;
+    // A union narrowed by 240 tests, then read under two histories of four
+    // more facts each, in alternation, 240 times.
+    let k = 240;
     let un = tagged_union(2 * k + 16);
     let prefix = joined(k, " && ", |i| format!("u.k != \"a{i}\""));
     let elems = joined(k, ", ", |i| {

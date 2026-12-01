@@ -333,18 +333,94 @@ func (c *checker) list(n *syntax.List, fs facts) *types.Type {
 	return c.depthLimit(n, types.List(c.mt.JoinAll(elems)))
 }
 
-func (c *checker) mapLit(n *syntax.Map, fs facts) *types.Type {
-	rec := &types.Record{Rest: types.Never}
-	// The fields of a run of entries with literal keys are set at once,
-	// before the next merge and at the end, so the record is not copied
-	// for each field.
-	var set []types.Field
-	flush := func() {
-		if len(set) > 0 {
-			rec = c.mt.SetFields(rec, set)
-			set = set[:0]
-		}
+// PlainMapLit turns the merges with any of mapBuild off, for the test that
+// compares them with the plain rule.
+var PlainMapLit bool
+
+// mapBuild builds the record type of a map literal (7.5): Merge for each
+// spread and computed key, SetField for each entry with a literal key. The
+// fields of a run of entries are set at once, before the next merge and at
+// the end, so the record is not copied for each field. A merge with any
+// (4.3) makes each field so far any, optional or not as it was, with no
+// description, and the rest any: it is noted, not made, so a literal that
+// spreads any between its entries is not copied for each spread. gen
+// counts the merges with any since base; a field set records the count
+// when it was set, and is any at the end when a merge came after it.
+type mapBuild struct {
+	c     *checker
+	base  *types.Record
+	gen   int
+	set   map[string]setField
+	order []types.Field // PlainMapLit: the fields set since base, in order
+}
+
+type setField struct {
+	f   types.Field
+	gen int
+}
+
+func (b *mapBuild) setFields(fs ...types.Field) {
+	if PlainMapLit {
+		b.order = append(b.order, fs...)
+		return
 	}
+	for _, f := range fs {
+		b.c.mt.Tick()
+		b.set[f.Key] = setField{types.Field{Key: f.Key, Type: f.Type, Doc: f.Doc}, b.gen}
+	}
+}
+
+// record is the record built so far.
+func (b *mapBuild) record() *types.Record {
+	m := b.c.mt
+	if PlainMapLit {
+		if len(b.order) > 0 {
+			b.base = m.SetFields(b.base, b.order)
+			b.order = b.order[:0]
+		}
+		return b.base
+	}
+	if b.gen == 0 && len(b.set) == 0 {
+		return b.base
+	}
+	fs := make([]types.Field, 0, len(b.base.Fields)+len(b.set))
+	for _, f := range b.base.Fields {
+		m.Tick()
+		if _, ok := b.set[f.Key]; ok {
+			continue
+		}
+		if b.gen > 0 {
+			f = types.Field{Key: f.Key, Type: types.Any, Optional: f.Optional}
+		}
+		fs = append(fs, f)
+	}
+	for _, sf := range b.set {
+		m.Tick()
+		f := sf.f
+		if sf.gen < b.gen {
+			f = types.Field{Key: f.Key, Type: types.Any}
+		}
+		fs = append(fs, f)
+	}
+	m.SortFields(fs)
+	rest := b.base.Rest
+	if b.gen > 0 {
+		rest = types.Any
+	}
+	b.base, b.gen, b.set = &types.Record{Fields: fs, Rest: rest}, 0, map[string]setField{}
+	return b.base
+}
+
+func (b *mapBuild) merge(t *types.Type) {
+	if t.IsAny() && !PlainMapLit {
+		b.gen++
+		return
+	}
+	b.base = b.c.mt.Merge(b.record(), t)
+}
+
+func (c *checker) mapLit(n *syntax.Map, fs facts) *types.Type {
+	b := &mapBuild{c: c, base: &types.Record{Rest: types.Never}, set: map[string]setField{}}
 	for _, e := range n.Entries {
 		switch e := e.(type) {
 		case *syntax.Entry:
@@ -355,13 +431,12 @@ func (c *checker) mapLit(n *syntax.Map, fs facts) *types.Type {
 				c.mustFitM(ksp, kt, types.String, "kind", "key", "")
 				v := c.synth(e.Value, fs)
 				c.setTy(e, v)
-				flush()
-				rec = c.mt.Merge(rec, types.MapOf(v))
+				b.merge(types.MapOf(v))
 				continue
 			}
 			v := c.synth(e.Value, fs)
 			c.setTy(e, v)
-			set = append(set, types.Field{Key: e.Key, Type: v})
+			b.setFields(types.Field{Key: e.Key, Type: v})
 		case *syntax.Spread:
 			t := c.synth(e.Value, fs)
 			c.setTy(e, t)
@@ -370,24 +445,21 @@ func (c *checker) mapLit(n *syntax.Map, fs facts) *types.Type {
 			switch {
 			case t.IsAny():
 				if !c.dyn(sp) {
-					flush()
-					rec = c.mt.Merge(rec, types.Any)
+					b.merge(types.Any)
 				}
 			case t.IsNever():
 			case t.Kinds() == 1 && t.Record() != nil:
 				if c.mt.SetsFields(t) {
-					set = append(set, t.Record().Fields...)
+					b.setFields(t.Record().Fields...)
 					break
 				}
-				flush()
-				rec = c.mt.Merge(rec, t)
+				b.merge(t)
 			default:
 				c.m("spread-map", ty("type", t)).diag("kind", sp)
 			}
 		}
 	}
-	flush()
-	return c.depthLimit(n, types.RecType(rec))
+	return c.depthLimit(n, types.RecType(b.record()))
 }
 
 func (c *checker) unary(n *syntax.Unary, fs facts) *types.Type {
@@ -592,25 +664,39 @@ func (s *spineFacts) right(b *syntax.Binary, left syntax.Node) facts {
 	return s.fs
 }
 
+// PlainSpineFacts turns the sharing of step off, for the test that
+// compares it with the plain rule: inT and tf, or inF and ff, each extended.
+var PlainSpineFacts bool
+
 // step makes b, whose check is done, the left operand of the next operator
 // up the spine, of operator next: its facts are made from its left
 // operand's when next needs them.
 func (s *spineFacts) step(b *syntax.Binary, next string) {
 	if (next == "&&" || next == "||") && s.tfOf == b.X {
 		switch b.Op {
+		// With no facts in force before the spine, inT is tf and inF is
+		// ff, one list: it is extended once, not twice.
 		case "&&":
 			te, fe := s.c.factsOf(b.Y)
-			if s.hasInT {
+			shared := s.hasInT && s.inT == s.tf && !PlainSpineFacts
+			if s.hasInT && !shared {
 				s.inT = s.inT.with(te)
 			}
 			s.tf, s.ff, s.hasInF = union(s.tf, te), intersect(s.c.mt, s.ff, fe), false
+			if shared {
+				s.inT = s.tf
+			}
 			s.tfOf = b
 		case "||":
 			te, fe := s.c.factsOf(b.Y)
-			if s.hasInF {
+			shared := s.hasInF && s.inF == s.ff && !PlainSpineFacts
+			if s.hasInF && !shared {
 				s.inF = s.inF.with(fe)
 			}
 			s.tf, s.ff, s.hasInT = orFacts(s.c.mt, s.tf, te), union(s.ff, fe), false
+			if shared {
+				s.inF = s.ff
+			}
 			s.tfOf = b
 		}
 	}
