@@ -706,10 +706,12 @@ func (c *checker) match(n *syntax.Match, fs facts) *types.Type {
 		if isPath && kept == 1 && keptNull && !a.Default {
 			armFs = armFs.with(c.nullFacts(p)) // F14 4.3: the arm of null alone
 		}
-		if fok && allStrings && len(strs) > 0 {
-			if h := types.Hit(mi, fkey, strs); !h.IsNever() {
-				armFs = af.with(facts{{p: fp, kind: factConforms, t: h, field: true}, nn(fp)})
-			}
+		hitT, allT := types.Never, types.Never
+		if fok && len(strs) > 0 {
+			hitT, allT = types.HitAll(mi, fkey, strs)
+		}
+		if allStrings && !hitT.IsNever() {
+			armFs = af.with(facts{{p: fp, kind: factConforms, t: hitT, field: true}, nn(fp)})
 		}
 		if guarded {
 			// F17 4.2, 4.3: the guard is tested under the arm's facts, its
@@ -723,11 +725,9 @@ func (c *checker) match(n *syntax.Match, fs facts) *types.Type {
 			continue
 		}
 		arms = append(arms, c.synth(a.Result, armFs))
-		if fok && len(strs) > 0 {
-			if at := types.All(mi, fkey, strs); !at.IsNever() {
-				af = af.with(facts{{p: fp, kind: factNotConforms, t: at, field: true}})
-				mi = types.MarkTested(types.WithoutType(mi, at))
-			}
+		if !allT.IsNever() {
+			af = af.with(facts{{p: fp, kind: factNotConforms, t: allT, field: true}})
+			mi = types.MarkTested(types.WithoutType(mi, allT))
 		}
 		if listsNull && isPath {
 			af = af.with(facts{nn(p)})
@@ -1194,10 +1194,11 @@ func (c *checker) fieldFactsOk(q syntax.Node, ss []string) (t, f facts, ok bool)
 	if !ok {
 		return nil, nil, false
 	}
-	if h := types.Hit(m, key, ss); !h.IsNever() { // item 6: no fact with no variant
+	h, a := types.HitAll(m, key, ss)
+	if !h.IsNever() { // item 6: no fact with no variant
 		t = facts{{p: p, kind: factConforms, t: h, field: true}, nn(p)}
 	}
-	if a := types.All(m, key, ss); !a.IsNever() {
+	if !a.IsNever() {
 		f = facts{{p: p, kind: factNotConforms, t: a, field: true}}
 	}
 	return t, f, true

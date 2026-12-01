@@ -278,48 +278,33 @@ func keyType(r *Record, k string) *Type {
 	return r.Rest
 }
 
-// Hit is the type of hit(M, f, S) (4.5): the variants in which the type of f
-// is not disjoint from the literal set of S. It serves the rules of facts,
-// so a test that passes the bound of pairs does not hold: the variant stays
-// (F17 12.5 item 10).
-func Hit(t *Type, f string, s []string) *Type {
+// HitAll gives the types of hit(M, f, S) and all(M, f, S) (4.5). hit is the
+// variants in which the type of f is not disjoint from the literal set of
+// S; all is the variants that list f as a required field whose type surely
+// fits that set. The two serve the rules of facts: when a test of either, or
+// the flat of the variants either leaves, passes the bound of pairs, both
+// are never, so the test of the field gives no fact, true or false (F17
+// 12.5 item 10).
+func HitAll(t *Type, f string, s []string) (hit, all *Type) {
 	lit := Lit(s...)
-	var vs []*Record
-	for _, v := range variants(t) {
-		disjoint := false
-		if Guard(func() { disjoint = Disjoint(keyType(v, f), lit) }) {
-			disjoint = false
+	var hs, as []*Record
+	limit := Guard(func() {
+		for _, v := range variants(t) {
+			if !Disjoint(keyType(v, f), lit) {
+				hs = append(hs, v)
+			}
 		}
-		if !disjoint {
-			vs = append(vs, v)
+		for _, v := range variants(t) {
+			if g, ok := v.field(f); ok && !g.Optional && SurelyFits(g.Type, lit) {
+				as = append(as, v)
+			}
 		}
+		hit, all = MapOfVariants(hs), MapOfVariants(as)
+	})
+	if limit {
+		return Never, Never
 	}
-	return factVariants(vs)
-}
-
-// All is the type of all(M, f, S) (4.5): the variants that list f as a
-// required field whose type surely fits the literal set of S. It serves the
-// rules of facts, so a test that passes the bound of pairs does not hold
-// (F17 12.5 item 10).
-func All(t *Type, f string, s []string) *Type {
-	lit := Lit(s...)
-	var vs []*Record
-	for _, v := range variants(t) {
-		if g, ok := v.field(f); ok && !g.Optional && SurelyFitsFact(g.Type, lit) {
-			vs = append(vs, v)
-		}
-	}
-	return factVariants(vs)
-}
-
-// factVariants is MapOfVariants for a rule of facts: a flat that passes the
-// bound of pairs gives never, so the rule makes no fact, which narrows less
-// (F17 12.5 item 10).
-func factVariants(vs []*Record) (t *Type) {
-	if Guard(func() { t = MapOfVariants(vs) }) {
-		return Never
-	}
-	return t
+	return hit, all
 }
 
 // TagType is the tag type of a union: every string of every tag set.

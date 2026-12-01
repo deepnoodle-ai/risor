@@ -640,7 +640,7 @@ union and with 12.2 item 9 (`15-build-rulings.md` R412, R413).
 | --- | --- | --- | --- | --- |
 | `circular-type` | `check` | `direct` | `{name} refers to itself outside any list, map or record` | `name` (word): the line's name (12.2 item 3) |
 | `circular-type` | `check` | `union` | `{name} shares a kind with another type of its union; give the union a type line of its own` | `name` (word): the reference (12.2 item 6) |
-| `circular-type` | `check` | `field` | `{name} shares a kind with another type of the same field in another variant; give the field one type in every variant, or a name of its own` | `name` (word): the reference (12.2 item 6, the fields of a union) |
+| `circular-type` | `check` | `field` | `{name} shares a kind with another type of the same field in another variant; give the field one type in every variant, or another key in one of them` | `name` (word): the reference (12.2 item 6, the fields of a union) |
 | `circular-type` | `check` | `any` | `{name} refers to itself, but its type is any; remove any from it, or write any alone` | `name` (word): the line's name (12.2 item 9) |
 | `check-limit` | `check` | `pairs` | `comparing the types here takes more than 4096 pairs of types` | none (12.5 item 7) |
 
@@ -1029,9 +1029,10 @@ among them. A reference whose definition is known is **complete**.
    an environment. So `type Root = {k: "a", x: Root} | {k: "b", x: {y:
    int}}` is `circular-type`: across the variants the field `x` is Root or a
    record, and Root is a record too. The fix is one type for the field in
-   every variant, or a name of its own in one of them. `type Root = {k:
-   "a", x: Root} | {k: "b", x: int}` checks, and its `x` reads as `int |
-   Root`. The walk takes flat(U) after the variants of U: its fields in key
+   every variant, or another key for it in one of them: a type line for
+   the record does not help, since its name stands for the record (item 4).
+   `type Root = {k: "a", x: Root} | {k: "b", x: int}` checks, and its `x`
+   reads as `int | Root`. The walk takes flat(U) after the variants of U: its fields in key
    order and then its rest, each as a type before its parts. A line reports
    one diagnostic by this item: the first reference its walk meets
    (`15-build-rulings.md` R412).
@@ -1310,7 +1311,7 @@ rules below.
 | Step | Rule |
 | --- | --- |
 | 1 | J is Join(A, B) by item 4: one computation, the whole of it, also where step 3 or step 4 below replaces a part of J |
-| 2 | Neither A nor B has a reference: the variants of step 3 are those of A's map alternative and of B's, as F5 4.5 takes them. A or B has a reference, and J was decided at one of steps 1 to 6 of item 4: Unite(A, B) is J. Otherwise step 8 decided J, and the variants are those of A's map alternative and of B's with the references unfolded that step 8 unfolded. A reference that step 8 did not unfold stands beside the result and gives no variant |
+| 2 | J is `any`: Unite(A, B) is J. Neither A nor B has a reference: the variants of step 3 are those of A's map alternative and of B's, as F5 4.5 takes them. A or B has a reference, and J was decided at one of steps 1 to 6 of item 4: Unite(A, B) is J. Otherwise step 8 decided J, and the variants are those of A's map alternative and of B's with the references unfolded that step 8 unfolded. A reference that step 8 did not unfold stands beside the result and gives no variant |
 | 3 | The variants are taken in order, A's before B's. Each is tested against the variants kept before it, in the order they were kept: Equal(kept, new) (item 5), references followed, each test a computation of its own. At the first test that holds the new variant is dropped and its tests stop; when none holds it is kept. A test of two records with no reference in either enters no pair |
 | 4 | When two or more variants are left and they form a tagged union (F5 2.1), Unite(A, B) is J with its map alternative replaced by that union. flat of the union is F5 2.3's, a Join of its variants folded from the left, each Join of the fold a computation of its own (item 4). Otherwise Unite(A, B) is J |
 
@@ -1358,7 +1359,7 @@ rules below.
     combine and apply facts when it first needs them or when it meets the
     test, and a `check-limit` there would be on a node, or in a program, that
     depends on which (`15-build-rulings.md` R416). The tests of `x is T` and
-    `x as T` themselves (F4 6.1) are rules of the checker on that node, and
+    `x as T` themselves (F4 6.3) are rules of the checker on that node, and
     are `check-limit` as item 7 says.
 
 ### 12.6 Depth, size and printing

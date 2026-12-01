@@ -430,15 +430,15 @@ func SetDefs(ns []*Named, defs []*Type) (*Named, Fault) {
 	for i := range ns {
 		get(i)
 	}
-	if bad != nil {
-		return bad, FaultUnion
-	}
 	// 12.2 item 9, then item 6 (12.4 item 5): a definition that is any
 	// fails, and then item 6 is not applied.
 	for i, n := range ns {
 		if out[i] != nil && out[i].any {
 			return n, FaultAny
 		}
+	}
+	if bad != nil {
+		return bad, FaultUnion
 	}
 	for i, n := range ns {
 		n.SetDef(out[i])

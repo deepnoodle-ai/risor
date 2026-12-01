@@ -1336,7 +1336,7 @@ export const CATALOG: CatalogEntry[] = [
     "templates": {
       "direct": "{name} refers to itself outside any list, map or record",
       "union": "{name} shares a kind with another type of its union; give the union a type line of its own",
-      "field": "{name} shares a kind with another type of the same field in another variant; give the field one type in every variant, or a name of its own",
+      "field": "{name} shares a kind with another type of the same field in another variant; give the field one type in every variant, or another key in one of them",
       "any": "{name} refers to itself, but its type is any; remove any from it, or write any alone"
     }
   },
