@@ -630,7 +630,7 @@ func lenCall(e *library.Entry, info *entryInfo, x code, sp syntax.Span) code {
 		}
 		r.step(1)
 		if s, ok := v.(string); ok {
-			r.step(value.Size(s))
+			r.step(r.sizeOf(s))
 			return numBox(float64(utf8.RuneCountInString(s)))
 		}
 		return numBox(float64(value.Len(v)))

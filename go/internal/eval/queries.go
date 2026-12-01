@@ -47,7 +47,7 @@ func sortBy(r *run, c *libCall) any {
 	elems, keys := keysOf(r, c)
 	n := len(elems)
 	r.ordered(c, n, func(i int) any { return keys[i] }, false)
-	f := fenv{c: c, n: int64(n), keysW: strW(keys)}
+	f := fenv{c: c, n: int64(n), keys: keys}
 	r.libSteps(c, f, 2*int64(n))
 	r.libUnits(c, f)
 	idx := make([]int, n)
@@ -72,7 +72,7 @@ func pickBy(r *run, c *libCall, min bool) any {
 	elems, keys := keysOf(r, c)
 	n := len(elems)
 	r.ordered(c, n, func(i int) any { return keys[i] }, false)
-	f := fenv{c: c, n: int64(n), keysW: strW(keys)}
+	f := fenv{c: c, n: int64(n), keys: keys}
 	r.libSteps(c, f, 2*int64(n))
 	r.libUnits(c, f)
 	if n == 0 {
@@ -92,7 +92,7 @@ func uniqueBy(r *run, c *libCall) any {
 	elems, keys := keysOf(r, c)
 	n := len(elems)
 	r.ordered(c, n, func(i int) any { return keys[i] }, false)
-	f := fenv{c: c, n: int64(n), keysW: strW(keys)}
+	f := fenv{c: c, n: int64(n), keys: keys}
 	r.libSteps(c, f, 2*int64(n))
 	seen := make(map[any]bool, n)
 	out := []any{}
@@ -112,6 +112,7 @@ func uniqueBy(r *run, c *libCall) any {
 func stringKeys(r *run, c *libCall) (elems []any, keys []string, w int64) {
 	lam, n := c.args[0].(*fn), c.n()
 	elems, keys = make([]any, n), make([]string, n)
+	g := r.weigher()
 	for i := 0; i < n; i++ {
 		elems[i] = c.elem(r, i)
 		k := r.callback(c, lam, elems[i], i)
@@ -120,9 +121,9 @@ func stringKeys(r *run, c *libCall) (elems []any, keys []string, w int64) {
 			r.raise(fail("wrong-kind", "result", c.span, messages.Word("name", c.e.Name), messages.Val("kind", k)))
 		}
 		keys[i] = ks
-		w += value.Weight(ks)
+		g.add(ks)
 	}
-	return elems, keys, w
+	return elems, keys, g.w
 }
 
 // indexBy is 6.7: each key mapped to the last element with it.
@@ -160,9 +161,7 @@ func countBy(r *run, c *libCall) any {
 func mapValues(r *run, c *libCall) any {
 	lam := c.args[0].(*fn)
 	n := value.Len(c.recv)
-	var w int64
-	value.ForEachKey(c.recv, func(k string) { w += value.Weight(k) })
-	f := fenv{c: c, n: int64(n), keysW: w}
+	f := fenv{c: c, n: int64(n), keyMap: c.recv}
 	r.libSteps(c, f, 2*int64(n))
 	keys := value.Keys(c.recv)
 	out := make(map[string]any, n)

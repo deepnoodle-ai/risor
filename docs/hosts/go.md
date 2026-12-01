@@ -138,7 +138,7 @@ You can also build types directly without text (`ExactRecordType`, `RecordType`,
 
 ### Child environments and portable descriptions
 
-`env.With(...)` derives a child environment without mutating the parent. A child shares its parent's compiled types for unchanged declarations, replaces declarations of the same name, and cannot re-enable entries removed by its parent.
+`env.With(...)` derives a child environment without mutating the parent. A child shares its parent's compiled types for unchanged declarations, replaces declarations of the same name, and cannot re-enable entries removed by its parent. A named type the child declares again applies in the child only: a variable, function or method the parent declared with that name keeps the type it had in the parent.
 
 `env.Describe()` emits a canonical JSON description of the environment (variables, function signatures, opaque types, named types, groups, removed entries, rejected classes, host facts, and limits). Another host—even in TypeScript or Rust, such as a browser editor—can call `FromDescription` to check and autocomplete programs against the exact same types without needing your Go function implementations.
 
@@ -369,6 +369,75 @@ func main() {
 	}
 	m := out.(map[string]any)
 	fmt.Printf("slug=%s token=%s caught=%s\n", m["slug"], m["token"], m["caught"])
+}
+```
+
+### Nil pointers
+
+A nil pointer reaches a run as `null`, whatever its type implements. So `TypeOf` gives every pointer type `T | null` ([F1 6.2](../../spec/packages/f01-host-types.md)): `TypeOf[*Session]()` is `Session | null`, and `*regexp.Regexp` or `*big.Int`, text types, give `string | null`. A parameter or result of `risor.Func` and `risor.Methods` follows the same rule, so a Go function that returns `*Session` declares `=> Session | null`. A program tests for `null` before it calls a method, and a method is never called with a nil receiver.
+
+A host whose pointer is never nil declares it by type text instead, `risor.Var("sess", "Session")`, or writes a function's signature with `risor.Signature`. A nil there breaks the declaration, and the run fails where it reads it, with class `environment`.
+
+<!-- risor-verify: {"mode": "go", "expectStdout": "maybe: Session | null\nnil=nobody set=alice\nnull-operand environment\n"} -->
+```go
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+
+	risor "github.com/deepnoodle-ai/risor/go/v3"
+)
+
+type Session struct{ User string }
+
+func (*Session) OpaqueType() string  { return "Session" }
+func (s *Session) UserName() string { return s.User }
+
+func run(env *risor.Env, src string, vars risor.Map) (any, error) {
+	expr, err := risor.Parse(src)
+	if err != nil {
+		return nil, err
+	}
+	prog, err := env.Compile(expr)
+	if err != nil {
+		return nil, err
+	}
+	return prog.Run(context.Background(), vars)
+}
+
+func main() {
+	maybe, err := risor.TypeOf[*Session]()
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Printf("maybe: %s\n", maybe)
+	env, err := risor.NewEnv(
+		risor.Methods[*Session]("Session"),
+		risor.VarType("maybe", maybe), // Session | null
+		risor.Var("sess", "Session"),  // the host promises it is never nil
+	)
+	if err != nil {
+		log.Fatal(err)
+	}
+	src := `if (maybe == null) { "nobody" } else { maybe.userName() }`
+	none, err := run(env, src, risor.Map{"maybe": (*Session)(nil)})
+	if err != nil {
+		log.Fatal(err)
+	}
+	set, err := run(env, src, risor.Map{"maybe": &Session{User: "alice"}})
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Printf("nil=%v set=%v\n", none, set)
+	_, err = run(env, `sess.userName()`, risor.Map{"sess": (*Session)(nil)})
+	var e *risor.Error
+	if !errors.As(err, &e) {
+		log.Fatal(err)
+	}
+	fmt.Println(e.Diagnostics[0].Code, e.Diagnostics[0].Class)
 }
 ```
 

@@ -63,7 +63,13 @@ func (n fcall) eval(e Env) int64 {
 	return e.Walk(n.name)
 }
 func (n fbin) eval(e Env) int64 {
-	x, y := n.x.eval(e), n.y.eval(e)
+	x := n.x.eval(e)
+	if n.op == '*' && x == 0 {
+		// The product is 0 whatever y is, so y is not computed: a weight in
+		// it, L*(n + sz(elements)) with L(n) = 0, takes a pass over strings.
+		return 0
+	}
+	y := n.y.eval(e)
 	switch n.op {
 	case '+':
 		return sat(x + y)

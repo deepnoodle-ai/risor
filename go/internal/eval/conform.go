@@ -130,7 +130,7 @@ func (w *walker) test(v any, t *types.Type, path []any, looked bool) *cfail {
 	if t.IsAny() {
 		return nil
 	}
-	v, rerr := value.Read(v)
+	v, rerr := w.read(v)
 	k := value.KindOf(v)
 	if rerr != value.ReadOK {
 		w.step(boolStep(!looked))
@@ -174,7 +174,11 @@ func (w *walker) test(v any, t *types.Type, path []any, looked bool) *cfail {
 		}
 		if !t.IsStringAll() {
 			s := v.(string)
-			w.step(value.Size(s))
+			if w.r != nil {
+				w.step(w.r.sizeOf(s))
+			} else {
+				w.step(value.Size(s))
+			}
 			if !hasLit(t.Lits(), s) {
 				return wrong()
 			}
@@ -214,6 +218,16 @@ func (w *walker) test(v any, t *types.Type, path []any, looked bool) *cfail {
 		return wrong()
 	}
 	return nil
+}
+
+// read reads a value as Test does (value.Read). In a run, a string is read
+// through the run's kept read, so a long string is validated once in the
+// run and not at each test.
+func (w *walker) read(v any) (any, value.ReadError) {
+	if s, ok := v.(string); ok && w.r != nil {
+		return w.r.readString(s), value.ReadOK
+	}
+	return value.Read(v)
 }
 
 func boolStep(b bool) int64 {
@@ -308,7 +322,7 @@ func (w *walker) union(v any, u *types.Union, path []any) *cfail {
 	if c := w.test(tv, types.TagType(u), w.extend(path, u.Tag), true); c != nil {
 		return c
 	}
-	s, _ := value.Read(tv)
+	s, _ := w.read(tv)
 	return w.record(v, types.VariantOf(u, s.(string)), path, u.Tag, true)
 }
 

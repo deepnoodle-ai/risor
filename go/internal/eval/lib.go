@@ -83,11 +83,19 @@ func (r *run) runEntry(c *libCall) any {
 }
 
 // fenv gives a record's formula the sizes of one call (04-library.md 4.2).
+// A weight is found by a pass over strings, so it is found only when the
+// formula asks for it, and the pass stops past the cap (weight.go).
 type fenv struct {
 	c                *libCall
+	r                *run // set by libSteps and libUnits
 	n, k, v, p, g    int64
 	resultW, elemsW  int64
 	keysW, walkSteps int64
+	// elems and keys, when set, are the values whose strings w(elements)
+	// and w(keys) weigh, in place of elemsW and keysW; keyMap, when set, is
+	// the map whose keys w(keys) weighs.
+	elems, keys []any
+	keyMap      any
 }
 
 func (f *fenv) Sym(s byte) int64 {
@@ -123,27 +131,32 @@ func (f *fenv) Weight(name string) int64 {
 	case "s":
 		if f.c.e.Receiver != "" {
 			if s, ok := f.c.recv.(string); ok {
-				return value.Weight(s)
+				return f.r.weightTo(s, f.r.weightCap())
 			}
 			return 0
 		}
 	case "result":
 		return f.resultW
 	case "elements":
+		if f.elems != nil {
+			return f.r.strW(f.elems)
+		}
 		return f.elemsW
 	case "keys":
+		if f.keys != nil {
+			return f.r.strW(f.keys)
+		}
+		if f.keyMap != nil {
+			g := f.r.weigher()
+			value.ForEachKey(f.keyMap, g.add)
+			return g.w
+		}
 		return f.keysW
 	case "arguments":
-		var w int64
-		for _, a := range f.c.args {
-			if s, ok := a.(string); ok {
-				w += value.Weight(s)
-			}
-		}
-		return w
+		return f.r.strW(f.c.args)
 	}
 	if s, ok := f.arg(name).(string); ok {
-		return value.Weight(s)
+		return f.r.weightTo(s, f.r.weightCap())
 	}
 	return 0
 }
@@ -160,6 +173,7 @@ func (f *fenv) Walk(string) int64         { return f.walkSteps }
 // so a charge allocates nothing. A formula calls no callback, so one fenv
 // serves every call.
 func (r *run) libSteps(c *libCall, f fenv, done int64) {
+	f.r = r
 	if q := &c.info.steps; q.kind != 0 {
 		r.step(q.eval(c, &f) - done)
 		return
@@ -169,6 +183,7 @@ func (r *run) libSteps(c *libCall, f fenv, done int64) {
 }
 
 func (r *run) libUnits(c *libCall, f fenv) {
+	f.r = r
 	if q := &c.info.units; q.kind != 0 {
 		r.unit(q.eval(c, &f))
 		return
@@ -241,13 +256,13 @@ func (q *quickFormula) eval(c *libCall, f *fenv) int64 {
 		return q.c0
 	case qSzRecv:
 		if s, ok := c.recv.(string); ok {
-			return value.Size(s)
+			return f.r.sizeOf(s)
 		}
 		return 0
 	case qSzArg:
 		if q.arg < len(c.args) {
 			if s, ok := c.args[q.arg].(string); ok {
-				return value.Size(s)
+				return f.r.sizeOf(s)
 			}
 		}
 		return 0
@@ -479,16 +494,6 @@ func (r *run) entryRange(c *libCall) {
 
 func (r *run) invalid(c *libCall, template string, params ...messages.Param) {
 	r.raise(fail("invalid-argument", template, c.span, params...))
-}
-
-func strW(vals []any) int64 {
-	var w int64
-	for _, v := range vals {
-		if s, ok := v.(string); ok {
-			w += value.Weight(s)
-		}
-	}
-	return w
 }
 
 // less is the order of 3.6 on two values of one ordered kind.
@@ -879,7 +884,9 @@ var implemented = map[string]libFunc{
 			r.invalid(c, "empty-search")
 		}
 		n := int64(occurrences(s, old, nil))
-		f := fenv{c: c, resultW: value.Weight(s) + n*(value.Weight(nw)-value.Weight(old))}
+		// The exact weight of s: the result's weight falls with it when new
+		// is lighter than old, so a weight cut at the cap would not do.
+		f := fenv{c: c, resultW: r.weight(s) + n*(value.Weight(nw)-value.Weight(old))}
 		r.charge(c, f)
 		var b strings.Builder
 		b.Grow(len(s) + int(n)*(len(nw)-len(old)))
@@ -904,7 +911,14 @@ var implemented = map[string]libFunc{
 		if n < 0 {
 			r.invalid(c, "negative-count", messages.Val("count", n))
 		}
-		r.charge(c, fenv{c: c, resultW: satMul(int64(n), value.Weight(s))})
+		// The result's weight is n times that of s: none when n is 0, and
+		// past the cap when s's is past the cap's nth part.
+		var w int64
+		if s != "" && n > 0 {
+			k := int64(n)
+			w = satMul(k, r.weightTo(s, r.weightCap()/k))
+		}
+		r.charge(c, fenv{c: c, resultW: w})
 		if s == "" || n == 0 {
 			// The count may not fit an int where an int has 32 bits.
 			return ""
@@ -1080,7 +1094,7 @@ var implemented = map[string]libFunc{
 	"list.max": func(r *run, c *libCall) any { return r.pickList(c, false) },
 	"list.sort": func(r *run, c *libCall) any {
 		vals := r.orderedElems(c)
-		r.charge(c, fenv{c: c, n: int64(len(vals)), elemsW: strW(vals)})
+		r.charge(c, fenv{c: c, n: int64(len(vals)), elems: vals})
 		idx := make([]int, len(vals))
 		for i := range idx {
 			idx[i] = i
@@ -1101,7 +1115,7 @@ var implemented = map[string]libFunc{
 			keys = append(keys, r.callback(c, lam, e, i))
 		}
 		r.ordered(c, n, func(i int) any { return keys[i] }, false)
-		f := fenv{c: c, n: int64(n), keysW: strW(keys)}
+		f := fenv{c: c, n: int64(n), keys: keys}
 		r.libSteps(c, f, 2*int64(n))
 		r.libUnits(c, f)
 		idx := make([]int, n)
@@ -1118,7 +1132,7 @@ var implemented = map[string]libFunc{
 	"list.groupBy": func(r *run, c *libCall) any {
 		lam, n := c.args[0].(*fn), c.n()
 		groups := map[string][]any{}
-		var w int64
+		w := r.weigher()
 		for i := 0; i < n; i++ {
 			e := c.elem(r, i)
 			k := r.callback(c, lam, e, i)
@@ -1126,10 +1140,10 @@ var implemented = map[string]libFunc{
 			if !ok {
 				r.raise(fail("wrong-kind", "result", c.span, messages.Word("name", c.e.Name), messages.Val("kind", k)))
 			}
-			w += value.Weight(ks)
+			w.add(ks)
 			groups[ks] = append(groups[ks], e)
 		}
-		f := fenv{c: c, n: int64(n), g: int64(len(groups)), keysW: w}
+		f := fenv{c: c, n: int64(n), g: int64(len(groups)), keysW: w.w}
 		r.libSteps(c, f, 2*int64(n))
 		r.libUnits(c, f)
 		out := make(map[string]any, len(groups))
@@ -1141,7 +1155,7 @@ var implemented = map[string]libFunc{
 	"list.toMap": func(r *run, c *libCall) any {
 		n := c.n()
 		keys, vals := make([]string, 0, min(n, 256)), make([]any, 0, min(n, 256))
-		var w int64
+		w := r.weigher()
 		name := messages.Word("name", c.e.Name)
 		for i := 0; i < n; i++ {
 			e := c.elem(r, i)
@@ -1163,9 +1177,9 @@ var implemented = map[string]libFunc{
 			}
 			keys = append(keys, ks)
 			vals = append(vals, v)
-			w += value.Weight(ks)
+			w.add(ks)
 		}
-		r.charge(c, fenv{c: c, n: int64(n), keysW: w})
+		r.charge(c, fenv{c: c, n: int64(n), keysW: w.w})
 		out := make(map[string]any, n)
 		for i, k := range keys {
 			out[k] = vals[i]
@@ -1174,7 +1188,7 @@ var implemented = map[string]libFunc{
 	},
 	"list.unique": func(r *run, c *libCall) any {
 		vals := r.orderedElems(c)
-		r.libSteps(c, fenv{c: c, n: int64(len(vals)), elemsW: strW(vals)}, 0)
+		r.libSteps(c, fenv{c: c, n: int64(len(vals)), elems: vals}, 0)
 		seen := make(map[any]bool, len(vals))
 		out := []any{}
 		for _, v := range vals {
@@ -1243,7 +1257,7 @@ var implemented = map[string]libFunc{
 	"list.join": func(r *run, c *libCall) any {
 		n, sep := c.n(), c.args[0].(string)
 		parts := make([]string, 0, min(n, 256))
-		var w int64
+		w := r.weigher()
 		for i := 0; i < n; i++ {
 			e := c.elem(r, i)
 			s, ok := e.(string)
@@ -1251,12 +1265,12 @@ var implemented = map[string]libFunc{
 				r.elemFail(i+1, fail("wrong-kind", "element", c.span, messages.Word("name", c.e.Name), messages.Val("kind", e)))
 			}
 			parts = append(parts, s)
-			w += value.Weight(s)
+			w.add(s)
 		}
-		if n > 1 {
-			w += int64(n-1) * value.Weight(sep)
+		if n > 1 && w.w <= w.cap {
+			w.w += satMul(int64(n-1), r.weightTo(sep, w.cap))
 		}
-		r.charge(c, fenv{c: c, n: int64(n), resultW: w})
+		r.charge(c, fenv{c: c, n: int64(n), resultW: w.w})
 		return strings.Join(parts, sep)
 	},
 
@@ -1320,7 +1334,7 @@ func (r *run) orderedElems(c *libCall) []any {
 
 func (r *run) pickList(c *libCall, min bool) any {
 	vals := r.orderedElems(c)
-	r.charge(c, fenv{c: c, n: int64(len(vals)), elemsW: strW(vals)})
+	r.charge(c, fenv{c: c, n: int64(len(vals)), elems: vals})
 	if len(vals) == 0 {
 		return nil
 	}
@@ -1334,7 +1348,7 @@ func (r *run) pickList(c *libCall, min bool) any {
 }
 
 func (r *run) substring(c *libCall, s string) any {
-	r.charge(c, fenv{c: c, resultW: value.Weight(s)})
+	r.charge(c, fenv{c: c, resultW: r.weightTo(s, r.weightCap())})
 	return s
 }
 
@@ -1374,7 +1388,7 @@ func (r *run) pad(c *libCall, start bool) any {
 		copies, remCount = m/fr, m%fr
 		remW = runePrefixW(fill, int(remCount))
 	}
-	w := value.Weight(s) + satMul(copies, fw) + remW
+	w := r.weightTo(s, r.weightCap()) + satMul(copies, fw) + remW
 	r.charge(c, fenv{c: c, resultW: w})
 	var b strings.Builder
 	var padding, rem string
@@ -1397,9 +1411,7 @@ func (r *run) pad(c *libCall, start bool) any {
 
 func (r *run) sortedKeys(c *libCall) []string {
 	n := value.Len(c.recv)
-	var w int64
-	value.ForEachKey(c.recv, func(k string) { w += value.Weight(k) })
-	r.charge(c, fenv{c: c, n: int64(n), keysW: w})
+	r.charge(c, fenv{c: c, n: int64(n), keyMap: c.recv})
 	return value.Keys(c.recv)
 }
 

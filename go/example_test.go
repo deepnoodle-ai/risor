@@ -77,9 +77,12 @@ func Example_func() {
 	}
 	fmt.Println(account.Type)
 	fmt.Println(upper.Type)
+	// A *Account may be nil, so account gives Account | null: the program
+	// tests for null before it calls a method.
 	expr, err := risor.Parse(`
 const a = account(id);
-{owner: upper(a.name()), balance: a.balance(), canPay: a.canPay(500)}`)
+if (a == null) { null }
+else { {owner: upper(a.name()), balance: a.balance(), canPay: a.canPay(500)} }`)
 	if err != nil {
 		panic(err)
 	}
@@ -92,7 +95,7 @@ const a = account(id);
 	_, err = prog.Run(context.Background(), risor.Map{"id": "bob"})
 	fmt.Println(err)
 	// Output:
-	// (id: string) => Account !
+	// (id: string) => Account | null !
 	// (a1: string) => string
 	// map[balance:1250 canPay:true owner:ADA] <nil>
 	// run function-error at [2, 11, 2, 22]: no account "bob"

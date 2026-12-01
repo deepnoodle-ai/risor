@@ -539,7 +539,7 @@ makes steps 0 to 5 with T = D(H).
    `UnmarshalText`; an error from it is `not-conforming` at the path. A type
    that implements `json.Unmarshaler` takes the JSON text (4) of the value at
    that place through `UnmarshalJSON`.
-8. A type registered as opaque (F1 6.2, first row) refuses every value
+8. A type registered as opaque (F1 6.2, the `Opaque` row) refuses every value
    (6.1 item 8).
 9. A value decoded into an interface is `nil`, `bool`, `float64`, `string`,
    `[]any` or `map[string]any`.
