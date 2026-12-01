@@ -356,6 +356,40 @@
    }
   },
   {
+   "name": "union variants 2: a host named type of three variants, written in a program type, is counted there",
+   "source": "blob is UnA",
+   "env": "{blob: any}",
+   "vars": {
+    "blob": {
+     "k": "a"
+    }
+   },
+   "types": [
+    {
+     "name": "UnA",
+     "type": "{k: \"a\"} | {k: \"b\"} | {k: \"c\"}"
+    }
+   ],
+   "limits": {
+    "variants": 2
+   },
+   "expect": {
+    "phase": "check",
+    "diagnostics": [
+     {
+      "code": "check-limit",
+      "span": [
+       1,
+       9,
+       1,
+       12
+      ],
+      "message": "the union here has more than 2 variants"
+     }
+    ]
+   }
+  },
+  {
    "name": "union variants 2: a Unite past the limit gives no fact",
    "source": "blob is UnA || blob is UnC ? blob : null",
    "env": "{blob: any}",
