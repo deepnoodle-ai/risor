@@ -1436,12 +1436,20 @@ fn named_list(items: &[(String, Item)], outside: &Names) -> Vec<Result<Ty, Strin
             if errs.is_empty() {
                 let ds: Vec<Ty> = defs.iter().map(|d| d.clone().unwrap_or_default()).collect();
                 table.set(ds.clone());
+                // F17 12.2 item 9: a recursive item whose definition is
+                // `any`; item 6 is then not applied.
                 for &i in comp {
-                    if let Some(name) = beside_its_kind(&ds[idx(i) as usize]) {
+                    if ds[idx(i) as usize].any {
                         errs.push((
                             i,
-                            format!("{name} shares a kind with another type of its union"),
+                            format!("{} refers to itself, but its type is any", items[i].0),
                         ));
+                    }
+                }
+                let walked: &[usize] = if errs.is_empty() { comp } else { &[] };
+                for &i in walked {
+                    if let Some((name, at)) = beside_its_kind(&ds[idx(i) as usize]) {
+                        errs.push((i, at.message(&name)));
                         continue;
                     }
                     // F17 12.6 item 1: the definition is tested with each

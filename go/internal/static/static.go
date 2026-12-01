@@ -534,16 +534,30 @@ func (w *walker) resolveTypeLines(lines []*syntax.TypeLine) {
 			ok = false
 		}
 		if ok {
-			// 12.2 item 6: a reference of the component beside a type of its
-			// kind, once for each line, at its name.
+			// 12.2 item 9: a recursive line whose definition is any, on each
+			// such line. Item 6 is then not applied, and the other lines of
+			// the component fail with no diagnostic of their own.
 			for _, i := range c {
-				if nm, bad := b.SharedIn(i); bad {
-					res[i].diags = append(res[i].diags, Diag{Code: "circular-type", Span: lines[i].NameSpan, Tmpl: "union", Params: []messages.Param{nameP(nm.Name)}})
+				if b.AnyDef(i) {
+					res[i].diags = append(res[i].diags, Diag{Code: "circular-type", Span: lines[i].NameSpan, Tmpl: "any", Params: []messages.Param{nameP(names[i])}})
 					ok = false
 				}
 			}
-		} else {
-			ok = false
+		}
+		if ok {
+			// 12.2 item 6: a reference of the component beside a type of its
+			// kind, in a definition or in the flat of a union of one, once
+			// for each line, at its name.
+			for _, i := range c {
+				if nm, f := b.SharedIn(i); f != types.FaultNone {
+					tmpl := "union"
+					if f == types.FaultField {
+						tmpl = "field"
+					}
+					res[i].diags = append(res[i].diags, Diag{Code: "circular-type", Span: lines[i].NameSpan, Tmpl: tmpl, Params: []messages.Param{nameP(nm.Name)}})
+					ok = false
+				}
+			}
 		}
 		if !ok {
 			for _, i := range c {

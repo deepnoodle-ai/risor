@@ -53,8 +53,33 @@ func alts(t *Type) []*Type {
 	return out
 }
 
+// SurelyFitsFact is SurelyFits for a rule of facts (F17 12.5 item 10): a
+// test that passes the bound of pairs does not hold, and ends nothing.
+func SurelyFitsFact(s, t *Type) (ok bool) {
+	if Guard(func() { ok = SurelyFits(s, t) }) {
+		return false
+	}
+	return ok
+}
+
+// OneFactType reports whether two facts of F4 6.4 item 3 are about one
+// type (F17 12.5 item 10, R418): the two are identical as written, or the
+// same by structure with no reference at any depth of either. It enters no
+// pair.
+func OneFactType(a, b *Type) bool {
+	if identical(a, b) {
+		return true
+	}
+	if hasDeepRefs(a) || hasDeepRefs(b) {
+		return false
+	}
+	return Equal(a, b)
+}
+
 // WithoutType is without(X, T): the type left of X when a value of type X
-// is known not to conform to T.
+// is known not to conform to T. It applies a does-not-conform fact, so a
+// test in it that passes the bound of pairs does not hold, and the
+// alternative or the variant stays (F17 12.5 item 10).
 func WithoutType(x, t *Type) *Type {
 	if x.IsAny() {
 		return Any
@@ -78,7 +103,7 @@ func WithoutType(x, t *Type) *Type {
 	var left []*Record // the variants left, which may form a smaller union
 	tu := t.u()        // the strings T takes through a reference count too
 	for _, a := range alts(x) {
-		if SurelyFits(a, t) {
+		if SurelyFitsFact(a, t) {
 			continue
 		}
 		if a.rec != nil {
@@ -100,7 +125,13 @@ func WithoutType(x, t *Type) *Type {
 		out = Join(out, a)
 	}
 	if len(left) > 0 {
-		out = WithMap(out, MapOfVariants(left))
+		var m *Type
+		if Guard(func() { m = MapOfVariants(left) }) {
+			// The flat of the variants left passes the bound: no variant
+			// is dropped, which narrows less (12.5 item 10).
+			m = x
+		}
+		out = WithMap(out, m)
 	}
 	return withRefs(out, kept)
 }

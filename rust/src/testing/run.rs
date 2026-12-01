@@ -3303,12 +3303,44 @@ impl crate::check::ty::TypeNames for Atoms<'_> {
     }
 }
 
-/// A type with each reference, at any depth, an atom of its name.
+/// A type with each reference, at any depth, an atom of its name, and the
+/// flat of each union made again from its variants with the atoms (F5 2.3).
+/// A case's type is compared by structure (F17 12.6 item 5), and the
+/// structure of a union is its variants (F5 2.5): the flat the checker made
+/// with complete references, which a Join follows (12.5 item 4), can differ
+/// from the flat of the same variants written with atoms.
 fn atoms(t: &crate::check::ty::Ty) -> crate::check::ty::Ty {
-    use crate::check::ty::{map_refs, Memo, Ref};
-    map_refs(
-        t,
-        &mut |r: &Ref| Some(Ref::atom(r.name())),
-        &mut Memo::default(),
-    )
+    use crate::check::ty::{join_rec, Rec, Ref};
+    use std::sync::Arc;
+    fn rec(r: &Rec) -> Rec {
+        let mut o = r.clone();
+        for f in o.fields.values_mut() {
+            f.ty = atoms(&f.ty);
+        }
+        o.rest = atoms(&r.rest);
+        for (b, f) in o.fills.values_mut() {
+            *b = atoms(b);
+            *f = atoms(f);
+        }
+        o
+    }
+    let mut out = t.clone();
+    out.refs = t.refs.iter().map(|r| Ref::atom(r.name())).collect();
+    if let Some(e) = &t.list {
+        out.list = Some(Arc::new(atoms(e)));
+    }
+    match (&t.variants, &t.map) {
+        (Some(vs), _) => {
+            let vs: Vec<Rec> = vs.iter().map(rec).collect();
+            let mut flat = vs[0].clone();
+            for v in &vs[1..] {
+                flat = join_rec(&flat, v);
+            }
+            out.map = Some(Arc::new(flat));
+            out.variants = Some(Arc::new(vs));
+        }
+        (None, Some(m)) => out.map = Some(Arc::new(rec(m))),
+        (None, None) => {}
+    }
+    out
 }

@@ -1235,7 +1235,7 @@ This entry is added to `suite/messages-entry-points.json` (9.1):
 
 With this slice, the check codes an implementation can report are 33 (Core's
 28, `never-conforms`, `untagged-union`, `name-clash`, `circular-type`,
-`bad-export`), with 90 check templates in all.
+`bad-export`), with 93 check templates in all.
 
 #### Narrowed `parse` code
 
@@ -1343,7 +1343,7 @@ Each element of `expect.entries` is an object with:
 | `03-host.md` 3.2.1, 3.7.3, 3.10, 3.11 | The Call stage, `Entries`, `no-result`, `no-input-record`, case fields and package order (12.5, 12.6, 12.10) |
 | `05-types.md` 16.2, 22; F16 3.1, 3.4 | `bad-export` static rule, entry points checked once, per-entry expected results (12.3) |
 | F2 3 | Analysis of `export const` and result-less programs (12.7) |
-| F8 2.7 E18, 3.1, 3.4 | Narrowed `export-statement`, new text, 90 check templates (12.2, 12.9) |
+| F8 2.7 E18, 3.1, 3.4 | Narrowed `export-statement`, new text, 93 check templates (12.2, 12.9) |
 | F12 2.8, 3 | Formatting, completion and hover for `export const` and result-less programs (12.8) |
 | F16 11.2, 11.7 | Doc comment attaches at `export`; `Entries` reads descriptions (12.2, 12.6, 12.8) |
 

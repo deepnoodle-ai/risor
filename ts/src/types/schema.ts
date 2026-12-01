@@ -39,6 +39,13 @@ function fail(msg: string): never {
   throw new SchemaError(msg);
 }
 
+/** The message of a reference beside a type of its kind (f17 12.2 item 6), in a type or in the flat of a union. */
+function besideMessage(b: { ref: Ref; template: "union" | "field" }): string {
+  return b.template === "field"
+    ? `the reference ${b.ref.name} shares a kind with another type of the same field in another variant`
+    : `the reference ${b.ref.name} stands beside a type of its kind`;
+}
+
 // ---- literal types (3.4) -----------------------------------------------------------
 
 /** The literal type of a JSON value (3.4). */
@@ -227,17 +234,22 @@ class Mapper {
       for (const { ref } of this.recursive.values()) ref.def = close(ref.def!, memo);
     }
     if (typeDepth(t) > MAX_DEPTH) fail("the type is deeper than 64");
+    // f17 12.4 item 5: 12.2 item 9, a definition that is any (R413).
+    for (const { ref } of this.recursive.values()) {
+      if (isAny(ref.def!)) fail(`the type ${ref.name} refers to itself, but its type is any`);
+    }
     // The schema's own type holds no reference beside a type of its kind either: in `anyOf` a reference stood
     // beside the other branches while it was not complete (f17 12.4 item 4), and with its definition known
-    // the type would read as two alternatives of one kind, as a definition would (12.2 item 6, R304).
+    // the type would read as two alternatives of one kind, as a definition would (12.2 item 6, R304). So
+    // does the flat of a union of it, whose Joins were made while no definition was known (R412).
     if (this.recursive.size > 0) {
       const beside = besideRef(t);
-      if (beside !== null) fail(`the reference ${beside.name} stands beside a type of its kind`);
+      if (beside !== null) fail(besideMessage(beside));
     }
     for (const { ref } of this.recursive.values()) {
       // f17 12.4 item 5: 12.2 item 6, then each definition's depth and size (12.6).
       const beside = besideRef(ref.def!);
-      if (beside !== null) fail(`the reference ${beside.name} stands beside a type of its kind`);
+      if (beside !== null) fail(besideMessage(beside));
       if (typeDepth(ref.def!) > MAX_DEPTH) fail(`the type ${ref.name} is deeper than 64`);
       if (typeSize(ref.def!) > SIZE_LIMIT) fail(`the type ${ref.name} is larger than 100,000`);
     }

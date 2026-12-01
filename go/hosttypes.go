@@ -469,7 +469,13 @@ func (d *deriver) nameOf(rt reflect.Type) (*types.Named, error) {
 
 // setDefs sets the definitions of the recursive types derived (F17 12.4).
 func (d *deriver) setDefs() error {
-	if n, bad := types.SetDefs(d.order, d.defs); bad {
+	switch n, f := types.SetDefs(d.order, d.defs); f {
+	case types.FaultNone:
+	case types.FaultAny:
+		return fmt.Errorf("%s refers to itself, but its type is any", n.Name)
+	case types.FaultField:
+		return fmt.Errorf("%s shares a kind with another type of the same field in another variant", n.Name)
+	default:
 		return fmt.Errorf("%s shares a kind with another type where it stands", n.Name)
 	}
 	// 12.4 item 5: each definition is tested once it is set. Replacing the

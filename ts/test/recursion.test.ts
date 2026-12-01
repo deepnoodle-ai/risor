@@ -174,12 +174,25 @@ describe("recursive types: the review of PR #677", () => {
     assert.throws(() => typeFromSchema(wrapped(63)), (e: unknown) => e instanceof RisorError && e.diagnostics[0].code === "bad-type");
   });
 
-  test("a map's rest that is a reference to any reads by a computed key as map<any> does (f17 12.5)", () => {
-    const sitesOf = (rest: string) => {
-      const env = createEnv({ namedTypes: [{ name: "Top", type: "any | Top[]" }], varRecord: `{m: map<${rest}>, k: string}` });
-      return env.check(parse("m[k]")).sites.map((x) => x.class);
-    };
-    assert.deepEqual(sitesOf("Top"), sitesOf("any"));
+  test("a recursive named type or schema whose definition is any is bad-type (f17 12.2 item 9, 12.4 item 5)", () => {
+    assert.equal(declareCode(() => createEnv({ namedTypes: [{ name: "Top", type: "any | Top[]" }] })), "bad-type");
+    assert.throws(() => typeFromSchema({ anyOf: [true, { type: "array", items: { $ref: "#" } }] }), (e: unknown) => e instanceof RisorError && e.diagnostics[0].code === "bad-type");
+  });
+
+  test("a schema's own union whose field is a reference in one variant and a record in another is bad-type (f17 12.2 item 6, 12.4 item 5)", () => {
+    const obj = (properties: Record<string, unknown>, required: string[]) => ({ type: "object", properties, required, additionalProperties: false });
+    const node = obj({ kids: { type: "array", items: { $ref: "#/$defs/node" } } }, ["kids"]);
+    const variants = (x: unknown) => [obj({ k: { const: "a" }, x: { $ref: "#/$defs/node" } }, ["k", "x"]), obj({ k: { const: "b" }, x }, ["k", "x"])];
+    // The root is no recursive type, but the flat of its union was joined while Node was not complete.
+    assert.throws(() => typeFromSchema({ $defs: { node }, oneOf: variants(obj({ y: { type: "integer" } }, ["y"])) }), (e: unknown) => e instanceof RisorError && e.diagnostics[0].code === "bad-type");
+    const env = createEnv({ varSchemas: { v: { schema: { $defs: { node }, oneOf: variants({ type: "integer" }) } } } });
+    assert.equal(env.check(parse("v.x")).type.toString(), "int | Node");
+  });
+
+  test("assist checks a lambda whose text the repair ended: an inserted token is no text of the lambda (05 20.3, f12 3.3)", () => {
+    const env = createEnv({});
+    const c = env.complete("const qf = (n: int): int => { const qh = 2; q", { line: 1, column: 46 });
+    assert.deepEqual(c.items.map((i) => [i.label, i.detail]), [["qh", "int"], ["qf", null]]);
   });
 
   test("a schema place met again as a part of the schema that holds it needs no pointer to be named (f17 12.4 item 2)", () => {

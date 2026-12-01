@@ -92,8 +92,8 @@ func Map(root any, o Options, rootName string) (t *types.Type, err error) {
 	if len(m.order) > 0 {
 		// F17 12.4 item 5 (R316): the schema's own type follows 12.2 item 6
 		// too, so that every type a description prints reads back.
-		if n, bad := types.SharedDeep(t); bad {
-			m.fail("%s shares a kind with another type of its union; give the union a definition of its own", n.Name)
+		if n, f := types.SharedDeep(t); f != types.FaultNone {
+			m.fault(n, f)
 		}
 	}
 	t = types.Close(t)
@@ -118,8 +118,8 @@ func (m *mapper) setDefs() {
 	for i, k := range m.order {
 		ns[i], defs[i] = m.named[k], m.defs[k]
 	}
-	if n, bad := types.SetDefs(ns, defs); bad {
-		m.fail("%s shares a kind with another type of its union; give the union a definition of its own", n.Name)
+	if n, f := types.SetDefs(ns, defs); f != types.FaultNone {
+		m.fault(n, f)
 	}
 	for _, n := range ns {
 		if types.Size(n.Def()) > types.MaxSize {
@@ -129,6 +129,18 @@ func (m *mapper) setDefs() {
 			m.fail("the type of %s is deeper than %d", n.Name, MaxDepth)
 		}
 	}
+}
+
+// fault fails the mapping for a recursive definition that F17 12.2 item 6
+// or item 9 refuses (12.4 item 5).
+func (m *mapper) fault(n *types.Named, f types.Fault) {
+	switch f {
+	case types.FaultAny:
+		m.fail("%s refers to itself, but its type is any; remove any from it, or write any alone", n.Name)
+	case types.FaultField:
+		m.fail("%s shares a kind with another type of the same field in another variant; give the field one type in every variant, or a definition of its own", n.Name)
+	}
+	m.fail("%s shares a kind with another type of its union; give the union a definition of its own", n.Name)
 }
 
 // nameOf is the reference to a target met while it is being mapped (F17

@@ -203,11 +203,21 @@ func (e *Env) namedEnv() {
 			ok = false
 		}
 		if ok {
-			// 12.2 item 6: a reference of the component beside a type of
-			// its kind.
+			// 12.2 item 9: a recursive named type whose definition is any.
+			// Item 6 is then not applied to the component.
 			for _, i := range c {
-				if n, bad := b.SharedIn(i); bad && errs[i] == "" {
-					errs[i] = fmt.Sprintf("%s shares a kind with another type of its union; give the union a named type of its own", n.Name)
+				if b.AnyDef(i) && errs[i] == "" {
+					errs[i] = anyDefMsg(names[i])
+					ok = false
+				}
+			}
+		}
+		if ok {
+			// 12.2 item 6: a reference of the component beside a type of
+			// its kind, in a definition or in the flat of a union of one.
+			for _, i := range c {
+				if n, f := b.SharedIn(i); f != types.FaultNone && errs[i] == "" {
+					errs[i] = faultMsg(n, f)
 				}
 			}
 			for _, i := range c {
@@ -215,8 +225,6 @@ func (e *Env) namedEnv() {
 					ok = false
 				}
 			}
-		} else {
-			ok = false
 		}
 		if !ok {
 			for _, i := range c {
@@ -240,6 +248,21 @@ func (e *Env) namedEnv() {
 		}
 	}
 	e.named = kept
+}
+
+// faultMsg is the text of a bad-type for a reference beside a type of its
+// kind (F17 12.2 item 6): in a definition, or in the flat of a union.
+func faultMsg(n *types.Named, f types.Fault) string {
+	if f == types.FaultField {
+		return fmt.Sprintf("%s shares a kind with another type of the same field in another variant; give the field one type in every variant, or a named type of its own", n.Name)
+	}
+	return fmt.Sprintf("%s shares a kind with another type of its union; give the union a named type of its own", n.Name)
+}
+
+// anyDefMsg is the text of a bad-type for a recursive type whose
+// definition is any (F17 12.2 item 9).
+func anyDefMsg(name string) string {
+	return fmt.Sprintf("%s refers to itself, but its type is any; remove any from it, or write any alone", name)
 }
 
 // checkGiven tests a named type given by schema or by Type.

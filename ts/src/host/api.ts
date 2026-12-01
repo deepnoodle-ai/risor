@@ -746,7 +746,7 @@ let envExpectedTypeFn: (env: Env, e: Expected) => InnerType;
 let envTypeOfTextFn: (env: Env, text: string, atoms?: Map<string, InnerRef>) => InnerType;
 let envDeclaredTypeFn: (env: Env, text: string) => InnerType;
 let envResolveEntryExpected: (env: Env, entryExpected: Record<string, EntryExpected> | undefined) => Map<string, InnerType>;
-let envAssistCheckFn: (env: Env, program: A.Program, expected?: Expected) => { resolution: Resolution; check: import("../types/check.ts").CheckResult };
+let envAssistCheckFn: (env: Env, program: A.Program, expected: Expected | undefined, sourceLength: number) => { resolution: Resolution; check: import("../types/check.ts").CheckResult };
 let envCompileParts: (env: Env) => { staticEnv: StaticEnv; checkEnv: CheckEnv; compileEnv: CompileEnv };
 
 /**
@@ -845,7 +845,7 @@ export class Env<V = any, N = any> {
     envTypeOfTextFn = (env, text, atoms) => env.#typeOfText(text, atoms);
     envDeclaredTypeFn = (env, text) => env.#declaredType(text);
     envResolveEntryExpected = (env, entryExpected) => env.#resolveEntryExpected(entryExpected);
-    envAssistCheckFn = (env, program, expected) => env.#assistCheck(program, expected);
+    envAssistCheckFn = (env, program, expected, sourceLength) => env.#assistCheck(program, expected, sourceLength);
     envCompileParts = (env) => ({ staticEnv: env.#staticEnv, checkEnv: env.#checkEnv, compileEnv: env.#compileEnv });
   }
 
@@ -1087,7 +1087,12 @@ export class Env<V = any, N = any> {
     return { type: typeOf(c.type, this.#classifier), sites: sitesOf(c.sites, src), entries };
   }
 
-  #assistCheck(program: A.Program, expected?: Expected): { resolution: Resolution; check: import("../types/check.ts").CheckResult } {
+  /**
+   * The check of a program that assist repaired (f12 3.3). `sourceLength`: the
+   * code points of its source; a token the repair inserted stands past them,
+   * and is no text of a lambda (05 20.3).
+   */
+  #assistCheck(program: A.Program, expected: Expected | undefined, sourceLength: number): { resolution: Resolution; check: import("../types/check.ts").CheckResult } {
     let exp: CheckExpected = { kind: "none" };
     try {
       exp = this.#expected(expected);
@@ -1095,7 +1100,7 @@ export class Env<V = any, N = any> {
       exp = { kind: "none" };
     }
     const s = staticRules(program, this.#staticEnv);
-    const c = check(program, s.resolution, this.#checkEnv, exp, s.diagnostics);
+    const c = check(program, s.resolution, this.#checkEnv, exp, s.diagnostics, undefined, undefined, sourceLength);
     return { resolution: s.resolution, check: c };
   }
 

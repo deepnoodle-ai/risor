@@ -108,12 +108,19 @@ pub fn check_with_entries(
     let t = c.program(expected);
     // F17 12.5 item 7: past the bound of pairs the check ends, with one
     // `check-limit` on the innermost node in progress; the diagnostics of
-    // the static rules stand.
-    if w.passed() {
-        let span = c
-            .limit_at
-            .unwrap_or_else(|| parsed.ast.span(parsed.ast.root));
-        let msg = crate::messages::build("check-limit", "pairs", &[]);
+    // the static rules stand. So it does past the lambda text of 20.3: a
+    // check that ended there counts no pair after (`Checker::add_text`).
+    let ended = match c.text_end {
+        Some(span) => Some((span, "text")),
+        None if w.passed() => Some((
+            c.limit_at
+                .unwrap_or_else(|| parsed.ast.span(parsed.ast.root)),
+            "pairs",
+        )),
+        None => None,
+    };
+    if let Some((span, template)) = ended {
+        let msg = crate::messages::build("check-limit", template, &[]);
         let mut diags = r.diags.clone();
         diags.push(Diagnostic::at(
             Phase::Check,
@@ -316,6 +323,11 @@ struct Checker<'a> {
     lambda_facts: HashMap<u32, Vec<Path>>,
     uses: HashMap<u32, usize>,
     body_checks: usize,
+    /// 20.3, the lambda text: the code points of lambda text counted.
+    text: u64,
+    /// 20.3 item 5: where the event that took the text past its limit is.
+    /// The check has then ended.
+    text_end: Option<Range>,
     offset: i32,
     error_ty: Ty,
     /// How many places whose sites are dropped (a `try` body, the check of
@@ -365,6 +377,9 @@ enum FnResult {
 fn takes_any(t: &Ty) -> bool {
     t.any || (!t.refs.is_empty() && t.view().any)
 }
+
+/// 20.3: the code points of lambda text a program may check.
+const TEXT_LIMIT: u64 = 4_194_304;
 
 fn whole(v: f64) -> bool {
     crate::value::is_whole(v)
@@ -470,6 +485,8 @@ impl<'a> Checker<'a> {
             lambda_facts: HashMap::new(),
             uses,
             body_checks: 0,
+            text: 0,
+            text_end: None,
             offset: 0,
             error_ty: Ty::rec(Rec {
                 fields,
@@ -497,6 +514,31 @@ impl<'a> Checker<'a> {
         if self.limit_at.is_none() && passed() {
             self.limit_at = Some(span);
         }
+    }
+
+    /// Whether the check has ended: past the bound of pairs (F17 12.5 item
+    /// 7) or past the lambda text (20.3 item 5).
+    fn ended(&self) -> bool {
+        self.text_end.is_some() || passed()
+    }
+
+    /// 20.3, the lambda text: an event that checks the body of the lambda
+    /// `l` adds its length, the code points in the span of its `Lambda`
+    /// node (item 1; a `Range` counts code points). `false` when the body
+    /// is not to be checked: the check has ended, or this event takes the
+    /// sum past the limit, which is then `check-limit` on `at` and ends the
+    /// check (item 5).
+    fn add_text(&mut self, l: NodeId, at: Range) -> bool {
+        if self.ended() {
+            return false;
+        }
+        let s = self.span(l);
+        self.text += u64::from(s.end - s.start);
+        if self.text > TEXT_LIMIT {
+            self.text_end = Some(at);
+            return false;
+        }
+        true
     }
 
     fn rejects(&self, class: &str) -> bool {
@@ -753,7 +795,7 @@ impl<'a> Checker<'a> {
             t = match &f.kind {
                 FactKind::NonNull | FactKind::Null => t,
                 FactKind::Is(c, _) => {
-                    if fits(&t, c) == Some(false) {
+                    if of_facts(|| fits(&t, c)) == Some(Some(false)) {
                         t
                     } else {
                         c.clone()
@@ -898,53 +940,7 @@ impl<'a> Checker<'a> {
                 if op == BinaryOp::And {
                     (union(ts), inter(fs))
                 } else {
-                    // F4 6.4 item 4: one conforms fact about a path on each
-                    // side gives one, of the Join of their types.
-                    let mut joined: Vec<Path> = Vec::new();
-                    if let Some(first) = ts.first() {
-                        for f in first {
-                            let FactKind::Is(_, field) = f.kind else {
-                                continue;
-                            };
-                            let mut acc: Option<Ty> = Some(Ty::never());
-                            for side in &ts {
-                                let mine: Vec<&Path> = side
-                                    .iter()
-                                    .filter(|g| {
-                                        matches!(g.kind, FactKind::Is(..))
-                                            && g.root == f.root
-                                            && g.keys == f.keys
-                                    })
-                                    .collect();
-                                match (mine.as_slice(), acc.as_mut()) {
-                                    ([g], Some(a)) => {
-                                        if let FactKind::Is(t, _) = &g.kind {
-                                            // F5 5.4: Unite, not Join.
-                                            *a = unite(a, t);
-                                        }
-                                    }
-                                    _ => acc = None,
-                                }
-                            }
-                            if let Some(t) = acc {
-                                joined.push(Path {
-                                    root: f.root.clone(),
-                                    keys: f.keys.clone(),
-                                    kind: FactKind::Is(t, field),
-                                });
-                            }
-                        }
-                    }
-                    let mut t: Vec<Path> = inter(ts)
-                        .into_iter()
-                        .filter(|p| !matches!(p.kind, FactKind::Is(..)))
-                        .collect();
-                    for j in joined {
-                        if !t.contains(&j) {
-                            t.insert(0, j);
-                        }
-                    }
-                    (t, union(fs))
+                    (or_true(ts), union(fs))
                 }
             }
             _ => (vec![], vec![]),
@@ -1038,16 +1034,27 @@ impl<'a> Checker<'a> {
             keys: p.keys.clone(),
             kind: k,
         };
-        let h = hit(&t, &f, set);
-        let a = all_of(&t, &f, set);
+        // F17 12.5 item 10: a rule of facts never ends the check. Where a
+        // test of hit or all, or the flat of the variants either leaves,
+        // passes the bound, the test of the field gives no fact about the
+        // path, true or false.
+        let Some((held_ty, failed_ty)) = of_facts(|| {
+            let h = hit(&t, &f, set);
+            let a = all_of(&t, &f, set);
+            let held = (!h.is_empty()).then(|| variants_ty(h));
+            let failed = (!a.is_empty()).then(|| variants_ty(a));
+            (held, failed)
+        }) else {
+            return (vec![], vec![]);
+        };
         let mut held = Vec::new();
-        if !h.is_empty() {
-            held.push(fact(FactKind::Is(variants_ty(h), true)));
+        if let Some(v) = held_ty {
+            held.push(fact(FactKind::Is(v, true)));
             held.push(fact(FactKind::NonNull));
         }
         let mut failed = Vec::new();
-        if !a.is_empty() {
-            failed.push(fact(FactKind::IsNot(variants_ty(a), true)));
+        if let Some(v) = failed_ty {
+            failed.push(fact(FactKind::IsNot(v, true)));
         }
         if eq {
             (held, failed)
@@ -1117,8 +1124,9 @@ impl<'a> Checker<'a> {
     }
 
     fn synth(&mut self, id: NodeId) -> Ty {
-        // F17 12.5 item 7: past the bound of pairs the check ends.
-        if passed() {
+        // F17 12.5 item 7: past the bound of pairs the check ends; so it
+        // does past the lambda text (20.3 item 5).
+        if self.ended() {
             return Ty::never();
         }
         self.reach(id);
@@ -1520,6 +1528,11 @@ impl<'a> Checker<'a> {
         self.body_checks += 1;
         if self.body_checks > 1000 {
             self.diag("check-limit", span, "bodies", &[]);
+            self.once_result.insert(l.0, Ty::never());
+            return;
+        }
+        // 20.3, the lambda text: the one check adds the lambda's length.
+        if !self.add_text(l, span) {
             self.once_result.insert(l.0, Ty::never());
             return;
         }
@@ -1971,7 +1984,7 @@ impl<'a> Checker<'a> {
         let mut nleft: Vec<Path> = self.null_facts(n);
         // The facts of the left operand, carried along a chain of `&&` and
         // `||` so that a long chain costs no more than its length (20.6).
-        let mut carried: Option<(Vec<Path>, Vec<Path>)> = None;
+        let mut carried: Option<(TrueFacts, Vec<Path>)> = None;
         while let Some(b) = stack.pop() {
             let (op, x, y) = match self.kind(b) {
                 NodeKind::Binary { op, x, y } => (op, *x, *y),
@@ -1993,20 +2006,28 @@ impl<'a> Checker<'a> {
             cur = match op {
                 BinaryOp::And | BinaryOp::Or => {
                     self.tested(x, &cur);
-                    let (t, f) = left.unwrap_or_else(|| self.facts_of(x));
-                    let k = self.facts.len();
-                    self.facts.extend(if *op == BinaryOp::And {
-                        t.clone()
-                    } else {
-                        f.clone()
+                    let (t, f) = left.unwrap_or_else(|| {
+                        let (t, f) = self.facts_of(x);
+                        (TrueFacts::Facts(t), f)
                     });
+                    let k = self.facts.len();
+                    let t = if *op == BinaryOp::And {
+                        let t = t.facts();
+                        self.facts.extend(t.iter().cloned());
+                        TrueFacts::Facts(t)
+                    } else {
+                        self.facts.extend(f.iter().cloned());
+                        t
+                    };
                     let bt = self.synth(y);
                     self.facts.truncate(k);
                     let (ty, fy) = self.facts_of(y);
                     carried = Some(if *op == BinaryOp::And {
-                        (union(t, ty), inter(f, fy))
+                        (TrueFacts::Facts(union(t.facts(), ty)), inter(f, fy))
                     } else {
-                        (inter(t, ty), union(f, fy))
+                        let mut sides = t.sides();
+                        sides.push(ty);
+                        (TrueFacts::Sides(sides), union(f, fy))
                     });
                     if *op == BinaryOp::And {
                         join(&falsy(&cur), &bt)
@@ -3492,6 +3513,16 @@ impl<'a> Checker<'a> {
                             .iter()
                             .map(|(_, q)| substitute(q, names, &sol))
                             .collect();
+                        // 20.3, the lambda text: the second check adds the
+                        // length of a lambda written here. A named lambda's
+                        // check is a use, which adds it once (`begin_use`).
+                        // Past the limit, `check-limit` on the lambda
+                        // argument, and the check ends.
+                        if let Cb::Lambda(l, false) = cb {
+                            if !self.add_text(l, as_) {
+                                return Ty::never();
+                            }
+                        }
                         let b2 = self.check_cb(cb, a, &qs);
                         let rt = substitute(r, names, &sol);
                         match fits(&b2, &rt) {
@@ -3635,7 +3666,7 @@ impl<'a> Checker<'a> {
             elem = match &f.kind {
                 FactKind::NonNull | FactKind::Null => elem,
                 FactKind::Is(c, _) => {
-                    if fits(&elem, c) == Some(false) {
+                    if of_facts(|| fits(&elem, c)) == Some(Some(false)) {
                         elem
                     } else {
                         c.clone()
@@ -3671,6 +3702,11 @@ impl<'a> Checker<'a> {
         if self.body_checks > 1000 {
             let s = self.span(at);
             self.diag("check-limit", s, "bodies", &[]);
+            return None;
+        }
+        // 20.3, the lambda text: a use that counts adds its lambda's length.
+        let s = self.span(at);
+        if !self.add_text(l, s) {
             return None;
         }
         let facts = std::mem::replace(
@@ -4281,8 +4317,104 @@ fn union(mut a: Vec<Path>, b: Vec<Path>) -> Vec<Path> {
     a
 }
 
+/// A computation that a rule of facts makes (F17 12.5 item 10): `None` when
+/// it passed the bound. It never ends the check.
+fn of_facts<T>(f: impl FnOnce() -> T) -> Option<T> {
+    let w = watch();
+    let t = f();
+    if w.passed() {
+        None
+    } else {
+        Some(t)
+    }
+}
+
 fn inter(a: Vec<Path>, b: Vec<Path>) -> Vec<Path> {
     a.into_iter().filter(|p| b.contains(p)).collect()
+}
+
+/// The true facts of a left operand that a chain of `&&` and `||` carries.
+/// T(d || e) unites the conforms facts of its sides, as `facts_of` does (F4
+/// 6.4 item 4); a run of `||` keeps its sides, and unites them only when a
+/// `&&` above it reads them, so a chain of `||` that nothing narrows by
+/// makes no Unite.
+enum TrueFacts {
+    Facts(Vec<Path>),
+    Sides(Vec<Vec<Path>>),
+}
+
+impl TrueFacts {
+    fn facts(self) -> Vec<Path> {
+        match self {
+            TrueFacts::Facts(v) => v,
+            TrueFacts::Sides(s) => or_true(s),
+        }
+    }
+
+    fn sides(self) -> Vec<Vec<Path>> {
+        match self {
+            TrueFacts::Facts(v) => vec![v],
+            TrueFacts::Sides(s) => s,
+        }
+    }
+}
+
+/// T(d || e) over the sides of a chain of `||` (10.5): the facts that every
+/// side has. Two facts are one when identical as written, so the ∩ makes no
+/// computation (F17 12.5 item 10). One conforms fact about a path on each
+/// side gives one, of the Unite of their types, folded from the left (F4 6.4
+/// item 4, F5 5.4). Unite is a rule of facts: where it passes the bound
+/// there is no conforms fact about the path, and the check goes on.
+fn or_true(ts: Vec<Vec<Path>>) -> Vec<Path> {
+    let mut joined: Vec<Path> = Vec::new();
+    if let Some(first) = ts.first() {
+        for f in first {
+            let FactKind::Is(_, field) = f.kind else {
+                continue;
+            };
+            let mut acc: Option<Ty> = None;
+            for (i, side) in ts.iter().enumerate() {
+                let mine: Vec<&Path> = side
+                    .iter()
+                    .filter(|g| {
+                        matches!(g.kind, FactKind::Is(..)) && g.root == f.root && g.keys == f.keys
+                    })
+                    .collect();
+                acc = match (mine.as_slice(), acc) {
+                    ([g], acc) => match (&g.kind, acc) {
+                        (FactKind::Is(t, _), _) if i == 0 => Some(t.clone()),
+                        // F5 5.4: Unite, not Join.
+                        (FactKind::Is(t, _), Some(a)) => unite(&a, t),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if acc.is_none() {
+                    break;
+                }
+            }
+            if let Some(t) = acc {
+                joined.push(Path {
+                    root: f.root.clone(),
+                    keys: f.keys.clone(),
+                    kind: FactKind::Is(t, field),
+                });
+            }
+        }
+    }
+    let mut it = ts.into_iter();
+    let first = it.next().unwrap_or_default();
+    let rest: Vec<Vec<Path>> = it.collect();
+    let mut t: Vec<Path> = first
+        .into_iter()
+        .filter(|p| !matches!(p.kind, FactKind::Is(..)) && rest.iter().all(|r| r.contains(p)))
+        .collect();
+    for j in joined {
+        if !t.contains(&j) {
+            t.insert(0, j);
+        }
+    }
+    t
 }
 
 /// The type variables in a type text.

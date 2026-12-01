@@ -955,6 +955,46 @@ already the message.
   type API's `fits`, `equal` and `join` past the bound. Measured (rustc
   1.100.0, aarch64 macOS) as for "Stack" above: unoptimized it needs 36 KiB;
   optimized it passes on the least thread the platform gives (16 KiB).
+- **The second adversarial review** (R412 to R418). The walk of 12.2 item 6
+  (`refs.rs`, `beside_its_kind`) takes the flat a union keeps in its map
+  slot after its variants, and says which template a finding takes:
+  `field` at any depth of a flat, else `union`. A part met again is not
+  walked again, so a flat that shares its parts with its variants costs
+  nothing more. 12.2 item 9 (a recursive item whose definition is `any`)
+  is tested before item 6 in all three resolvers, which then skip item 6
+  for the component. Unite (`ty.rs`, `unite`) makes the computations that
+  12.5 item 9 names, each with its own count: the whole Join, by
+  `Cx::join_traced`, which also says whether step 8 decided it; one Equal
+  of two records for each test of step 3; and the Joins of the flat, by
+  `Ty::of_variants`, as for a written union. The variants after step 8 are
+  those of `Cx::unfold_pair`, the unfolding step 8 itself uses. Unite is a
+  rule of facts only, and the rules of facts never end the check (12.5
+  item 10): `unite` and each place that applies a fact (`of_facts` in the
+  checker, `without`, the hit and all of a field test) run under a watch
+  of their own, so a pass of the bound there is not seen by the check's
+  watch. A Fits past the bound is not a fit, so the fact's type is taken
+  or the alternative stays, as item 10 says. A Unite past the bound gives
+  no conforms fact; a flat of without's variants past it makes without
+  give its input; any computation of a field test past it (hit, all, or a
+  flat of either) gives the test no fact, true or false. A chain of `&&`
+  and `||` carries T(d || e) with the conforms facts united, as `facts_of`
+  gives it, so the right operand of `(d || e) && f` reads the Unite; a run
+  of `||` keeps its sides and unites them only when a `&&` reads them. The
+  ∩ of facts compares types as written, by `==`, and makes no
+  computation. The runner compares a
+  case's `type` with each union's flat made again from its variants with
+  the atoms, since a flat the checker made with complete references
+  differs from one made with atoms though the variants are the same. The
+  lambda text of `05-types.md` 20.3 is one count on the checker
+  (`Checker::add_text`): a lambda's length is the length of its `Lambda`
+  node's span, which counts code points, so it needs no table. A use that
+  counts and a check once add it after the count of 1,000; a second check
+  of the seed rule adds it for a lambda written there, and a named
+  lambda's second check, a use, adds it once. Past the limit the check
+  ends as it does past the bound of pairs: `synth` gives `never` from then
+  on, and `check` reports the static diagnostics and the one
+  `check-limit`, template `text`. The checker reuses no kept check, so
+  item 2's replay needs nothing.
 
 ### Step E3: function parameters
 

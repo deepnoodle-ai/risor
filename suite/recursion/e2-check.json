@@ -2863,27 +2863,6 @@
   }
  },
  {
-  "name": "is with a reference whose definition takes any gives no fact that rules out null",
-  "reject": [],
-  "source": "type Top = any | Top[]; const f = (x: string | null): string => x is Top ? x + \"\" : \"\"; f(null)",
-  "expect": {
-   "phase": "check",
-   "diagnostics": [
-    {
-     "code": "maybe-null"
-    }
-   ]
-  }
- },
- {
-  "name": "a map's rest that is a reference to any reads as any",
-  "reject": [],
-  "source": "type Top = any | Top[]; const m: map<Top> = {}; m.foo",
-  "expect": {
-   "type": "any"
-  }
- },
- {
   "name": "a record with no tag against a recursive tagged union names the missing tag",
   "source": "type Rt0 = {k: \"num\", v: float} | {k: \"add\", l: Rt0, r: Rt0}; const v: Rt0 = {}; 0",
   "expect": {
@@ -2900,22 +2879,6 @@
      "message": "required field \"k\" has no entry"
     }
    ]
-  }
- },
- {
-  "name": "a spread of a value whose type is a reference to any is a spread of any",
-  "reject": [],
-  "source": "type Wide = any | Wide[]; const x: Wide = []; [...x]",
-  "expect": {
-   "type": "any[]"
-  }
- },
- {
-  "name": "a map spread of a value whose type is a reference to any is a spread of any",
-  "reject": [],
-  "source": "type Wide = any | Wide[]; const x: Wide = {}; {...x}",
-  "expect": {
-   "type": "map<any>"
   }
  },
  {
@@ -2984,6 +2947,2938 @@
      "message": "{k: \"\"} does not allow key \"r\""
     }
    ]
+  }
+ },
+ {
+  "name": "the fields of a union: a reference in one variant and an int in another",
+  "source": "type Root = {k: \"a\", x: Root} | {k: \"b\", x: int}; const r = {k: \"b\", x: 1} as Root; r.x",
+  "expect": {
+   "type": "int | Root"
+  }
+ },
+ {
+  "name": "the fields of a union: a complete reference beside a record is unfolded",
+  "source": "type Tree = {kids: Tree[]}; type Uu = {k: \"a\", x: Tree} | {k: \"b\", x: {y: int}}; const r = {k: \"b\", x: {y: 1}} as Uu; r.x",
+  "expect": {
+   "type": "{kids?: Tree[], y?: int}"
+  }
+ },
+ {
+  "name": "the fields of a union: two references of different kinds",
+  "source": "type Aa = {k: \"a\", x: Aa} | {k: \"b\", x: Ls}; type Ls = Aa[]; const r = {k: \"b\", x: []} as Aa; r.x",
+  "expect": {
+   "type": "Aa | Ls"
+  }
+ },
+ {
+  "name": "Unite: two recursive records tested with || are narrowed by their tag",
+  "source": "type Aa = {tag: \"a\", kids: Aa[]}; type Bb = {tag: \"b\", kids: Bb[], n: int}; if (x is Aa || x is Bb) { if (x.tag == \"b\") { x.n } else { 0 } } else { 0 }",
+  "env": "{x: any}",
+  "expect": {
+   "type": "int"
+  }
+ },
+ {
+  "name": "Unite: two recursive records give the union of their definitions",
+  "source": "type Aa = {tag: \"a\", kids: Aa[]}; type Bb = {tag: \"b\", kids: Bb[], n: int}; if (x is Aa || x is Bb) { x } else { null }",
+  "env": "{x: any}",
+  "expect": {
+   "type": "{kids: Aa[], tag: \"a\"} | {kids: Bb[], n: int, tag: \"b\"} | null"
+  }
+ },
+ {
+  "name": "Unite: a recursive record and a record of another tag",
+  "source": "type Aa = {tag: \"a\", kids: Aa[]}; type Bb = {tag: \"b\", kids: Bb[], n: int}; if (x is Aa || x is {tag: \"c\"}) { x } else { null }",
+  "env": "{x: any}",
+  "expect": {
+   "type": "{kids: Aa[], tag: \"a\"} | {tag: \"c\"} | null"
+  }
+ },
+ {
+  "name": "Unite: a recursive record and a record of its tag join",
+  "source": "type Aa = {tag: \"a\", kids: Aa[]}; type Bb = {tag: \"b\", kids: Bb[], n: int}; if (x is Aa || x is {tag: \"a\", m: int}) { x } else { null }",
+  "env": "{x: any}",
+  "expect": {
+   "type": "{kids?: Aa[], m?: int, tag: \"a\"} | null"
+  }
+ },
+ {
+  "name": "Unite: a recursive union and a record of a new tag",
+  "source": "type Expr = {k: \"num\", v: float} | {k: \"neg\", e: Expr}; if (x is Expr || x is {k: \"str\", s: string}) { x.k == \"str\" ? x.s : \"\" } else { \"\" }",
+  "env": "{x: any}",
+  "expect": {
+   "type": "string"
+  }
+ },
+ {
+  "name": "Unite: a recursive union and one of its own variants",
+  "source": "type Expr = {k: \"num\", v: float} | {k: \"neg\", e: Expr}; if (x is Expr || x is {k: \"num\", v: float}) { x } else { null }",
+  "env": "{x: any}",
+  "expect": {
+   "type": "Expr | null"
+  }
+ },
+ {
+  "name": "Unite: one reference on both sides",
+  "source": "type Expr = {k: \"num\", v: float} | {k: \"neg\", e: Expr}; if (x is Expr || x is Expr | null) { x } else { null }",
+  "env": "{x: any}",
+  "expect": {
+   "type": "Expr | null"
+  }
+ },
+ {
+  "name": "Unite: a reference and an int",
+  "source": "type Expr = {k: \"num\", v: float} | {k: \"neg\", e: Expr}; if (x is Expr || x is int) { x } else { null }",
+  "env": "{x: any}",
+  "expect": {
+   "type": "int | Expr | null"
+  }
+ },
+ {
+  "name": "the fields of a union: a complete reference of a later line beside a record is unfolded",
+  "source": "type Uu = {k: \"a\", x: Tree} | {k: \"b\", x: {y: int}}; type Tree = {kids: Tree[]}; const r = {k: \"b\", x: {y: 1}} as Uu; r.x",
+  "expect": {
+   "type": "{kids?: Tree[], y?: int}"
+  }
+ },
+ {
+  "name": "Unite: a field of the union of two recursive records reads its flat",
+  "env": "{x: any}",
+  "source": "type Aa = {tag: \"a\", kids: Aa[]}; type Bb = {tag: \"b\", kids: Bb[], n: int}; if (x is Aa || x is Bb) { x.kids } else { [] }",
+  "expect": {
+   "type": "{kids: any[], n?: int, tag: \"a\" | \"b\"}[]"
+  }
+ },
+ {
+  "name": "Unite: the written union of the two reads the same",
+  "source": "type Aa = {tag: \"a\", kids: Aa[]}; type Bb = {tag: \"b\", kids: Bb[], n: int}; const f = (x: Aa | Bb) => x.kids; f({tag: \"a\", kids: []})",
+  "expect": {
+   "type": "{kids: any[], n?: int, tag: \"a\" | \"b\"}[]"
+  }
+ },
+ {
+  "name": "Unite: maybe-absent prints the flat of the union",
+  "source": "type Aa = {k: \"a\", next?: Aa}; type Bb = {k: \"b\", next?: Bb}; const f = (x: any) => if (x is Aa || x is Bb) { x.next } else { null }; f(1)",
+  "expect": {
+   "phase": "check",
+   "diagnostics": [
+    {
+     "code": "maybe-absent",
+     "span": [
+      1,
+      113,
+      1,
+      117
+     ],
+     "message": "field \"next\" may be absent from {k: \"a\" | \"b\", next?: {k: \"a\" | \"b\", next?: any}}: read it with ?., add ?? and a default, or test for it first"
+    }
+   ]
+  }
+ },
+ {
+  "name": "the bound: the flat of a union written in an annotation, 4,095 pairs",
+  "types": [
+   {
+    "name": "Sa1",
+    "type": "{a: Sa2, b: Sa2}"
+   },
+   {
+    "name": "Sa2",
+    "type": "{a: Sa3, b: Sa3}"
+   },
+   {
+    "name": "Sa3",
+    "type": "{a: Sa4, b: Sa4}"
+   },
+   {
+    "name": "Sa4",
+    "type": "{a: Sa5, b: Sa5}"
+   },
+   {
+    "name": "Sa5",
+    "type": "{a: Sa6, b: Sa6}"
+   },
+   {
+    "name": "Sa6",
+    "type": "{a: Sa7, b: Sa7}"
+   },
+   {
+    "name": "Sa7",
+    "type": "{a: Sa8, b: Sa8}"
+   },
+   {
+    "name": "Sa8",
+    "type": "{a: Sa9, b: Sa9}"
+   },
+   {
+    "name": "Sa9",
+    "type": "{a: Sa10, b: Sa10}"
+   },
+   {
+    "name": "Sa10",
+    "type": "{a: Sa1, b: Sa1}"
+   },
+   {
+    "name": "Ta1",
+    "type": "{a: Ta2, b: Ta2}"
+   },
+   {
+    "name": "Ta2",
+    "type": "{a: Ta3, b: Ta3}"
+   },
+   {
+    "name": "Ta3",
+    "type": "{a: Ta4, b: Ta4}"
+   },
+   {
+    "name": "Ta4",
+    "type": "{a: Ta5, b: Ta5}"
+   },
+   {
+    "name": "Ta5",
+    "type": "{a: Ta6, b: Ta6}"
+   },
+   {
+    "name": "Ta6",
+    "type": "{a: Ta7, b: Ta7}"
+   },
+   {
+    "name": "Ta7",
+    "type": "{a: Ta8, b: Ta8}"
+   },
+   {
+    "name": "Ta8",
+    "type": "{a: Ta9, b: Ta9}"
+   },
+   {
+    "name": "Ta9",
+    "type": "{a: Ta10, b: Ta10}"
+   },
+   {
+    "name": "Ta10",
+    "type": "{a: Ta1, b: Ta1}"
+   },
+   {
+    "name": "Sb1",
+    "type": "{a: Sb2, b: Sb2}"
+   },
+   {
+    "name": "Sb2",
+    "type": "{a: Sb3, b: Sb3}"
+   },
+   {
+    "name": "Sb3",
+    "type": "{a: Sb4, b: Sb4}"
+   },
+   {
+    "name": "Sb4",
+    "type": "{a: Sb5, b: Sb5}"
+   },
+   {
+    "name": "Sb5",
+    "type": "{a: Sb6, b: Sb6}"
+   },
+   {
+    "name": "Sb6",
+    "type": "{a: Sb7, b: Sb7}"
+   },
+   {
+    "name": "Sb7",
+    "type": "{a: Sb8, b: Sb8}"
+   },
+   {
+    "name": "Sb8",
+    "type": "{a: Sb9, b: Sb9}"
+   },
+   {
+    "name": "Sb9",
+    "type": "{a: Sb10, b: Sb10}"
+   },
+   {
+    "name": "Sb10",
+    "type": "{a: Sb1, b: Sb1}"
+   },
+   {
+    "name": "Tb1",
+    "type": "{a: Tb2, b: Tb2}"
+   },
+   {
+    "name": "Tb2",
+    "type": "{a: Tb3, b: Tb3}"
+   },
+   {
+    "name": "Tb3",
+    "type": "{a: Tb4, b: Tb4}"
+   },
+   {
+    "name": "Tb4",
+    "type": "{a: Tb5, b: Tb5}"
+   },
+   {
+    "name": "Tb5",
+    "type": "{a: Tb6, b: Tb6}"
+   },
+   {
+    "name": "Tb6",
+    "type": "{a: Tb7, b: Tb7}"
+   },
+   {
+    "name": "Tb7",
+    "type": "{a: Tb8, b: Tb8}"
+   },
+   {
+    "name": "Tb8",
+    "type": "{a: Tb9, b: Tb9}"
+   },
+   {
+    "name": "Tb9",
+    "type": "{a: Tb10, b: Tb10}"
+   },
+   {
+    "name": "Tb10",
+    "type": "{a: Tb1, b: Tb1}"
+   },
+   {
+    "name": "Pa",
+    "type": "{p: Pa}"
+   },
+   {
+    "name": "Qa",
+    "type": "{p: Qa}"
+   },
+   {
+    "name": "Aa",
+    "type": "{tag: \"a\", self?: Aa, w: Sa1, x: Sb1}"
+   },
+   {
+    "name": "Bb",
+    "type": "{tag: \"b\", self?: Bb, w: Ta1, x: Tb1}"
+   }
+  ],
+  "env": "{v: any}",
+  "source": "const f = (x: Aa | Bb) => x.tag; 1",
+  "expect": {
+   "type": "int"
+  }
+ },
+ {
+  "name": "the bound: the flat of a union written in an annotation, 4,097 pairs, is on the type",
+  "types": [
+   {
+    "name": "Sa1",
+    "type": "{a: Sa2, b: Sa2}"
+   },
+   {
+    "name": "Sa2",
+    "type": "{a: Sa3, b: Sa3}"
+   },
+   {
+    "name": "Sa3",
+    "type": "{a: Sa4, b: Sa4}"
+   },
+   {
+    "name": "Sa4",
+    "type": "{a: Sa5, b: Sa5}"
+   },
+   {
+    "name": "Sa5",
+    "type": "{a: Sa6, b: Sa6}"
+   },
+   {
+    "name": "Sa6",
+    "type": "{a: Sa7, b: Sa7}"
+   },
+   {
+    "name": "Sa7",
+    "type": "{a: Sa8, b: Sa8}"
+   },
+   {
+    "name": "Sa8",
+    "type": "{a: Sa9, b: Sa9}"
+   },
+   {
+    "name": "Sa9",
+    "type": "{a: Sa10, b: Sa10}"
+   },
+   {
+    "name": "Sa10",
+    "type": "{a: Sa1, b: Sa1}"
+   },
+   {
+    "name": "Ta1",
+    "type": "{a: Ta2, b: Ta2}"
+   },
+   {
+    "name": "Ta2",
+    "type": "{a: Ta3, b: Ta3}"
+   },
+   {
+    "name": "Ta3",
+    "type": "{a: Ta4, b: Ta4}"
+   },
+   {
+    "name": "Ta4",
+    "type": "{a: Ta5, b: Ta5}"
+   },
+   {
+    "name": "Ta5",
+    "type": "{a: Ta6, b: Ta6}"
+   },
+   {
+    "name": "Ta6",
+    "type": "{a: Ta7, b: Ta7}"
+   },
+   {
+    "name": "Ta7",
+    "type": "{a: Ta8, b: Ta8}"
+   },
+   {
+    "name": "Ta8",
+    "type": "{a: Ta9, b: Ta9}"
+   },
+   {
+    "name": "Ta9",
+    "type": "{a: Ta10, b: Ta10}"
+   },
+   {
+    "name": "Ta10",
+    "type": "{a: Ta1, b: Ta1}"
+   },
+   {
+    "name": "Sb1",
+    "type": "{a: Sb2, b: Sb2}"
+   },
+   {
+    "name": "Sb2",
+    "type": "{a: Sb3, b: Sb3}"
+   },
+   {
+    "name": "Sb3",
+    "type": "{a: Sb4, b: Sb4}"
+   },
+   {
+    "name": "Sb4",
+    "type": "{a: Sb5, b: Sb5}"
+   },
+   {
+    "name": "Sb5",
+    "type": "{a: Sb6, b: Sb6}"
+   },
+   {
+    "name": "Sb6",
+    "type": "{a: Sb7, b: Sb7}"
+   },
+   {
+    "name": "Sb7",
+    "type": "{a: Sb8, b: Sb8}"
+   },
+   {
+    "name": "Sb8",
+    "type": "{a: Sb9, b: Sb9}"
+   },
+   {
+    "name": "Sb9",
+    "type": "{a: Sb10, b: Sb10}"
+   },
+   {
+    "name": "Sb10",
+    "type": "{a: Sb1, b: Sb1}"
+   },
+   {
+    "name": "Tb1",
+    "type": "{a: Tb2, b: Tb2}"
+   },
+   {
+    "name": "Tb2",
+    "type": "{a: Tb3, b: Tb3}"
+   },
+   {
+    "name": "Tb3",
+    "type": "{a: Tb4, b: Tb4}"
+   },
+   {
+    "name": "Tb4",
+    "type": "{a: Tb5, b: Tb5}"
+   },
+   {
+    "name": "Tb5",
+    "type": "{a: Tb6, b: Tb6}"
+   },
+   {
+    "name": "Tb6",
+    "type": "{a: Tb7, b: Tb7}"
+   },
+   {
+    "name": "Tb7",
+    "type": "{a: Tb8, b: Tb8}"
+   },
+   {
+    "name": "Tb8",
+    "type": "{a: Tb9, b: Tb9}"
+   },
+   {
+    "name": "Tb9",
+    "type": "{a: Tb10, b: Tb10}"
+   },
+   {
+    "name": "Tb10",
+    "type": "{a: Tb1, b: Tb1}"
+   },
+   {
+    "name": "Pa",
+    "type": "{p: Pa}"
+   },
+   {
+    "name": "Qa",
+    "type": "{p: Qa}"
+   },
+   {
+    "name": "Aa",
+    "type": "{tag: \"a\", self?: Aa, w: Sa1, x: Sb1, y0: Pa}"
+   },
+   {
+    "name": "Bb",
+    "type": "{tag: \"b\", self?: Bb, w: Ta1, x: Tb1, y0: Qa}"
+   }
+  ],
+  "env": "{v: any}",
+  "source": "const f = (x: Aa | Bb) => x.tag; 1",
+  "expect": {
+   "phase": "check",
+   "diagnostics": [
+    {
+     "code": "check-limit",
+     "span": [
+      1,
+      15,
+      1,
+      22
+     ],
+     "message": "comparing the types here takes more than 4096 pairs of types"
+    }
+   ]
+  }
+ },
+ {
+  "name": "facts: the flat of the union of || enters 4,095 pairs, and the fact holds",
+  "types": [
+   {
+    "name": "Sa1",
+    "type": "{a: Sa2, b: Sa2}"
+   },
+   {
+    "name": "Sa2",
+    "type": "{a: Sa3, b: Sa3}"
+   },
+   {
+    "name": "Sa3",
+    "type": "{a: Sa4, b: Sa4}"
+   },
+   {
+    "name": "Sa4",
+    "type": "{a: Sa5, b: Sa5}"
+   },
+   {
+    "name": "Sa5",
+    "type": "{a: Sa6, b: Sa6}"
+   },
+   {
+    "name": "Sa6",
+    "type": "{a: Sa7, b: Sa7}"
+   },
+   {
+    "name": "Sa7",
+    "type": "{a: Sa8, b: Sa8}"
+   },
+   {
+    "name": "Sa8",
+    "type": "{a: Sa9, b: Sa9}"
+   },
+   {
+    "name": "Sa9",
+    "type": "{a: Sa10, b: Sa10}"
+   },
+   {
+    "name": "Sa10",
+    "type": "{a: Sa1, b: Sa1}"
+   },
+   {
+    "name": "Ta1",
+    "type": "{a: Ta2, b: Ta2}"
+   },
+   {
+    "name": "Ta2",
+    "type": "{a: Ta3, b: Ta3}"
+   },
+   {
+    "name": "Ta3",
+    "type": "{a: Ta4, b: Ta4}"
+   },
+   {
+    "name": "Ta4",
+    "type": "{a: Ta5, b: Ta5}"
+   },
+   {
+    "name": "Ta5",
+    "type": "{a: Ta6, b: Ta6}"
+   },
+   {
+    "name": "Ta6",
+    "type": "{a: Ta7, b: Ta7}"
+   },
+   {
+    "name": "Ta7",
+    "type": "{a: Ta8, b: Ta8}"
+   },
+   {
+    "name": "Ta8",
+    "type": "{a: Ta9, b: Ta9}"
+   },
+   {
+    "name": "Ta9",
+    "type": "{a: Ta10, b: Ta10}"
+   },
+   {
+    "name": "Ta10",
+    "type": "{a: Ta1, b: Ta1}"
+   },
+   {
+    "name": "Sb1",
+    "type": "{a: Sb2, b: Sb2}"
+   },
+   {
+    "name": "Sb2",
+    "type": "{a: Sb3, b: Sb3}"
+   },
+   {
+    "name": "Sb3",
+    "type": "{a: Sb4, b: Sb4}"
+   },
+   {
+    "name": "Sb4",
+    "type": "{a: Sb5, b: Sb5}"
+   },
+   {
+    "name": "Sb5",
+    "type": "{a: Sb6, b: Sb6}"
+   },
+   {
+    "name": "Sb6",
+    "type": "{a: Sb7, b: Sb7}"
+   },
+   {
+    "name": "Sb7",
+    "type": "{a: Sb8, b: Sb8}"
+   },
+   {
+    "name": "Sb8",
+    "type": "{a: Sb9, b: Sb9}"
+   },
+   {
+    "name": "Sb9",
+    "type": "{a: Sb10, b: Sb10}"
+   },
+   {
+    "name": "Sb10",
+    "type": "{a: Sb1, b: Sb1}"
+   },
+   {
+    "name": "Tb1",
+    "type": "{a: Tb2, b: Tb2}"
+   },
+   {
+    "name": "Tb2",
+    "type": "{a: Tb3, b: Tb3}"
+   },
+   {
+    "name": "Tb3",
+    "type": "{a: Tb4, b: Tb4}"
+   },
+   {
+    "name": "Tb4",
+    "type": "{a: Tb5, b: Tb5}"
+   },
+   {
+    "name": "Tb5",
+    "type": "{a: Tb6, b: Tb6}"
+   },
+   {
+    "name": "Tb6",
+    "type": "{a: Tb7, b: Tb7}"
+   },
+   {
+    "name": "Tb7",
+    "type": "{a: Tb8, b: Tb8}"
+   },
+   {
+    "name": "Tb8",
+    "type": "{a: Tb9, b: Tb9}"
+   },
+   {
+    "name": "Tb9",
+    "type": "{a: Tb10, b: Tb10}"
+   },
+   {
+    "name": "Tb10",
+    "type": "{a: Tb1, b: Tb1}"
+   },
+   {
+    "name": "Pa",
+    "type": "{p: Pa}"
+   },
+   {
+    "name": "Qa",
+    "type": "{p: Qa}"
+   },
+   {
+    "name": "Aa",
+    "type": "{tag: \"a\", self?: Aa, w: Sa1, x: Sb1}"
+   },
+   {
+    "name": "Bb",
+    "type": "{tag: \"b\", self?: Bb, w: Ta1, x: Tb1}"
+   }
+  ],
+  "env": "{v: any}",
+  "source": "if (v is Aa || v is Bb) { v.tag } else { \"z\" }",
+  "expect": {
+   "type": "\"a\" | \"b\" | \"z\""
+  }
+ },
+ {
+  "name": "facts: the flat of the union of || passes the bound, and there is no fact",
+  "types": [
+   {
+    "name": "Sa1",
+    "type": "{a: Sa2, b: Sa2}"
+   },
+   {
+    "name": "Sa2",
+    "type": "{a: Sa3, b: Sa3}"
+   },
+   {
+    "name": "Sa3",
+    "type": "{a: Sa4, b: Sa4}"
+   },
+   {
+    "name": "Sa4",
+    "type": "{a: Sa5, b: Sa5}"
+   },
+   {
+    "name": "Sa5",
+    "type": "{a: Sa6, b: Sa6}"
+   },
+   {
+    "name": "Sa6",
+    "type": "{a: Sa7, b: Sa7}"
+   },
+   {
+    "name": "Sa7",
+    "type": "{a: Sa8, b: Sa8}"
+   },
+   {
+    "name": "Sa8",
+    "type": "{a: Sa9, b: Sa9}"
+   },
+   {
+    "name": "Sa9",
+    "type": "{a: Sa10, b: Sa10}"
+   },
+   {
+    "name": "Sa10",
+    "type": "{a: Sa1, b: Sa1}"
+   },
+   {
+    "name": "Ta1",
+    "type": "{a: Ta2, b: Ta2}"
+   },
+   {
+    "name": "Ta2",
+    "type": "{a: Ta3, b: Ta3}"
+   },
+   {
+    "name": "Ta3",
+    "type": "{a: Ta4, b: Ta4}"
+   },
+   {
+    "name": "Ta4",
+    "type": "{a: Ta5, b: Ta5}"
+   },
+   {
+    "name": "Ta5",
+    "type": "{a: Ta6, b: Ta6}"
+   },
+   {
+    "name": "Ta6",
+    "type": "{a: Ta7, b: Ta7}"
+   },
+   {
+    "name": "Ta7",
+    "type": "{a: Ta8, b: Ta8}"
+   },
+   {
+    "name": "Ta8",
+    "type": "{a: Ta9, b: Ta9}"
+   },
+   {
+    "name": "Ta9",
+    "type": "{a: Ta10, b: Ta10}"
+   },
+   {
+    "name": "Ta10",
+    "type": "{a: Ta1, b: Ta1}"
+   },
+   {
+    "name": "Sb1",
+    "type": "{a: Sb2, b: Sb2}"
+   },
+   {
+    "name": "Sb2",
+    "type": "{a: Sb3, b: Sb3}"
+   },
+   {
+    "name": "Sb3",
+    "type": "{a: Sb4, b: Sb4}"
+   },
+   {
+    "name": "Sb4",
+    "type": "{a: Sb5, b: Sb5}"
+   },
+   {
+    "name": "Sb5",
+    "type": "{a: Sb6, b: Sb6}"
+   },
+   {
+    "name": "Sb6",
+    "type": "{a: Sb7, b: Sb7}"
+   },
+   {
+    "name": "Sb7",
+    "type": "{a: Sb8, b: Sb8}"
+   },
+   {
+    "name": "Sb8",
+    "type": "{a: Sb9, b: Sb9}"
+   },
+   {
+    "name": "Sb9",
+    "type": "{a: Sb10, b: Sb10}"
+   },
+   {
+    "name": "Sb10",
+    "type": "{a: Sb1, b: Sb1}"
+   },
+   {
+    "name": "Tb1",
+    "type": "{a: Tb2, b: Tb2}"
+   },
+   {
+    "name": "Tb2",
+    "type": "{a: Tb3, b: Tb3}"
+   },
+   {
+    "name": "Tb3",
+    "type": "{a: Tb4, b: Tb4}"
+   },
+   {
+    "name": "Tb4",
+    "type": "{a: Tb5, b: Tb5}"
+   },
+   {
+    "name": "Tb5",
+    "type": "{a: Tb6, b: Tb6}"
+   },
+   {
+    "name": "Tb6",
+    "type": "{a: Tb7, b: Tb7}"
+   },
+   {
+    "name": "Tb7",
+    "type": "{a: Tb8, b: Tb8}"
+   },
+   {
+    "name": "Tb8",
+    "type": "{a: Tb9, b: Tb9}"
+   },
+   {
+    "name": "Tb9",
+    "type": "{a: Tb10, b: Tb10}"
+   },
+   {
+    "name": "Tb10",
+    "type": "{a: Tb1, b: Tb1}"
+   },
+   {
+    "name": "Pa",
+    "type": "{p: Pa}"
+   },
+   {
+    "name": "Qa",
+    "type": "{p: Qa}"
+   },
+   {
+    "name": "Aa",
+    "type": "{tag: \"a\", self?: Aa, w: Sa1, x: Sb1, y0: Pa}"
+   },
+   {
+    "name": "Bb",
+    "type": "{tag: \"b\", self?: Bb, w: Ta1, x: Tb1, y0: Qa}"
+   }
+  ],
+  "env": "{v: any}",
+  "source": "if (v is Aa || v is Bb) { v.tag } else { \"z\" }",
+  "expect": {
+   "type": "any"
+  }
+ },
+ {
+  "name": "facts: the Join of || passes the bound, and there is no fact",
+  "types": [
+   {
+    "name": "S1",
+    "type": "{a: S2, b: S2}"
+   },
+   {
+    "name": "S2",
+    "type": "{a: S3, b: S3}"
+   },
+   {
+    "name": "S3",
+    "type": "{a: S4, b: S4}"
+   },
+   {
+    "name": "S4",
+    "type": "{a: S5, b: S5}"
+   },
+   {
+    "name": "S5",
+    "type": "{a: S6, b: S6}"
+   },
+   {
+    "name": "S6",
+    "type": "{a: S7, b: S7}"
+   },
+   {
+    "name": "S7",
+    "type": "{a: S8, b: S8}"
+   },
+   {
+    "name": "S8",
+    "type": "{a: S9, b: S9}"
+   },
+   {
+    "name": "S9",
+    "type": "{a: S10, b: S10}"
+   },
+   {
+    "name": "S10",
+    "type": "{a: S11, b: S11}"
+   },
+   {
+    "name": "S11",
+    "type": "{a: S12, b: S12}"
+   },
+   {
+    "name": "S12",
+    "type": "{a: S1, b: S1}"
+   },
+   {
+    "name": "T1",
+    "type": "{a: T2, b: T2}"
+   },
+   {
+    "name": "T2",
+    "type": "{a: T3, b: T3}"
+   },
+   {
+    "name": "T3",
+    "type": "{a: T4, b: T4}"
+   },
+   {
+    "name": "T4",
+    "type": "{a: T5, b: T5}"
+   },
+   {
+    "name": "T5",
+    "type": "{a: T6, b: T6}"
+   },
+   {
+    "name": "T6",
+    "type": "{a: T7, b: T7}"
+   },
+   {
+    "name": "T7",
+    "type": "{a: T8, b: T8}"
+   },
+   {
+    "name": "T8",
+    "type": "{a: T9, b: T9}"
+   },
+   {
+    "name": "T9",
+    "type": "{a: T10, b: T10}"
+   },
+   {
+    "name": "T10",
+    "type": "{a: T11, b: T11}"
+   },
+   {
+    "name": "T11",
+    "type": "{a: T12, b: T12}"
+   },
+   {
+    "name": "T12",
+    "type": "{a: T1, b: T1}"
+   },
+   {
+    "name": "Pa",
+    "type": "{p: Pa}"
+   },
+   {
+    "name": "Qa",
+    "type": "{p: Qa}"
+   },
+   {
+    "name": "Aa",
+    "type": "{tag: \"a\", self?: Aa, x: S1}"
+   },
+   {
+    "name": "Bb",
+    "type": "{tag: \"b\", self?: Bb, x: T1}"
+   }
+  ],
+  "env": "{v: any}",
+  "source": "if (v is Aa || v is Bb) { v } else { null }",
+  "expect": {
+   "type": "any"
+  }
+ },
+ {
+  "name": "facts: a || of two tests that nothing reads, as a left operand",
+  "types": [
+   {
+    "name": "S1",
+    "type": "{a: S2, b: S2}"
+   },
+   {
+    "name": "S2",
+    "type": "{a: S3, b: S3}"
+   },
+   {
+    "name": "S3",
+    "type": "{a: S4, b: S4}"
+   },
+   {
+    "name": "S4",
+    "type": "{a: S5, b: S5}"
+   },
+   {
+    "name": "S5",
+    "type": "{a: S6, b: S6}"
+   },
+   {
+    "name": "S6",
+    "type": "{a: S7, b: S7}"
+   },
+   {
+    "name": "S7",
+    "type": "{a: S8, b: S8}"
+   },
+   {
+    "name": "S8",
+    "type": "{a: S9, b: S9}"
+   },
+   {
+    "name": "S9",
+    "type": "{a: S10, b: S10}"
+   },
+   {
+    "name": "S10",
+    "type": "{a: S11, b: S11}"
+   },
+   {
+    "name": "S11",
+    "type": "{a: S12, b: S12}"
+   },
+   {
+    "name": "S12",
+    "type": "{a: S1, b: S1}"
+   },
+   {
+    "name": "T1",
+    "type": "{a: T2, b: T2}"
+   },
+   {
+    "name": "T2",
+    "type": "{a: T3, b: T3}"
+   },
+   {
+    "name": "T3",
+    "type": "{a: T4, b: T4}"
+   },
+   {
+    "name": "T4",
+    "type": "{a: T5, b: T5}"
+   },
+   {
+    "name": "T5",
+    "type": "{a: T6, b: T6}"
+   },
+   {
+    "name": "T6",
+    "type": "{a: T7, b: T7}"
+   },
+   {
+    "name": "T7",
+    "type": "{a: T8, b: T8}"
+   },
+   {
+    "name": "T8",
+    "type": "{a: T9, b: T9}"
+   },
+   {
+    "name": "T9",
+    "type": "{a: T10, b: T10}"
+   },
+   {
+    "name": "T10",
+    "type": "{a: T11, b: T11}"
+   },
+   {
+    "name": "T11",
+    "type": "{a: T12, b: T12}"
+   },
+   {
+    "name": "T12",
+    "type": "{a: T1, b: T1}"
+   },
+   {
+    "name": "Pa",
+    "type": "{p: Pa}"
+   },
+   {
+    "name": "Qa",
+    "type": "{p: Qa}"
+   },
+   {
+    "name": "Aa",
+    "type": "{tag: \"a\", self?: Aa, x: S1}"
+   },
+   {
+    "name": "Bb",
+    "type": "{tag: \"b\", self?: Bb, x: T1}"
+   }
+  ],
+  "env": "{v: any}",
+  "source": "(v is Aa || v is Bb) || false",
+  "expect": {
+   "type": "bool"
+  }
+ },
+ {
+  "name": "facts: a || of two tests that nothing reads, as a right operand",
+  "types": [
+   {
+    "name": "S1",
+    "type": "{a: S2, b: S2}"
+   },
+   {
+    "name": "S2",
+    "type": "{a: S3, b: S3}"
+   },
+   {
+    "name": "S3",
+    "type": "{a: S4, b: S4}"
+   },
+   {
+    "name": "S4",
+    "type": "{a: S5, b: S5}"
+   },
+   {
+    "name": "S5",
+    "type": "{a: S6, b: S6}"
+   },
+   {
+    "name": "S6",
+    "type": "{a: S7, b: S7}"
+   },
+   {
+    "name": "S7",
+    "type": "{a: S8, b: S8}"
+   },
+   {
+    "name": "S8",
+    "type": "{a: S9, b: S9}"
+   },
+   {
+    "name": "S9",
+    "type": "{a: S10, b: S10}"
+   },
+   {
+    "name": "S10",
+    "type": "{a: S11, b: S11}"
+   },
+   {
+    "name": "S11",
+    "type": "{a: S12, b: S12}"
+   },
+   {
+    "name": "S12",
+    "type": "{a: S1, b: S1}"
+   },
+   {
+    "name": "T1",
+    "type": "{a: T2, b: T2}"
+   },
+   {
+    "name": "T2",
+    "type": "{a: T3, b: T3}"
+   },
+   {
+    "name": "T3",
+    "type": "{a: T4, b: T4}"
+   },
+   {
+    "name": "T4",
+    "type": "{a: T5, b: T5}"
+   },
+   {
+    "name": "T5",
+    "type": "{a: T6, b: T6}"
+   },
+   {
+    "name": "T6",
+    "type": "{a: T7, b: T7}"
+   },
+   {
+    "name": "T7",
+    "type": "{a: T8, b: T8}"
+   },
+   {
+    "name": "T8",
+    "type": "{a: T9, b: T9}"
+   },
+   {
+    "name": "T9",
+    "type": "{a: T10, b: T10}"
+   },
+   {
+    "name": "T10",
+    "type": "{a: T11, b: T11}"
+   },
+   {
+    "name": "T11",
+    "type": "{a: T12, b: T12}"
+   },
+   {
+    "name": "T12",
+    "type": "{a: T1, b: T1}"
+   },
+   {
+    "name": "Pa",
+    "type": "{p: Pa}"
+   },
+   {
+    "name": "Qa",
+    "type": "{p: Qa}"
+   },
+   {
+    "name": "Aa",
+    "type": "{tag: \"a\", self?: Aa, x: S1}"
+   },
+   {
+    "name": "Bb",
+    "type": "{tag: \"b\", self?: Bb, x: T1}"
+   }
+  ],
+  "env": "{v: any}",
+  "source": "false || (v is Aa || v is Bb)",
+  "expect": {
+   "type": "bool"
+  }
+ },
+ {
+  "name": "facts: three tests joined by ||, the first two past the bound",
+  "types": [
+   {
+    "name": "S1",
+    "type": "{a: S2, b: S2}"
+   },
+   {
+    "name": "S2",
+    "type": "{a: S3, b: S3}"
+   },
+   {
+    "name": "S3",
+    "type": "{a: S4, b: S4}"
+   },
+   {
+    "name": "S4",
+    "type": "{a: S5, b: S5}"
+   },
+   {
+    "name": "S5",
+    "type": "{a: S6, b: S6}"
+   },
+   {
+    "name": "S6",
+    "type": "{a: S7, b: S7}"
+   },
+   {
+    "name": "S7",
+    "type": "{a: S8, b: S8}"
+   },
+   {
+    "name": "S8",
+    "type": "{a: S9, b: S9}"
+   },
+   {
+    "name": "S9",
+    "type": "{a: S10, b: S10}"
+   },
+   {
+    "name": "S10",
+    "type": "{a: S11, b: S11}"
+   },
+   {
+    "name": "S11",
+    "type": "{a: S12, b: S12}"
+   },
+   {
+    "name": "S12",
+    "type": "{a: S1, b: S1}"
+   },
+   {
+    "name": "T1",
+    "type": "{a: T2, b: T2}"
+   },
+   {
+    "name": "T2",
+    "type": "{a: T3, b: T3}"
+   },
+   {
+    "name": "T3",
+    "type": "{a: T4, b: T4}"
+   },
+   {
+    "name": "T4",
+    "type": "{a: T5, b: T5}"
+   },
+   {
+    "name": "T5",
+    "type": "{a: T6, b: T6}"
+   },
+   {
+    "name": "T6",
+    "type": "{a: T7, b: T7}"
+   },
+   {
+    "name": "T7",
+    "type": "{a: T8, b: T8}"
+   },
+   {
+    "name": "T8",
+    "type": "{a: T9, b: T9}"
+   },
+   {
+    "name": "T9",
+    "type": "{a: T10, b: T10}"
+   },
+   {
+    "name": "T10",
+    "type": "{a: T11, b: T11}"
+   },
+   {
+    "name": "T11",
+    "type": "{a: T12, b: T12}"
+   },
+   {
+    "name": "T12",
+    "type": "{a: T1, b: T1}"
+   },
+   {
+    "name": "Pa",
+    "type": "{p: Pa}"
+   },
+   {
+    "name": "Qa",
+    "type": "{p: Qa}"
+   },
+   {
+    "name": "Aa",
+    "type": "{tag: \"a\", self?: Aa, x: S1}"
+   },
+   {
+    "name": "Bb",
+    "type": "{tag: \"b\", self?: Bb, x: T1}"
+   }
+  ],
+  "env": "{v: any}",
+  "source": "if (v is Aa || v is Bb || v is {tag: \"c\"}) { v } else { null }",
+  "expect": {
+   "type": "any"
+  }
+ },
+ {
+  "name": "facts: a || past the bound under &&",
+  "types": [
+   {
+    "name": "S1",
+    "type": "{a: S2, b: S2}"
+   },
+   {
+    "name": "S2",
+    "type": "{a: S3, b: S3}"
+   },
+   {
+    "name": "S3",
+    "type": "{a: S4, b: S4}"
+   },
+   {
+    "name": "S4",
+    "type": "{a: S5, b: S5}"
+   },
+   {
+    "name": "S5",
+    "type": "{a: S6, b: S6}"
+   },
+   {
+    "name": "S6",
+    "type": "{a: S7, b: S7}"
+   },
+   {
+    "name": "S7",
+    "type": "{a: S8, b: S8}"
+   },
+   {
+    "name": "S8",
+    "type": "{a: S9, b: S9}"
+   },
+   {
+    "name": "S9",
+    "type": "{a: S10, b: S10}"
+   },
+   {
+    "name": "S10",
+    "type": "{a: S11, b: S11}"
+   },
+   {
+    "name": "S11",
+    "type": "{a: S12, b: S12}"
+   },
+   {
+    "name": "S12",
+    "type": "{a: S1, b: S1}"
+   },
+   {
+    "name": "T1",
+    "type": "{a: T2, b: T2}"
+   },
+   {
+    "name": "T2",
+    "type": "{a: T3, b: T3}"
+   },
+   {
+    "name": "T3",
+    "type": "{a: T4, b: T4}"
+   },
+   {
+    "name": "T4",
+    "type": "{a: T5, b: T5}"
+   },
+   {
+    "name": "T5",
+    "type": "{a: T6, b: T6}"
+   },
+   {
+    "name": "T6",
+    "type": "{a: T7, b: T7}"
+   },
+   {
+    "name": "T7",
+    "type": "{a: T8, b: T8}"
+   },
+   {
+    "name": "T8",
+    "type": "{a: T9, b: T9}"
+   },
+   {
+    "name": "T9",
+    "type": "{a: T10, b: T10}"
+   },
+   {
+    "name": "T10",
+    "type": "{a: T11, b: T11}"
+   },
+   {
+    "name": "T11",
+    "type": "{a: T12, b: T12}"
+   },
+   {
+    "name": "T12",
+    "type": "{a: T1, b: T1}"
+   },
+   {
+    "name": "Pa",
+    "type": "{p: Pa}"
+   },
+   {
+    "name": "Qa",
+    "type": "{p: Qa}"
+   },
+   {
+    "name": "Aa",
+    "type": "{tag: \"a\", self?: Aa, x: S1}"
+   },
+   {
+    "name": "Bb",
+    "type": "{tag: \"b\", self?: Bb, x: T1}"
+   }
+  ],
+  "env": "{v: any}",
+  "source": "(v is Aa || v is Bb) && true ? v : null",
+  "expect": {
+   "type": "any"
+  }
+ },
+ {
+  "name": "facts: a || past the bound in a later test of an if chain",
+  "types": [
+   {
+    "name": "S1",
+    "type": "{a: S2, b: S2}"
+   },
+   {
+    "name": "S2",
+    "type": "{a: S3, b: S3}"
+   },
+   {
+    "name": "S3",
+    "type": "{a: S4, b: S4}"
+   },
+   {
+    "name": "S4",
+    "type": "{a: S5, b: S5}"
+   },
+   {
+    "name": "S5",
+    "type": "{a: S6, b: S6}"
+   },
+   {
+    "name": "S6",
+    "type": "{a: S7, b: S7}"
+   },
+   {
+    "name": "S7",
+    "type": "{a: S8, b: S8}"
+   },
+   {
+    "name": "S8",
+    "type": "{a: S9, b: S9}"
+   },
+   {
+    "name": "S9",
+    "type": "{a: S10, b: S10}"
+   },
+   {
+    "name": "S10",
+    "type": "{a: S11, b: S11}"
+   },
+   {
+    "name": "S11",
+    "type": "{a: S12, b: S12}"
+   },
+   {
+    "name": "S12",
+    "type": "{a: S1, b: S1}"
+   },
+   {
+    "name": "T1",
+    "type": "{a: T2, b: T2}"
+   },
+   {
+    "name": "T2",
+    "type": "{a: T3, b: T3}"
+   },
+   {
+    "name": "T3",
+    "type": "{a: T4, b: T4}"
+   },
+   {
+    "name": "T4",
+    "type": "{a: T5, b: T5}"
+   },
+   {
+    "name": "T5",
+    "type": "{a: T6, b: T6}"
+   },
+   {
+    "name": "T6",
+    "type": "{a: T7, b: T7}"
+   },
+   {
+    "name": "T7",
+    "type": "{a: T8, b: T8}"
+   },
+   {
+    "name": "T8",
+    "type": "{a: T9, b: T9}"
+   },
+   {
+    "name": "T9",
+    "type": "{a: T10, b: T10}"
+   },
+   {
+    "name": "T10",
+    "type": "{a: T11, b: T11}"
+   },
+   {
+    "name": "T11",
+    "type": "{a: T12, b: T12}"
+   },
+   {
+    "name": "T12",
+    "type": "{a: T1, b: T1}"
+   },
+   {
+    "name": "Pa",
+    "type": "{p: Pa}"
+   },
+   {
+    "name": "Qa",
+    "type": "{p: Qa}"
+   },
+   {
+    "name": "Aa",
+    "type": "{tag: \"a\", self?: Aa, x: S1}"
+   },
+   {
+    "name": "Bb",
+    "type": "{tag: \"b\", self?: Bb, x: T1}"
+   }
+  ],
+  "env": "{v: any}",
+  "source": "if (v is Aa) { 1 } else if (v is Aa || v is Bb) { 2 } else { 0 }",
+  "expect": {
+   "type": "int"
+  }
+ },
+ {
+  "name": "facts: a || past the bound in filter narrows nothing",
+  "types": [
+   {
+    "name": "S1",
+    "type": "{a: S2, b: S2}"
+   },
+   {
+    "name": "S2",
+    "type": "{a: S3, b: S3}"
+   },
+   {
+    "name": "S3",
+    "type": "{a: S4, b: S4}"
+   },
+   {
+    "name": "S4",
+    "type": "{a: S5, b: S5}"
+   },
+   {
+    "name": "S5",
+    "type": "{a: S6, b: S6}"
+   },
+   {
+    "name": "S6",
+    "type": "{a: S7, b: S7}"
+   },
+   {
+    "name": "S7",
+    "type": "{a: S8, b: S8}"
+   },
+   {
+    "name": "S8",
+    "type": "{a: S9, b: S9}"
+   },
+   {
+    "name": "S9",
+    "type": "{a: S10, b: S10}"
+   },
+   {
+    "name": "S10",
+    "type": "{a: S11, b: S11}"
+   },
+   {
+    "name": "S11",
+    "type": "{a: S12, b: S12}"
+   },
+   {
+    "name": "S12",
+    "type": "{a: S1, b: S1}"
+   },
+   {
+    "name": "T1",
+    "type": "{a: T2, b: T2}"
+   },
+   {
+    "name": "T2",
+    "type": "{a: T3, b: T3}"
+   },
+   {
+    "name": "T3",
+    "type": "{a: T4, b: T4}"
+   },
+   {
+    "name": "T4",
+    "type": "{a: T5, b: T5}"
+   },
+   {
+    "name": "T5",
+    "type": "{a: T6, b: T6}"
+   },
+   {
+    "name": "T6",
+    "type": "{a: T7, b: T7}"
+   },
+   {
+    "name": "T7",
+    "type": "{a: T8, b: T8}"
+   },
+   {
+    "name": "T8",
+    "type": "{a: T9, b: T9}"
+   },
+   {
+    "name": "T9",
+    "type": "{a: T10, b: T10}"
+   },
+   {
+    "name": "T10",
+    "type": "{a: T11, b: T11}"
+   },
+   {
+    "name": "T11",
+    "type": "{a: T12, b: T12}"
+   },
+   {
+    "name": "T12",
+    "type": "{a: T1, b: T1}"
+   },
+   {
+    "name": "Pa",
+    "type": "{p: Pa}"
+   },
+   {
+    "name": "Qa",
+    "type": "{p: Qa}"
+   },
+   {
+    "name": "Aa",
+    "type": "{tag: \"a\", self?: Aa, x: S1}"
+   },
+   {
+    "name": "Bb",
+    "type": "{tag: \"b\", self?: Bb, x: T1}"
+   }
+  ],
+  "env": "{xs: any[]}",
+  "source": "xs.filter(e => e is Aa || e is Bb)",
+  "expect": {
+   "type": "any[]"
+  }
+ },
+ {
+  "name": "facts: two names of one structure are two facts",
+  "env": "{v: any}",
+  "source": "type Aa = {x: Aa[]}; type Bb = {x: Bb[]}; if (!(v is Aa) && !(v is Bb)) { 0 } else { v.nope }",
+  "expect": {
+   "type": "any"
+  }
+ },
+ {
+  "name": "facts: one name twice is one fact",
+  "env": "{v: any}",
+  "source": "type Aa = {x: Aa[]}; type Bb = {x: Bb[]}; if (!(v is Aa) && !(v is Aa)) { 0 } else { v.nope }",
+  "expect": {
+   "phase": "check",
+   "diagnostics": [
+    {
+     "code": "no-field",
+     "span": [
+      1,
+      88,
+      1,
+      92
+     ],
+     "message": "Aa has no field \"nope\""
+    }
+   ]
+  }
+ },
+ {
+  "name": "facts: a name and its unfolding are two facts",
+  "env": "{v: any}",
+  "source": "type Aa = {x: Aa[]}; type Bb = {x: Bb[]}; if (!(v is Aa) && !(v is {x: Aa[]})) { 0 } else { v.nope }",
+  "expect": {
+   "type": "any"
+  }
+ },
+ {
+  "name": "facts: two records identical as written are one fact",
+  "env": "{v: any}",
+  "source": "type Aa = {x: Aa[]}; type Bb = {x: Bb[]}; if (!(v is {y: Aa}) && !(v is {y: Aa})) { 0 } else { v.nope }",
+  "expect": {
+   "phase": "check",
+   "diagnostics": [
+    {
+     "code": "no-field",
+     "span": [
+      1,
+      98,
+      1,
+      102
+     ],
+     "message": "{y: Aa} has no field \"nope\""
+    }
+   ]
+  }
+ },
+ {
+  "name": "facts: the flat of the variants a tag test leaves enters 4,096 pairs, and the fact holds",
+  "types": [
+   {
+    "name": "S1",
+    "type": "{a: S2, b: S2}"
+   },
+   {
+    "name": "S2",
+    "type": "{a: S3, b: S3}"
+   },
+   {
+    "name": "S3",
+    "type": "{a: S4, b: S4}"
+   },
+   {
+    "name": "S4",
+    "type": "{a: S5, b: S5}"
+   },
+   {
+    "name": "S5",
+    "type": "{a: S6, b: S6}"
+   },
+   {
+    "name": "S6",
+    "type": "{a: S7, b: S7}"
+   },
+   {
+    "name": "S7",
+    "type": "{a: S8, b: S8}"
+   },
+   {
+    "name": "S8",
+    "type": "{a: S9, b: S9}"
+   },
+   {
+    "name": "S9",
+    "type": "{a: S10, b: S10}"
+   },
+   {
+    "name": "S10",
+    "type": "{a: S11, b: S11}"
+   },
+   {
+    "name": "S11",
+    "type": "{a: S12, b: S12}"
+   },
+   {
+    "name": "S12",
+    "type": "{a: S1, b: S1}"
+   },
+   {
+    "name": "T1",
+    "type": "{a: T2, b: T2}"
+   },
+   {
+    "name": "T2",
+    "type": "{a: T3, b: T3}"
+   },
+   {
+    "name": "T3",
+    "type": "{a: T4, b: T4}"
+   },
+   {
+    "name": "T4",
+    "type": "{a: T5, b: T5}"
+   },
+   {
+    "name": "T5",
+    "type": "{a: T6, b: T6}"
+   },
+   {
+    "name": "T6",
+    "type": "{a: T7, b: T7}"
+   },
+   {
+    "name": "T7",
+    "type": "{a: T8, b: T8}"
+   },
+   {
+    "name": "T8",
+    "type": "{a: T9, b: T9}"
+   },
+   {
+    "name": "T9",
+    "type": "{a: T10, b: T10}"
+   },
+   {
+    "name": "T10",
+    "type": "{a: T11, b: T11}"
+   },
+   {
+    "name": "T11",
+    "type": "{a: T12, b: T12}"
+   },
+   {
+    "name": "T12",
+    "type": "{a: T1, b: T1}"
+   },
+   {
+    "name": "Pa",
+    "type": "{p: Pa}"
+   },
+   {
+    "name": "Qa",
+    "type": "{p: Qa}"
+   }
+  ],
+  "env": "{v: {tag: \"a\", x: S1, y: Pa} | {tag: \"b\", x: any} | {tag: \"c\", x: T1, y: Qa}}",
+  "source": "if (v.tag != \"b\") { v } else { null }",
+  "expect": {
+   "type": "{tag: \"a\", x: S1, y: Pa} | {tag: \"c\", x: T1, y: Qa} | null"
+  }
+ },
+ {
+  "name": "facts: the flat of the variants a tag test leaves passes the bound, and there is no fact",
+  "types": [
+   {
+    "name": "S1",
+    "type": "{a: S2, b: S2}"
+   },
+   {
+    "name": "S2",
+    "type": "{a: S3, b: S3}"
+   },
+   {
+    "name": "S3",
+    "type": "{a: S4, b: S4}"
+   },
+   {
+    "name": "S4",
+    "type": "{a: S5, b: S5}"
+   },
+   {
+    "name": "S5",
+    "type": "{a: S6, b: S6}"
+   },
+   {
+    "name": "S6",
+    "type": "{a: S7, b: S7}"
+   },
+   {
+    "name": "S7",
+    "type": "{a: S8, b: S8}"
+   },
+   {
+    "name": "S8",
+    "type": "{a: S9, b: S9}"
+   },
+   {
+    "name": "S9",
+    "type": "{a: S10, b: S10}"
+   },
+   {
+    "name": "S10",
+    "type": "{a: S11, b: S11}"
+   },
+   {
+    "name": "S11",
+    "type": "{a: S12, b: S12}"
+   },
+   {
+    "name": "S12",
+    "type": "{a: S1, b: S1}"
+   },
+   {
+    "name": "T1",
+    "type": "{a: T2, b: T2}"
+   },
+   {
+    "name": "T2",
+    "type": "{a: T3, b: T3}"
+   },
+   {
+    "name": "T3",
+    "type": "{a: T4, b: T4}"
+   },
+   {
+    "name": "T4",
+    "type": "{a: T5, b: T5}"
+   },
+   {
+    "name": "T5",
+    "type": "{a: T6, b: T6}"
+   },
+   {
+    "name": "T6",
+    "type": "{a: T7, b: T7}"
+   },
+   {
+    "name": "T7",
+    "type": "{a: T8, b: T8}"
+   },
+   {
+    "name": "T8",
+    "type": "{a: T9, b: T9}"
+   },
+   {
+    "name": "T9",
+    "type": "{a: T10, b: T10}"
+   },
+   {
+    "name": "T10",
+    "type": "{a: T11, b: T11}"
+   },
+   {
+    "name": "T11",
+    "type": "{a: T12, b: T12}"
+   },
+   {
+    "name": "T12",
+    "type": "{a: T1, b: T1}"
+   },
+   {
+    "name": "Pa",
+    "type": "{p: Pa}"
+   },
+   {
+    "name": "Qa",
+    "type": "{p: Qa}"
+   }
+  ],
+  "env": "{v: {tag: \"a\", x: S1, y: Pa, z: Pa} | {tag: \"b\", x: any} | {tag: \"c\", x: T1, y: Qa, z: Qa}}",
+  "source": "if (v.tag != \"b\") { v } else { null }",
+  "expect": {
+   "type": "{tag: \"a\", x: S1, y: Pa, z: Pa} | {tag: \"b\", x: any} | {tag: \"c\", x: T1, y: Qa, z: Qa} | null"
+  }
+ },
+ {
+  "name": "facts: the flat of the variants without leaves enters 4,096 pairs",
+  "types": [
+   {
+    "name": "S1",
+    "type": "{a: S2, b: S2}"
+   },
+   {
+    "name": "S2",
+    "type": "{a: S3, b: S3}"
+   },
+   {
+    "name": "S3",
+    "type": "{a: S4, b: S4}"
+   },
+   {
+    "name": "S4",
+    "type": "{a: S5, b: S5}"
+   },
+   {
+    "name": "S5",
+    "type": "{a: S6, b: S6}"
+   },
+   {
+    "name": "S6",
+    "type": "{a: S7, b: S7}"
+   },
+   {
+    "name": "S7",
+    "type": "{a: S8, b: S8}"
+   },
+   {
+    "name": "S8",
+    "type": "{a: S9, b: S9}"
+   },
+   {
+    "name": "S9",
+    "type": "{a: S10, b: S10}"
+   },
+   {
+    "name": "S10",
+    "type": "{a: S11, b: S11}"
+   },
+   {
+    "name": "S11",
+    "type": "{a: S12, b: S12}"
+   },
+   {
+    "name": "S12",
+    "type": "{a: S1, b: S1}"
+   },
+   {
+    "name": "T1",
+    "type": "{a: T2, b: T2}"
+   },
+   {
+    "name": "T2",
+    "type": "{a: T3, b: T3}"
+   },
+   {
+    "name": "T3",
+    "type": "{a: T4, b: T4}"
+   },
+   {
+    "name": "T4",
+    "type": "{a: T5, b: T5}"
+   },
+   {
+    "name": "T5",
+    "type": "{a: T6, b: T6}"
+   },
+   {
+    "name": "T6",
+    "type": "{a: T7, b: T7}"
+   },
+   {
+    "name": "T7",
+    "type": "{a: T8, b: T8}"
+   },
+   {
+    "name": "T8",
+    "type": "{a: T9, b: T9}"
+   },
+   {
+    "name": "T9",
+    "type": "{a: T10, b: T10}"
+   },
+   {
+    "name": "T10",
+    "type": "{a: T11, b: T11}"
+   },
+   {
+    "name": "T11",
+    "type": "{a: T12, b: T12}"
+   },
+   {
+    "name": "T12",
+    "type": "{a: T1, b: T1}"
+   },
+   {
+    "name": "Pa",
+    "type": "{p: Pa}"
+   },
+   {
+    "name": "Qa",
+    "type": "{p: Qa}"
+   }
+  ],
+  "env": "{v: {tag: \"a\", x: S1, y: Pa} | {tag: \"b\", x: any} | {tag: \"c\", x: T1, y: Qa}}",
+  "source": "if (v is {tag: \"b\", x: any}) { null } else { v }",
+  "expect": {
+   "type": "{tag: \"a\", x: S1, y: Pa} | {tag: \"c\", x: T1, y: Qa} | null"
+  }
+ },
+ {
+  "name": "facts: the flat of the variants without leaves passes the bound, and without removes nothing",
+  "types": [
+   {
+    "name": "S1",
+    "type": "{a: S2, b: S2}"
+   },
+   {
+    "name": "S2",
+    "type": "{a: S3, b: S3}"
+   },
+   {
+    "name": "S3",
+    "type": "{a: S4, b: S4}"
+   },
+   {
+    "name": "S4",
+    "type": "{a: S5, b: S5}"
+   },
+   {
+    "name": "S5",
+    "type": "{a: S6, b: S6}"
+   },
+   {
+    "name": "S6",
+    "type": "{a: S7, b: S7}"
+   },
+   {
+    "name": "S7",
+    "type": "{a: S8, b: S8}"
+   },
+   {
+    "name": "S8",
+    "type": "{a: S9, b: S9}"
+   },
+   {
+    "name": "S9",
+    "type": "{a: S10, b: S10}"
+   },
+   {
+    "name": "S10",
+    "type": "{a: S11, b: S11}"
+   },
+   {
+    "name": "S11",
+    "type": "{a: S12, b: S12}"
+   },
+   {
+    "name": "S12",
+    "type": "{a: S1, b: S1}"
+   },
+   {
+    "name": "T1",
+    "type": "{a: T2, b: T2}"
+   },
+   {
+    "name": "T2",
+    "type": "{a: T3, b: T3}"
+   },
+   {
+    "name": "T3",
+    "type": "{a: T4, b: T4}"
+   },
+   {
+    "name": "T4",
+    "type": "{a: T5, b: T5}"
+   },
+   {
+    "name": "T5",
+    "type": "{a: T6, b: T6}"
+   },
+   {
+    "name": "T6",
+    "type": "{a: T7, b: T7}"
+   },
+   {
+    "name": "T7",
+    "type": "{a: T8, b: T8}"
+   },
+   {
+    "name": "T8",
+    "type": "{a: T9, b: T9}"
+   },
+   {
+    "name": "T9",
+    "type": "{a: T10, b: T10}"
+   },
+   {
+    "name": "T10",
+    "type": "{a: T11, b: T11}"
+   },
+   {
+    "name": "T11",
+    "type": "{a: T12, b: T12}"
+   },
+   {
+    "name": "T12",
+    "type": "{a: T1, b: T1}"
+   },
+   {
+    "name": "Pa",
+    "type": "{p: Pa}"
+   },
+   {
+    "name": "Qa",
+    "type": "{p: Qa}"
+   }
+  ],
+  "env": "{v: {tag: \"a\", x: S1, y: Pa, z: Pa} | {tag: \"b\", x: any} | {tag: \"c\", x: T1, y: Qa, z: Qa}}",
+  "source": "if (v is {tag: \"b\", x: any}) { null } else { v }",
+  "expect": {
+   "type": "{tag: \"a\", x: S1, y: Pa, z: Pa} | {tag: \"b\", x: any} | {tag: \"c\", x: T1, y: Qa, z: Qa} | null"
+  }
+ },
+ {
+  "name": "facts: match on a tag, the arm after leaves variants whose flat enters 4,096 pairs",
+  "types": [
+   {
+    "name": "S1",
+    "type": "{a: S2, b: S2}"
+   },
+   {
+    "name": "S2",
+    "type": "{a: S3, b: S3}"
+   },
+   {
+    "name": "S3",
+    "type": "{a: S4, b: S4}"
+   },
+   {
+    "name": "S4",
+    "type": "{a: S5, b: S5}"
+   },
+   {
+    "name": "S5",
+    "type": "{a: S6, b: S6}"
+   },
+   {
+    "name": "S6",
+    "type": "{a: S7, b: S7}"
+   },
+   {
+    "name": "S7",
+    "type": "{a: S8, b: S8}"
+   },
+   {
+    "name": "S8",
+    "type": "{a: S9, b: S9}"
+   },
+   {
+    "name": "S9",
+    "type": "{a: S10, b: S10}"
+   },
+   {
+    "name": "S10",
+    "type": "{a: S11, b: S11}"
+   },
+   {
+    "name": "S11",
+    "type": "{a: S12, b: S12}"
+   },
+   {
+    "name": "S12",
+    "type": "{a: S1, b: S1}"
+   },
+   {
+    "name": "T1",
+    "type": "{a: T2, b: T2}"
+   },
+   {
+    "name": "T2",
+    "type": "{a: T3, b: T3}"
+   },
+   {
+    "name": "T3",
+    "type": "{a: T4, b: T4}"
+   },
+   {
+    "name": "T4",
+    "type": "{a: T5, b: T5}"
+   },
+   {
+    "name": "T5",
+    "type": "{a: T6, b: T6}"
+   },
+   {
+    "name": "T6",
+    "type": "{a: T7, b: T7}"
+   },
+   {
+    "name": "T7",
+    "type": "{a: T8, b: T8}"
+   },
+   {
+    "name": "T8",
+    "type": "{a: T9, b: T9}"
+   },
+   {
+    "name": "T9",
+    "type": "{a: T10, b: T10}"
+   },
+   {
+    "name": "T10",
+    "type": "{a: T11, b: T11}"
+   },
+   {
+    "name": "T11",
+    "type": "{a: T12, b: T12}"
+   },
+   {
+    "name": "T12",
+    "type": "{a: T1, b: T1}"
+   },
+   {
+    "name": "Pa",
+    "type": "{p: Pa}"
+   },
+   {
+    "name": "Qa",
+    "type": "{p: Qa}"
+   }
+  ],
+  "env": "{v: {tag: \"a\", x: S1, y: Pa} | {tag: \"b\", x: any} | {tag: \"c\", x: T1, y: Qa}}",
+  "source": "match v.tag { \"b\" => null, _ => v }",
+  "expect": {
+   "type": "{tag: \"a\", x: S1, y: Pa} | {tag: \"c\", x: T1, y: Qa} | null"
+  }
+ },
+ {
+  "name": "facts: match on a tag, the arm after leaves variants whose flat passes the bound",
+  "types": [
+   {
+    "name": "S1",
+    "type": "{a: S2, b: S2}"
+   },
+   {
+    "name": "S2",
+    "type": "{a: S3, b: S3}"
+   },
+   {
+    "name": "S3",
+    "type": "{a: S4, b: S4}"
+   },
+   {
+    "name": "S4",
+    "type": "{a: S5, b: S5}"
+   },
+   {
+    "name": "S5",
+    "type": "{a: S6, b: S6}"
+   },
+   {
+    "name": "S6",
+    "type": "{a: S7, b: S7}"
+   },
+   {
+    "name": "S7",
+    "type": "{a: S8, b: S8}"
+   },
+   {
+    "name": "S8",
+    "type": "{a: S9, b: S9}"
+   },
+   {
+    "name": "S9",
+    "type": "{a: S10, b: S10}"
+   },
+   {
+    "name": "S10",
+    "type": "{a: S11, b: S11}"
+   },
+   {
+    "name": "S11",
+    "type": "{a: S12, b: S12}"
+   },
+   {
+    "name": "S12",
+    "type": "{a: S1, b: S1}"
+   },
+   {
+    "name": "T1",
+    "type": "{a: T2, b: T2}"
+   },
+   {
+    "name": "T2",
+    "type": "{a: T3, b: T3}"
+   },
+   {
+    "name": "T3",
+    "type": "{a: T4, b: T4}"
+   },
+   {
+    "name": "T4",
+    "type": "{a: T5, b: T5}"
+   },
+   {
+    "name": "T5",
+    "type": "{a: T6, b: T6}"
+   },
+   {
+    "name": "T6",
+    "type": "{a: T7, b: T7}"
+   },
+   {
+    "name": "T7",
+    "type": "{a: T8, b: T8}"
+   },
+   {
+    "name": "T8",
+    "type": "{a: T9, b: T9}"
+   },
+   {
+    "name": "T9",
+    "type": "{a: T10, b: T10}"
+   },
+   {
+    "name": "T10",
+    "type": "{a: T11, b: T11}"
+   },
+   {
+    "name": "T11",
+    "type": "{a: T12, b: T12}"
+   },
+   {
+    "name": "T12",
+    "type": "{a: T1, b: T1}"
+   },
+   {
+    "name": "Pa",
+    "type": "{p: Pa}"
+   },
+   {
+    "name": "Qa",
+    "type": "{p: Qa}"
+   }
+  ],
+  "env": "{v: {tag: \"a\", x: S1, y: Pa, z: Pa} | {tag: \"b\", x: any} | {tag: \"c\", x: T1, y: Qa, z: Qa}}",
+  "source": "match v.tag { \"b\" => null, _ => v }",
+  "expect": {
+   "type": "{tag: \"a\", x: S1, y: Pa, z: Pa} | {tag: \"b\", x: any} | {tag: \"c\", x: T1, y: Qa, z: Qa} | null"
+  }
+ },
+ {
+  "name": "facts: match on a tag, an arm of two tags whose flat enters 4,096 pairs",
+  "types": [
+   {
+    "name": "S1",
+    "type": "{a: S2, b: S2}"
+   },
+   {
+    "name": "S2",
+    "type": "{a: S3, b: S3}"
+   },
+   {
+    "name": "S3",
+    "type": "{a: S4, b: S4}"
+   },
+   {
+    "name": "S4",
+    "type": "{a: S5, b: S5}"
+   },
+   {
+    "name": "S5",
+    "type": "{a: S6, b: S6}"
+   },
+   {
+    "name": "S6",
+    "type": "{a: S7, b: S7}"
+   },
+   {
+    "name": "S7",
+    "type": "{a: S8, b: S8}"
+   },
+   {
+    "name": "S8",
+    "type": "{a: S9, b: S9}"
+   },
+   {
+    "name": "S9",
+    "type": "{a: S10, b: S10}"
+   },
+   {
+    "name": "S10",
+    "type": "{a: S11, b: S11}"
+   },
+   {
+    "name": "S11",
+    "type": "{a: S12, b: S12}"
+   },
+   {
+    "name": "S12",
+    "type": "{a: S1, b: S1}"
+   },
+   {
+    "name": "T1",
+    "type": "{a: T2, b: T2}"
+   },
+   {
+    "name": "T2",
+    "type": "{a: T3, b: T3}"
+   },
+   {
+    "name": "T3",
+    "type": "{a: T4, b: T4}"
+   },
+   {
+    "name": "T4",
+    "type": "{a: T5, b: T5}"
+   },
+   {
+    "name": "T5",
+    "type": "{a: T6, b: T6}"
+   },
+   {
+    "name": "T6",
+    "type": "{a: T7, b: T7}"
+   },
+   {
+    "name": "T7",
+    "type": "{a: T8, b: T8}"
+   },
+   {
+    "name": "T8",
+    "type": "{a: T9, b: T9}"
+   },
+   {
+    "name": "T9",
+    "type": "{a: T10, b: T10}"
+   },
+   {
+    "name": "T10",
+    "type": "{a: T11, b: T11}"
+   },
+   {
+    "name": "T11",
+    "type": "{a: T12, b: T12}"
+   },
+   {
+    "name": "T12",
+    "type": "{a: T1, b: T1}"
+   },
+   {
+    "name": "Pa",
+    "type": "{p: Pa}"
+   },
+   {
+    "name": "Qa",
+    "type": "{p: Qa}"
+   }
+  ],
+  "env": "{v: {tag: \"a\", x: S1, y: Pa} | {tag: \"b\", x: any} | {tag: \"c\", x: T1, y: Qa}}",
+  "source": "match v.tag { \"a\" | \"c\" => v, _ => null }",
+  "expect": {
+   "type": "{tag: \"a\", x: S1, y: Pa} | {tag: \"c\", x: T1, y: Qa} | null"
+  }
+ },
+ {
+  "name": "facts: match on a tag, an arm of two tags whose flat passes the bound",
+  "types": [
+   {
+    "name": "S1",
+    "type": "{a: S2, b: S2}"
+   },
+   {
+    "name": "S2",
+    "type": "{a: S3, b: S3}"
+   },
+   {
+    "name": "S3",
+    "type": "{a: S4, b: S4}"
+   },
+   {
+    "name": "S4",
+    "type": "{a: S5, b: S5}"
+   },
+   {
+    "name": "S5",
+    "type": "{a: S6, b: S6}"
+   },
+   {
+    "name": "S6",
+    "type": "{a: S7, b: S7}"
+   },
+   {
+    "name": "S7",
+    "type": "{a: S8, b: S8}"
+   },
+   {
+    "name": "S8",
+    "type": "{a: S9, b: S9}"
+   },
+   {
+    "name": "S9",
+    "type": "{a: S10, b: S10}"
+   },
+   {
+    "name": "S10",
+    "type": "{a: S11, b: S11}"
+   },
+   {
+    "name": "S11",
+    "type": "{a: S12, b: S12}"
+   },
+   {
+    "name": "S12",
+    "type": "{a: S1, b: S1}"
+   },
+   {
+    "name": "T1",
+    "type": "{a: T2, b: T2}"
+   },
+   {
+    "name": "T2",
+    "type": "{a: T3, b: T3}"
+   },
+   {
+    "name": "T3",
+    "type": "{a: T4, b: T4}"
+   },
+   {
+    "name": "T4",
+    "type": "{a: T5, b: T5}"
+   },
+   {
+    "name": "T5",
+    "type": "{a: T6, b: T6}"
+   },
+   {
+    "name": "T6",
+    "type": "{a: T7, b: T7}"
+   },
+   {
+    "name": "T7",
+    "type": "{a: T8, b: T8}"
+   },
+   {
+    "name": "T8",
+    "type": "{a: T9, b: T9}"
+   },
+   {
+    "name": "T9",
+    "type": "{a: T10, b: T10}"
+   },
+   {
+    "name": "T10",
+    "type": "{a: T11, b: T11}"
+   },
+   {
+    "name": "T11",
+    "type": "{a: T12, b: T12}"
+   },
+   {
+    "name": "T12",
+    "type": "{a: T1, b: T1}"
+   },
+   {
+    "name": "Pa",
+    "type": "{p: Pa}"
+   },
+   {
+    "name": "Qa",
+    "type": "{p: Qa}"
+   }
+  ],
+  "env": "{v: {tag: \"a\", x: S1, y: Pa, z: Pa} | {tag: \"b\", x: any} | {tag: \"c\", x: T1, y: Qa, z: Qa}}",
+  "source": "match v.tag { \"a\" | \"c\" => v, _ => null }",
+  "expect": {
+   "type": "{tag: \"a\", x: S1, y: Pa, z: Pa} | {tag: \"b\", x: any} | {tag: \"c\", x: T1, y: Qa, z: Qa} | null"
+  }
+ },
+ {
+  "name": "facts: two tag tests joined by || whose union's flat passes the bound give no fact",
+  "types": [
+   {
+    "name": "S1",
+    "type": "{a: S2, b: S2}"
+   },
+   {
+    "name": "S2",
+    "type": "{a: S3, b: S3}"
+   },
+   {
+    "name": "S3",
+    "type": "{a: S4, b: S4}"
+   },
+   {
+    "name": "S4",
+    "type": "{a: S5, b: S5}"
+   },
+   {
+    "name": "S5",
+    "type": "{a: S6, b: S6}"
+   },
+   {
+    "name": "S6",
+    "type": "{a: S7, b: S7}"
+   },
+   {
+    "name": "S7",
+    "type": "{a: S8, b: S8}"
+   },
+   {
+    "name": "S8",
+    "type": "{a: S9, b: S9}"
+   },
+   {
+    "name": "S9",
+    "type": "{a: S10, b: S10}"
+   },
+   {
+    "name": "S10",
+    "type": "{a: S11, b: S11}"
+   },
+   {
+    "name": "S11",
+    "type": "{a: S12, b: S12}"
+   },
+   {
+    "name": "S12",
+    "type": "{a: S1, b: S1}"
+   },
+   {
+    "name": "T1",
+    "type": "{a: T2, b: T2}"
+   },
+   {
+    "name": "T2",
+    "type": "{a: T3, b: T3}"
+   },
+   {
+    "name": "T3",
+    "type": "{a: T4, b: T4}"
+   },
+   {
+    "name": "T4",
+    "type": "{a: T5, b: T5}"
+   },
+   {
+    "name": "T5",
+    "type": "{a: T6, b: T6}"
+   },
+   {
+    "name": "T6",
+    "type": "{a: T7, b: T7}"
+   },
+   {
+    "name": "T7",
+    "type": "{a: T8, b: T8}"
+   },
+   {
+    "name": "T8",
+    "type": "{a: T9, b: T9}"
+   },
+   {
+    "name": "T9",
+    "type": "{a: T10, b: T10}"
+   },
+   {
+    "name": "T10",
+    "type": "{a: T11, b: T11}"
+   },
+   {
+    "name": "T11",
+    "type": "{a: T12, b: T12}"
+   },
+   {
+    "name": "T12",
+    "type": "{a: T1, b: T1}"
+   },
+   {
+    "name": "Pa",
+    "type": "{p: Pa}"
+   },
+   {
+    "name": "Qa",
+    "type": "{p: Qa}"
+   }
+  ],
+  "env": "{v: {tag: \"a\", x: S1, y: Pa, z: Pa} | {tag: \"b\", x: any} | {tag: \"c\", x: T1, y: Qa, z: Qa}}",
+  "source": "if (v.tag == \"a\" || v.tag == \"c\") { v } else { null }",
+  "expect": {
+   "type": "{tag: \"a\", x: S1, y: Pa, z: Pa} | {tag: \"b\", x: any} | {tag: \"c\", x: T1, y: Qa, z: Qa} | null"
+  }
+ },
+ {
+  "name": "facts: match on a tag past the bound: the arm after the two tags keeps the subject's type",
+  "types": [
+   {
+    "name": "S1",
+    "type": "{a: S2, b: S2}"
+   },
+   {
+    "name": "S2",
+    "type": "{a: S3, b: S3}"
+   },
+   {
+    "name": "S3",
+    "type": "{a: S4, b: S4}"
+   },
+   {
+    "name": "S4",
+    "type": "{a: S5, b: S5}"
+   },
+   {
+    "name": "S5",
+    "type": "{a: S6, b: S6}"
+   },
+   {
+    "name": "S6",
+    "type": "{a: S7, b: S7}"
+   },
+   {
+    "name": "S7",
+    "type": "{a: S8, b: S8}"
+   },
+   {
+    "name": "S8",
+    "type": "{a: S9, b: S9}"
+   },
+   {
+    "name": "S9",
+    "type": "{a: S10, b: S10}"
+   },
+   {
+    "name": "S10",
+    "type": "{a: S11, b: S11}"
+   },
+   {
+    "name": "S11",
+    "type": "{a: S12, b: S12}"
+   },
+   {
+    "name": "S12",
+    "type": "{a: S1, b: S1}"
+   },
+   {
+    "name": "T1",
+    "type": "{a: T2, b: T2}"
+   },
+   {
+    "name": "T2",
+    "type": "{a: T3, b: T3}"
+   },
+   {
+    "name": "T3",
+    "type": "{a: T4, b: T4}"
+   },
+   {
+    "name": "T4",
+    "type": "{a: T5, b: T5}"
+   },
+   {
+    "name": "T5",
+    "type": "{a: T6, b: T6}"
+   },
+   {
+    "name": "T6",
+    "type": "{a: T7, b: T7}"
+   },
+   {
+    "name": "T7",
+    "type": "{a: T8, b: T8}"
+   },
+   {
+    "name": "T8",
+    "type": "{a: T9, b: T9}"
+   },
+   {
+    "name": "T9",
+    "type": "{a: T10, b: T10}"
+   },
+   {
+    "name": "T10",
+    "type": "{a: T11, b: T11}"
+   },
+   {
+    "name": "T11",
+    "type": "{a: T12, b: T12}"
+   },
+   {
+    "name": "T12",
+    "type": "{a: T1, b: T1}"
+   },
+   {
+    "name": "Pa",
+    "type": "{p: Pa}"
+   },
+   {
+    "name": "Qa",
+    "type": "{p: Qa}"
+   }
+  ],
+  "env": "{v: {tag: \"a\", x: S1, y: Pa, z: Pa} | {tag: \"b\", x: any} | {tag: \"c\", x: T1, y: Qa, z: Qa}}",
+  "source": "match v.tag { \"a\" | \"c\" => null, _ => v }",
+  "expect": {
+   "type": "{tag: \"a\", x: S1, y: Pa, z: Pa} | {tag: \"b\", x: any} | {tag: \"c\", x: T1, y: Qa, z: Qa} | null"
   }
  }
 ]

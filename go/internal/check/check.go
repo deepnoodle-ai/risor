@@ -188,10 +188,13 @@ type Result struct {
 	EntryTypes map[string]*types.Type
 }
 
-// MaxUses is the most lambda body checks of 20.3; MaxNesting is the
-// expanded nesting of 20.2.
+// MaxUses is the most lambda body checks of 20.3; MaxText is the most code
+// points of lambda text those checks and the second checks of the seed rule
+// may check (20.3, the lambda text); MaxNesting is the expanded nesting of
+// 20.2.
 const (
 	MaxUses    = 1000
+	MaxText    = 4194304
 	MaxNesting = 100
 )
 
@@ -250,8 +253,10 @@ type fact struct {
 
 func nn(p path) fact { return fact{p: p} }
 
+// same reports whether two facts are one fact, for the ∩ of 10.5: about one
+// type by F17 12.5 item 10, which makes no computation of pairs.
 func (a fact) same(b fact) bool {
-	return a.kind == b.kind && a.p.equal(b.p) && (a.kind == factNonnull || a.kind == factNull || types.Equal(a.t, b.t))
+	return a.kind == b.kind && a.p.equal(b.p) && (a.kind == factNonnull || a.kind == factNull || types.OneFactType(a.t, b.t))
 }
 
 // facts are the facts in force (10.4), in the order of their tests.
@@ -277,14 +282,16 @@ func (f facts) covers(p path) bool {
 }
 
 // apply gives the type of an expression that is the path p, under the
-// facts of F4 6.4, in the order of their tests.
+// facts of F4 6.4, in the order of their tests. A test that passes the
+// bound of pairs ends nothing (F17 12.5 item 10): a type does not surely
+// fit, and in without an alternative or a variant stays.
 func (f facts) apply(t *types.Type, p path) *types.Type {
 	for _, q := range f {
 		if q.kind == factNonnull || q.kind == factNull || !q.p.equal(p) {
 			continue
 		}
 		if q.kind == factConforms {
-			if !types.SurelyFits(t, q.t) {
+			if !types.SurelyFitsFact(t, q.t) {
 				t = q.t
 			}
 		} else {
@@ -313,8 +320,10 @@ func intersect(a, b facts) facts {
 }
 
 // orFacts is T(d || e): the facts both sides have, and, for a path about
-// which each side has exactly one conforms fact, one fact of their Join,
-// where the left one stood (F4 6.4 item 4).
+// which each side has exactly one conforms fact, one fact of their Unite,
+// where the left one stood (F4 6.4 item 4, F5 5.4). A Unite that passes the
+// bound of pairs gives no conforms fact about the path, and ends nothing
+// (F17 12.5 item 10).
 func orFacts(a, b facts) facts {
 	one := func(fs facts, p path) (fact, bool) {
 		var got fact
@@ -332,7 +341,10 @@ func orFacts(a, b facts) facts {
 		if p.kind == factConforms {
 			if _, ok := one(a, p.p); ok {
 				if q, ok := one(b, p.p); ok {
-					out = append(out, fact{p: p.p, kind: factConforms, t: types.Unite(p.t, q.t), field: p.field || q.field}) // F5 5.4
+					var u *types.Type
+					if !types.Guard(func() { u = types.Unite(p.t, q.t) }) {
+						out = append(out, fact{p: p.p, kind: factConforms, t: u, field: p.field || q.field}) // F5 5.4
+					}
 					continue
 				}
 			}
@@ -375,6 +387,7 @@ type checker struct {
 	lambdas    map[*syntax.Lambda]*lamInfo
 	used       map[*syntax.Lambda]bool
 	uses       int
+	text       int // code points of lambda text checked (20.3)
 	base       int // expanded nesting at depth lamDepth (20.2)
 	lamDepth   int
 	drop       int // > 0 while sites are dropped (14.1, 13.9)
@@ -439,15 +452,17 @@ func (c *checker) run(prog *syntax.Program, res *static.Result, env *Env, exp Ex
 	}
 	c.findUses(prog)
 	// F17 12.5: a computation past the pair bound ends the check. Its one
-	// diagnostic is check-limit, on the innermost node in progress.
+	// diagnostic is check-limit, on the innermost node in progress. The
+	// lambda text of 20.3 ends it the same way, on the use or the lambda
+	// argument whose check passed the limit.
 	defer func() {
 		if r := recover(); r != nil {
-			ps, ok := r.(pairStop)
+			ps, ok := r.(stopCheck)
 			if !ok {
 				panic(r)
 			}
 			c.diags = nil
-			c.m("pairs").diag("check-limit", ps.sp)
+			c.m(ps.tmpl).diag("check-limit", ps.sp)
 			out = types.Never
 		}
 	}()

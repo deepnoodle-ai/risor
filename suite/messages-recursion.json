@@ -8,11 +8,15 @@
     },
     "templates": {
       "direct": "{name} refers to itself outside any list, map or record",
-      "union": "{name} shares a kind with another type of its union; give the union a type line of its own"
+      "union": "{name} shares a kind with another type of its union; give the union a type line of its own",
+      "field": "{name} shares a kind with another type of the same field in another variant; give the field one type in every variant, or another key in one of them",
+      "any": "{name} refers to itself, but its type is any; remove any from it, or write any alone"
     },
     "when": {
       "direct": "f17-recursion.md 12.2 item 3: a type line on a cycle of names at top places. name is the line's name",
-      "union": "f17-recursion.md 12.2 item 6: a reference of the line's component beside another alternative of one of its kinds. name is the reference"
+      "union": "f17-recursion.md 12.2 item 6: a reference of the line's component beside another alternative of one of its kinds other than null. name is the reference",
+      "field": "f17-recursion.md 12.2 item 6, the fields of a union: in the flat record of a union of the line's definition, a reference beside another alternative of one of its kinds other than null. name is the reference",
+      "any": "f17-recursion.md 12.2 item 9: a recursive line whose definition is any. name is the line's name"
     },
     "cases": [
       {
@@ -49,6 +53,44 @@
                 10
               ],
               "message": "Node shares a kind with another type of its union; give the union a type line of its own"
+            }
+          ]
+        }
+      },
+      {
+        "name": "circular-type: field",
+        "source": "type Root = {k: \"a\", x: Root} | {k: \"b\", x: {y: int}}; 1",
+        "expect": {
+          "phase": "check",
+          "diagnostics": [
+            {
+              "code": "circular-type",
+              "span": [
+                1,
+                6,
+                1,
+                10
+              ],
+              "message": "Root shares a kind with another type of the same field in another variant; give the field one type in every variant, or another key in one of them"
+            }
+          ]
+        }
+      },
+      {
+        "name": "circular-type: any",
+        "source": "type Weird = any | Weird[]; 1",
+        "expect": {
+          "phase": "check",
+          "diagnostics": [
+            {
+              "code": "circular-type",
+              "span": [
+                1,
+                6,
+                1,
+                11
+              ],
+              "message": "Weird refers to itself, but its type is any; remove any from it, or write any alone"
             }
           ]
         }

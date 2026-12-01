@@ -599,27 +599,36 @@ fn a_literal_with_no_tag_names_the_missing_tag() {
     );
 }
 
-/// A reference whose definition takes `any` reads as `any` wherever the
-/// checker tests for `any` (F17 12.5): spreads, reads, projections,
-/// operators, patterns.
+/// F17 12.2 item 9 (R413): a recursive line whose definition is `any`, as
+/// written or through a name, is `circular-type`, so no reference unfolds
+/// to `any`. Its uses name a failed line.
 #[test]
-fn a_reference_to_any_reads_as_any() {
-    let line = "type Wide = any | Wide[]; const x: Wide = [];";
-    for (src, want) in [
-        ("[...x]", "any[]"),
-        ("{...x}", "map<any>"),
-        ("x.foo", "any"),
-        ("x[0]", "any"),
-        ("x[*].a", "any[]"),
-        ("x + 1", "any"),
-        ("x in [1]", "bool"),
-        ("{ const {a} = x; a }", "any"),
-        ("{ const [a] = x; a }", "any"),
+fn a_recursive_line_whose_type_is_any_is_circular() {
+    let want = "Wide refers to itself, but its type is any; remove any from it, or write any alone";
+    for line in [
+        "type Wide = any | Wide[];",
+        "type Loose = any; type Wide = Loose | Wide[];",
+        "type Wide = any | Bad[]; type Bad = {x: Wide | int};",
     ] {
-        let r = Env::default().check(&parse(&format!("{line} {src}")).unwrap(), &Expected::None);
-        match r {
-            Ok(c) => assert_eq!(c.ty.to_string(), want, "{src}"),
-            Err(e) => panic!("{src}: {:?}", e.diagnostics),
+        for src in ["1", "const x: Wide = []; [...x]"] {
+            let src = format!("{line} {src}");
+            let e = Env::default()
+                .check(&parse(&src).unwrap(), &Expected::None)
+                .err()
+                .unwrap_or_else(|| panic!("{src}: checks"));
+            let found: Vec<(&str, String)> = e
+                .diagnostics
+                .into_iter()
+                .map(|d| (d.code, d.message))
+                .collect();
+            assert_eq!(found[0], ("circular-type", want.to_string()), "{src}");
+            let rest: Vec<&str> = found[1..].iter().map(|d| d.0).collect();
+            let undefined: &[&str] = if src.contains("const x") {
+                &["undefined-name"]
+            } else {
+                &[]
+            };
+            assert_eq!(rest, undefined, "{src}");
         }
     }
 }

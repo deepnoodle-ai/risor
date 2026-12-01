@@ -3771,5 +3771,680 @@
     }
    ]
   }
+ },
+ {
+  "name": "bad-type: a named type whose field is a reference in one variant and a record in another",
+  "types": [
+   {
+    "name": "Root",
+    "type": "{k: \"a\", x: Root} | {k: \"b\", x: {y: int}}"
+   }
+  ],
+  "source": "1",
+  "expect": {
+   "phase": "declare",
+   "diagnostics": [
+    {
+     "code": "bad-type"
+    }
+   ]
+  }
+ },
+ {
+  "name": "bad-type: a recursive named type whose type is any",
+  "types": [
+   {
+    "name": "Weird",
+    "type": "any | Weird[]"
+   }
+  ],
+  "source": "1",
+  "expect": {
+   "phase": "declare",
+   "diagnostics": [
+    {
+     "code": "bad-type"
+    }
+   ]
+  }
+ },
+ {
+  "name": "bad-type: a schema's union whose field is a reference in one variant and a record in another",
+  "schemas": {
+   "v": {
+    "schema": {
+     "$defs": {
+      "root": {
+       "oneOf": [
+        {
+         "type": "object",
+         "properties": {
+          "k": {
+           "const": "a"
+          },
+          "x": {
+           "$ref": "#/$defs/root"
+          }
+         },
+         "required": [
+          "k",
+          "x"
+         ],
+         "additionalProperties": false
+        },
+        {
+         "type": "object",
+         "properties": {
+          "k": {
+           "const": "b"
+          },
+          "x": {
+           "type": "object",
+           "properties": {
+            "y": {
+             "type": "integer"
+            }
+           },
+           "required": [
+            "y"
+           ],
+           "additionalProperties": false
+          }
+         },
+         "required": [
+          "k",
+          "x"
+         ],
+         "additionalProperties": false
+        }
+       ]
+      }
+     },
+     "$ref": "#/$defs/root"
+    }
+   }
+  },
+  "source": "1",
+  "expect": {
+   "phase": "declare",
+   "diagnostics": [
+    {
+     "code": "bad-type"
+    }
+   ]
+  }
+ },
+ {
+  "name": "a schema's union whose field is a reference in one variant and an int in another",
+  "schemas": {
+   "v": {
+    "schema": {
+     "$defs": {
+      "root": {
+       "oneOf": [
+        {
+         "type": "object",
+         "properties": {
+          "k": {
+           "const": "a"
+          },
+          "x": {
+           "$ref": "#/$defs/root"
+          }
+         },
+         "required": [
+          "k",
+          "x"
+         ],
+         "additionalProperties": false
+        },
+        {
+         "type": "object",
+         "properties": {
+          "k": {
+           "const": "b"
+          },
+          "x": {
+           "type": "integer"
+          }
+         },
+         "required": [
+          "k",
+          "x"
+         ],
+         "additionalProperties": false
+        }
+       ]
+      }
+     },
+     "$ref": "#/$defs/root"
+    }
+   }
+  },
+  "source": "v.x",
+  "expect": {
+   "type": "int | Root",
+   "sites": []
+  }
+ },
+ {
+  "name": "the flat of a written union of two recursive records enters 4,095 pairs",
+  "types": [
+   {
+    "name": "Sa1",
+    "type": "{a: Sa2, b: Sa2}"
+   },
+   {
+    "name": "Sa2",
+    "type": "{a: Sa3, b: Sa3}"
+   },
+   {
+    "name": "Sa3",
+    "type": "{a: Sa4, b: Sa4}"
+   },
+   {
+    "name": "Sa4",
+    "type": "{a: Sa5, b: Sa5}"
+   },
+   {
+    "name": "Sa5",
+    "type": "{a: Sa6, b: Sa6}"
+   },
+   {
+    "name": "Sa6",
+    "type": "{a: Sa7, b: Sa7}"
+   },
+   {
+    "name": "Sa7",
+    "type": "{a: Sa8, b: Sa8}"
+   },
+   {
+    "name": "Sa8",
+    "type": "{a: Sa9, b: Sa9}"
+   },
+   {
+    "name": "Sa9",
+    "type": "{a: Sa10, b: Sa10}"
+   },
+   {
+    "name": "Sa10",
+    "type": "{a: Sa1, b: Sa1}"
+   },
+   {
+    "name": "Ta1",
+    "type": "{a: Ta2, b: Ta2}"
+   },
+   {
+    "name": "Ta2",
+    "type": "{a: Ta3, b: Ta3}"
+   },
+   {
+    "name": "Ta3",
+    "type": "{a: Ta4, b: Ta4}"
+   },
+   {
+    "name": "Ta4",
+    "type": "{a: Ta5, b: Ta5}"
+   },
+   {
+    "name": "Ta5",
+    "type": "{a: Ta6, b: Ta6}"
+   },
+   {
+    "name": "Ta6",
+    "type": "{a: Ta7, b: Ta7}"
+   },
+   {
+    "name": "Ta7",
+    "type": "{a: Ta8, b: Ta8}"
+   },
+   {
+    "name": "Ta8",
+    "type": "{a: Ta9, b: Ta9}"
+   },
+   {
+    "name": "Ta9",
+    "type": "{a: Ta10, b: Ta10}"
+   },
+   {
+    "name": "Ta10",
+    "type": "{a: Ta1, b: Ta1}"
+   },
+   {
+    "name": "Sb1",
+    "type": "{a: Sb2, b: Sb2}"
+   },
+   {
+    "name": "Sb2",
+    "type": "{a: Sb3, b: Sb3}"
+   },
+   {
+    "name": "Sb3",
+    "type": "{a: Sb4, b: Sb4}"
+   },
+   {
+    "name": "Sb4",
+    "type": "{a: Sb5, b: Sb5}"
+   },
+   {
+    "name": "Sb5",
+    "type": "{a: Sb6, b: Sb6}"
+   },
+   {
+    "name": "Sb6",
+    "type": "{a: Sb7, b: Sb7}"
+   },
+   {
+    "name": "Sb7",
+    "type": "{a: Sb8, b: Sb8}"
+   },
+   {
+    "name": "Sb8",
+    "type": "{a: Sb9, b: Sb9}"
+   },
+   {
+    "name": "Sb9",
+    "type": "{a: Sb10, b: Sb10}"
+   },
+   {
+    "name": "Sb10",
+    "type": "{a: Sb1, b: Sb1}"
+   },
+   {
+    "name": "Tb1",
+    "type": "{a: Tb2, b: Tb2}"
+   },
+   {
+    "name": "Tb2",
+    "type": "{a: Tb3, b: Tb3}"
+   },
+   {
+    "name": "Tb3",
+    "type": "{a: Tb4, b: Tb4}"
+   },
+   {
+    "name": "Tb4",
+    "type": "{a: Tb5, b: Tb5}"
+   },
+   {
+    "name": "Tb5",
+    "type": "{a: Tb6, b: Tb6}"
+   },
+   {
+    "name": "Tb6",
+    "type": "{a: Tb7, b: Tb7}"
+   },
+   {
+    "name": "Tb7",
+    "type": "{a: Tb8, b: Tb8}"
+   },
+   {
+    "name": "Tb8",
+    "type": "{a: Tb9, b: Tb9}"
+   },
+   {
+    "name": "Tb9",
+    "type": "{a: Tb10, b: Tb10}"
+   },
+   {
+    "name": "Tb10",
+    "type": "{a: Tb1, b: Tb1}"
+   },
+   {
+    "name": "Pa",
+    "type": "{p: Pa}"
+   },
+   {
+    "name": "Qa",
+    "type": "{p: Qa}"
+   },
+   {
+    "name": "Aa",
+    "type": "{tag: \"a\", self?: Aa, w: Sa1, x: Sb1}"
+   },
+   {
+    "name": "Bb",
+    "type": "{tag: \"b\", self?: Bb, w: Ta1, x: Tb1}"
+   }
+  ],
+  "env": "{v: Aa | Bb}",
+  "source": "v.tag",
+  "expect": {
+   "type": "\"a\" | \"b\""
+  }
+ },
+ {
+  "name": "bad-type: the flat of a written union of two recursive records enters 4,097 pairs",
+  "types": [
+   {
+    "name": "Sa1",
+    "type": "{a: Sa2, b: Sa2}"
+   },
+   {
+    "name": "Sa2",
+    "type": "{a: Sa3, b: Sa3}"
+   },
+   {
+    "name": "Sa3",
+    "type": "{a: Sa4, b: Sa4}"
+   },
+   {
+    "name": "Sa4",
+    "type": "{a: Sa5, b: Sa5}"
+   },
+   {
+    "name": "Sa5",
+    "type": "{a: Sa6, b: Sa6}"
+   },
+   {
+    "name": "Sa6",
+    "type": "{a: Sa7, b: Sa7}"
+   },
+   {
+    "name": "Sa7",
+    "type": "{a: Sa8, b: Sa8}"
+   },
+   {
+    "name": "Sa8",
+    "type": "{a: Sa9, b: Sa9}"
+   },
+   {
+    "name": "Sa9",
+    "type": "{a: Sa10, b: Sa10}"
+   },
+   {
+    "name": "Sa10",
+    "type": "{a: Sa1, b: Sa1}"
+   },
+   {
+    "name": "Ta1",
+    "type": "{a: Ta2, b: Ta2}"
+   },
+   {
+    "name": "Ta2",
+    "type": "{a: Ta3, b: Ta3}"
+   },
+   {
+    "name": "Ta3",
+    "type": "{a: Ta4, b: Ta4}"
+   },
+   {
+    "name": "Ta4",
+    "type": "{a: Ta5, b: Ta5}"
+   },
+   {
+    "name": "Ta5",
+    "type": "{a: Ta6, b: Ta6}"
+   },
+   {
+    "name": "Ta6",
+    "type": "{a: Ta7, b: Ta7}"
+   },
+   {
+    "name": "Ta7",
+    "type": "{a: Ta8, b: Ta8}"
+   },
+   {
+    "name": "Ta8",
+    "type": "{a: Ta9, b: Ta9}"
+   },
+   {
+    "name": "Ta9",
+    "type": "{a: Ta10, b: Ta10}"
+   },
+   {
+    "name": "Ta10",
+    "type": "{a: Ta1, b: Ta1}"
+   },
+   {
+    "name": "Sb1",
+    "type": "{a: Sb2, b: Sb2}"
+   },
+   {
+    "name": "Sb2",
+    "type": "{a: Sb3, b: Sb3}"
+   },
+   {
+    "name": "Sb3",
+    "type": "{a: Sb4, b: Sb4}"
+   },
+   {
+    "name": "Sb4",
+    "type": "{a: Sb5, b: Sb5}"
+   },
+   {
+    "name": "Sb5",
+    "type": "{a: Sb6, b: Sb6}"
+   },
+   {
+    "name": "Sb6",
+    "type": "{a: Sb7, b: Sb7}"
+   },
+   {
+    "name": "Sb7",
+    "type": "{a: Sb8, b: Sb8}"
+   },
+   {
+    "name": "Sb8",
+    "type": "{a: Sb9, b: Sb9}"
+   },
+   {
+    "name": "Sb9",
+    "type": "{a: Sb10, b: Sb10}"
+   },
+   {
+    "name": "Sb10",
+    "type": "{a: Sb1, b: Sb1}"
+   },
+   {
+    "name": "Tb1",
+    "type": "{a: Tb2, b: Tb2}"
+   },
+   {
+    "name": "Tb2",
+    "type": "{a: Tb3, b: Tb3}"
+   },
+   {
+    "name": "Tb3",
+    "type": "{a: Tb4, b: Tb4}"
+   },
+   {
+    "name": "Tb4",
+    "type": "{a: Tb5, b: Tb5}"
+   },
+   {
+    "name": "Tb5",
+    "type": "{a: Tb6, b: Tb6}"
+   },
+   {
+    "name": "Tb6",
+    "type": "{a: Tb7, b: Tb7}"
+   },
+   {
+    "name": "Tb7",
+    "type": "{a: Tb8, b: Tb8}"
+   },
+   {
+    "name": "Tb8",
+    "type": "{a: Tb9, b: Tb9}"
+   },
+   {
+    "name": "Tb9",
+    "type": "{a: Tb10, b: Tb10}"
+   },
+   {
+    "name": "Tb10",
+    "type": "{a: Tb1, b: Tb1}"
+   },
+   {
+    "name": "Pa",
+    "type": "{p: Pa}"
+   },
+   {
+    "name": "Qa",
+    "type": "{p: Qa}"
+   },
+   {
+    "name": "Aa",
+    "type": "{tag: \"a\", self?: Aa, w: Sa1, x: Sb1, y0: Pa}"
+   },
+   {
+    "name": "Bb",
+    "type": "{tag: \"b\", self?: Bb, w: Ta1, x: Tb1, y0: Qa}"
+   }
+  ],
+  "env": "{v: Aa | Bb}",
+  "source": "1",
+  "expect": {
+   "phase": "declare",
+   "diagnostics": [
+    {
+     "code": "bad-type"
+    }
+   ]
+  }
+ },
+ {
+  "name": "bad-type: a schema's own union whose field is a reference in one variant and a record in another",
+  "schemas": {
+   "v": {
+    "schema": {
+     "oneOf": [
+      {
+       "type": "object",
+       "properties": {
+        "k": {
+         "const": "a"
+        },
+        "x": {
+         "$ref": "#/$defs/node"
+        }
+       },
+       "required": [
+        "k",
+        "x"
+       ],
+       "additionalProperties": false
+      },
+      {
+       "type": "object",
+       "properties": {
+        "k": {
+         "const": "b"
+        },
+        "x": {
+         "type": "object",
+         "properties": {
+          "y": {
+           "type": "integer"
+          }
+         },
+         "required": [
+          "y"
+         ],
+         "additionalProperties": false
+        }
+       },
+       "required": [
+        "k",
+        "x"
+       ],
+       "additionalProperties": false
+      }
+     ],
+     "$defs": {
+      "node": {
+       "type": "object",
+       "properties": {
+        "kids": {
+         "type": "array",
+         "items": {
+          "$ref": "#/$defs/node"
+         }
+        }
+       },
+       "required": [
+        "kids"
+       ],
+       "additionalProperties": false
+      }
+     }
+    }
+   }
+  },
+  "source": "1",
+  "expect": {
+   "phase": "declare",
+   "diagnostics": [
+    {
+     "code": "bad-type"
+    }
+   ]
+  }
+ },
+ {
+  "name": "a schema's own union whose field is a reference in one variant and an int in another",
+  "schemas": {
+   "v": {
+    "schema": {
+     "oneOf": [
+      {
+       "type": "object",
+       "properties": {
+        "k": {
+         "const": "a"
+        },
+        "x": {
+         "$ref": "#/$defs/node"
+        }
+       },
+       "required": [
+        "k",
+        "x"
+       ],
+       "additionalProperties": false
+      },
+      {
+       "type": "object",
+       "properties": {
+        "k": {
+         "const": "b"
+        },
+        "x": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "k",
+        "x"
+       ],
+       "additionalProperties": false
+      }
+     ],
+     "$defs": {
+      "node": {
+       "type": "object",
+       "properties": {
+        "kids": {
+         "type": "array",
+         "items": {
+          "$ref": "#/$defs/node"
+         }
+        }
+       },
+       "required": [
+        "kids"
+       ],
+       "additionalProperties": false
+      }
+     }
+    }
+   }
+  },
+  "source": "v.x",
+  "expect": {
+   "type": "int | Node",
+   "sites": []
+  }
  }
 ]

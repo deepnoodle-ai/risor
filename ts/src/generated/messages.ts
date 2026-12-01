@@ -1190,6 +1190,7 @@ export const CATALOG: CatalogEntry[] = [
     "templates": {
       "nesting": "checking this use of {name} passes 100 levels of expanded nesting",
       "bodies": "the program checks more than 1000 lambda bodies",
+      "text": "the program checks more than 4194304 code points of lambda text",
       "depth": "the type here is more than 64 levels deep",
       "size": "the type here has more than 100000 parts",
       "pairs": "comparing the types here takes more than 4096 pairs of types"
@@ -1334,7 +1335,9 @@ export const CATALOG: CatalogEntry[] = [
     },
     "templates": {
       "direct": "{name} refers to itself outside any list, map or record",
-      "union": "{name} shares a kind with another type of its union; give the union a type line of its own"
+      "union": "{name} shares a kind with another type of its union; give the union a type line of its own",
+      "field": "{name} shares a kind with another type of the same field in another variant; give the field one type in every variant, or another key in one of them",
+      "any": "{name} refers to itself, but its type is any; remove any from it, or write any alone"
     }
   },
   {

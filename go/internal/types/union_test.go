@@ -49,8 +49,9 @@ func TestUnionOps(t *testing.T) {
 	ok, _ := Fits(RecType(shape.rec), shape)
 	assert.False(t, ok)
 	// Hit, All and without.
-	assert.Equal(t, Hit(shape, "kind", []string{"circle"}).String(), `{kind: "circle", r: float}`)
-	assert.Equal(t, WithoutType(shape, All(shape, "kind", []string{"circle"})).String(), `{h: float, kind: "rect", w: float}`)
+	hit, all := HitAll(shape, "kind", []string{"circle"})
+	assert.Equal(t, hit.String(), `{kind: "circle", r: float}`)
+	assert.Equal(t, WithoutType(shape, all).String(), `{h: float, kind: "rect", w: float}`)
 	assert.True(t, Disjoint(shape, parse(t, `{kind: "tri", ...}`)))
 	// A sub-union finds its own tag.
 	three := parse(t, `{a: "x", k: "1"} | {a: "x", k: "2"} | {a: "y", k: "3"}`)
