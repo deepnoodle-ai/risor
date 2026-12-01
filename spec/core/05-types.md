@@ -1762,9 +1762,10 @@ of 20.
 | `a ?? b`, `a && b`, `a \|\| b` (8.2) | The node's type | The `Binary` |
 | A call of a library entry or a host function or method (13.5) | Each solution of a type variable, as step 2, step 3 or the seed rule makes it; then the result type | The `Call` or the `MethodCall`. The test of a solution is made when the solution is made; when it fails, the call is not checked further and has type `never` |
 | A name bound by a pattern with a default (12.4) | Join(nonnull(T), D) | The value bound (12.3): the `const` value expression, or the parameter's pattern |
+| A read `r[e]` of a record by a key that is not a literal (9.2) | V, the Join of every field type and the rest | The `Index`. Its other diagnostics, such as `maybe-absent`, are reported as they were |
 
-No other construct makes a type larger than its parts: a read gives a part of
-its receiver's type; a narrowed type (10.4) and the `...rest` of a pattern
+No other construct makes a type larger than its parts: any other read gives a
+part of its receiver's type; a narrowed type (10.4) and the `...rest` of a pattern
 (12.2) are no larger than the type before; the other operators give `bool`, a
 number type or `string`; a `Block` and a call of a const-bound lambda have the
 type of an expression that was tested where it stands; a name bound by `const`
