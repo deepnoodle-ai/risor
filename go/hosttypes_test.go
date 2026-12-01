@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/big"
+	"regexp"
 	"testing"
 	"time"
 
@@ -500,4 +502,89 @@ func TestUnexportedEmbeddedPointer(t *testing.T) {
 	out, err := p.Run(context.Background(), risor.Map{"v": viaUnexportedPointer{inner: &inner{X: 1}, Y: 2}})
 	assert.NoError(t, err)
 	assert.Equal(t, fmt.Sprint(out), "[1 2]")
+}
+
+// tSession is opaque through its pointer, as a Go type with state usually
+// is.
+type tSession struct{ user string }
+
+func (*tSession) OpaqueType() string { return "Session" }
+func (s *tSession) UserName() string { return s.user }
+
+type nilCfg struct {
+	Name    string         `json:"name"`
+	Pattern *regexp.Regexp `json:"pattern"`
+	Limit   *big.Int       `json:"limit"`
+	Sess    *tSession      `json:"sess"`
+}
+
+// Every pointer type is T | null, and a nil pointer is null, whatever the
+// pointer type implements (F1 6.2).
+func TestNilPointers(t *testing.T) {
+	assert.Equal(t, typeOf[*regexp.Regexp](t), "string | null")
+	assert.Equal(t, typeOf[*big.Int](t), "string | null")
+	assert.Equal(t, typeOf[*tSession](t), "Session | null")
+	assert.Equal(t, typeOf[nilCfg](t), "{limit: string | null, name: string, pattern: string | null, sess: Session | null}")
+
+	ty, err := risor.TypeOf[nilCfg]()
+	assert.NoError(t, err)
+	env, err := risor.NewEnv(risor.Methods[*tSession]("Session"), risor.VarType("cfg", ty),
+		risor.Var("s", "Session"))
+	assert.NoError(t, err)
+	run := func(src string, vars risor.Map) (any, error) {
+		t.Helper()
+		x, err := risor.Parse(src)
+		assert.NoError(t, err)
+		p, err := env.Compile(x)
+		assert.NoError(t, err, src)
+		return p.Run(context.Background(), vars)
+	}
+	// The zero value conforms to its own type, and its nil pointers are null.
+	assert.Equal(t, len(risor.ConformAll(nilCfg{}, ty, 5)), 0)
+	src := `[len(cfg.pattern ?? "") + len(cfg.limit ?? ""), cfg.sess != null, cfg.sess?.userName() ?? "nobody"]`
+	v, err := run(src, risor.Map{"cfg": nilCfg{}})
+	assert.NoError(t, err)
+	assert.Equal(t, v, any([]any{0.0, false, "nobody"}))
+	full := nilCfg{Pattern: regexp.MustCompile("a+"), Limit: big.NewInt(12), Sess: &tSession{user: "alice"}}
+	v, err = run(src, risor.Map{"cfg": full})
+	assert.NoError(t, err)
+	assert.Equal(t, v, any([]any{4.0, true, "alice"}))
+	// Declared by text, a nil breaks the declaration: the run fails before
+	// a method is called with a nil receiver.
+	_, err = run(`s.userName()`, risor.Map{"s": (*tSession)(nil)})
+	var e *risor.Error
+	assert.True(t, errors.As(err, &e))
+	assert.Equal(t, e.Diagnostics[0].Class, "environment")
+	// Null decodes to a nil pointer.
+	dst := nilCfg{Sess: &tSession{}, Limit: big.NewInt(1)}
+	assert.NoError(t, risor.Decode(map[string]any{"name": "n", "pattern": nil, "limit": nil, "sess": nil}, &dst))
+	assert.True(t, dst.Sess == nil && dst.Limit == nil && dst.Pattern == nil)
+}
+
+type nilWhen struct {
+	When any `json:"when,omitzero"`
+}
+
+// omitzero tests the value an interface field holds: a nil pointer is zero,
+// and its type's IsZero is not called.
+func TestOmitZeroNilInInterface(t *testing.T) {
+	ty, err := risor.TypeOf[nilWhen]()
+	assert.NoError(t, err)
+	v := nilWhen{When: (*time.Time)(nil)}
+	assert.Equal(t, len(risor.ConformAll(v, ty, 5)), 0)
+	text, err := risor.JSONText(v)
+	assert.NoError(t, err)
+	assert.Equal(t, text, "{}")
+	env, err := risor.NewEnv(risor.VarType("r", ty))
+	assert.NoError(t, err)
+	x, _ := risor.Parse(`[len(r), r?.when ?? "none"]`)
+	p, err := env.Compile(x)
+	assert.NoError(t, err)
+	out, err := p.Run(context.Background(), risor.Map{"r": v})
+	assert.NoError(t, err)
+	assert.Equal(t, out, any([]any{0.0, "none"}))
+	when := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	text, err = risor.JSONText(nilWhen{When: &when})
+	assert.NoError(t, err)
+	assert.Equal(t, text, `{"when":"2026-01-02T03:04:05Z"}`)
 }

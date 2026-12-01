@@ -95,7 +95,8 @@ func binFnFor(op string) binFn {
 				if sb, ok := b.(string); ok {
 					var sz int64
 					if len(sa)+len(sb) >= 64 {
-						sz = (value.Weight(sa) + value.Weight(sb)) / 64
+						c := r.weightCap()
+						sz = (r.weightTo(sa, c) + r.weightTo(sb, c)) / 64
 					}
 					r.step(1 + sz)
 					r.unit(1 + sz)
@@ -324,7 +325,7 @@ func plusChain(base code, steps []binStep) code {
 			y := st.y(r)
 			if np > 0 {
 				if ys, ok := y.(string); ok && np < len(parts) {
-					wy := value.Weight(ys)
+					wy := r.weightTo(ys, r.weightCap())
 					sz := (w + wy) / 64
 					r.step(1 + sz)
 					r.unit(1 + sz)
@@ -335,7 +336,8 @@ func plusChain(base code, steps []binStep) code {
 				flush()
 			} else if vs, ok := v.(string); ok {
 				if ys, ok := y.(string); ok {
-					wv, wy := value.Weight(vs), value.Weight(ys)
+					c := r.weightCap()
+					wv, wy := r.weightTo(vs, c), r.weightTo(ys, c)
 					sz := (wv + wy) / 64
 					r.step(1 + sz)
 					r.unit(1 + sz)
@@ -446,7 +448,8 @@ func (r *run) binop(op string, a, b any, sp syntax.Span) any {
 		sa, aStr := a.(string)
 		sb, bStr := b.(string)
 		if aStr && bStr {
-			sz := (value.Weight(sa) + value.Weight(sb)) / 64
+			c := r.weightCap()
+			sz := (r.weightTo(sa, c) + r.weightTo(sb, c)) / 64
 			r.step(1 + sz)
 			r.unit(1 + sz)
 			return sa + sb
@@ -910,6 +913,10 @@ type renderer struct {
 	keepTo int
 	w      int64
 	n      int
+	// wcap is the run's weight cap when the walk began to measure: past it
+	// the walk measures no more text, since the charge of the text fails
+	// (weight.go), and text is then never called.
+	wcap int64
 }
 
 // renderKeep is the length in bytes up to which the walk keeps its text.
@@ -929,20 +936,25 @@ func (b *renderer) stop() bool {
 	if b.keepTo >= 0 {
 		b.keepTo, b.w, b.n = -1, value.Weight(b.b.String()), b.b.Len()
 		b.b = strings.Builder{}
+		b.wcap = b.r.weightCap()
 	}
 	return false
 }
 
-// measure counts s, or its JSON form when quoted, as text not kept.
+// measure counts s, or its JSON form when quoted, as text not kept. A
+// string met many times is weighed once in the run (weight.go).
 //
 //go:noinline
 func (b *renderer) measure(s string, quoted bool) {
-	x := 0
-	if quoted {
-		x = 2 + value.EscapeExtra(s) // the quotes and escapes are ASCII
+	if b.w > b.wcap {
+		return
 	}
-	b.w += value.Weight(s) + int64(x)
-	b.n += len(s) + x
+	var x int64
+	if quoted {
+		x = 2 + b.r.escapeExtra(s) // the quotes and escapes are ASCII
+	}
+	b.w += b.r.weightTo(s, b.wcap-b.w) + x
+	b.n += len(s) + int(x)
 }
 
 func (b *renderer) write(s string) {

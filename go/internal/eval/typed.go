@@ -2,7 +2,7 @@ package eval
 
 import (
 	"reflect"
-	"unicode/utf8"
+	"unsafe"
 
 	"github.com/deepnoodle-ai/risor/go/v3/internal/messages"
 	"github.com/deepnoodle-ai/risor/go/v3/internal/static"
@@ -156,7 +156,10 @@ func (r *run) typedLeaf(p *typedPlan, fv reflect.Value) any {
 	case reflect.Uint8, reflect.Uint16, reflect.Uint32:
 		return value.Num(float64(fv.Uint()))
 	case reflect.Float64:
-		if f := fv.Float(); f != 0 {
+		// Only a finite number other than zero is taken here: f-f is 0 for
+		// every finite number and NaN for a NaN or an infinity, which
+		// r.read refuses (03-host.md 3.4.4). Zero goes there too, for -0.
+		if f := fv.Float(); f != 0 && f-f == 0 {
 			return value.Num(f)
 		}
 	}
@@ -519,7 +522,9 @@ func (c *compiler) typedStrEq(x syntax.Node, lit string, neg bool, general code)
 	}
 	eq := func(r *run, fv reflect.Value) (any, bool) {
 		s := fv.String()
-		if !validText(s) {
+		// The run's kept read: a long string is validated once in a run, not
+		// at each comparison. Text that is not valid takes the general path.
+		if y := r.readString(s); len(y) != len(s) || unsafe.StringData(y) != unsafe.StringData(s) {
 			return nil, false
 		}
 		r.step(p.total)
@@ -555,14 +560,4 @@ func (c *compiler) typedStrEq(x syntax.Node, lit string, neg bool, general code)
 		}
 		return general(r)
 	}
-}
-
-// validText reports whether a string is read as itself: valid UTF-8.
-func validText(s string) bool {
-	for i := 0; i < len(s); i++ {
-		if s[i] >= 0x80 {
-			return utf8.ValidString(s)
-		}
-	}
-	return true
 }

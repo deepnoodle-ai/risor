@@ -240,10 +240,13 @@ func isEmptyValue(v reflect.Value) bool {
 }
 
 // isZeroValue is what encoding/json leaves out under omitzero: an IsZero
-// method's answer, else the zero value.
+// method's answer, else the zero value. A nil pointer is zero and its
+// method is not called. The test is on the value the field holds: for a
+// field of an interface type, the pointer the interface holds, which may be
+// nil when the interface is not.
 func isZeroValue(v reflect.Value) bool {
 	if z, ok := v.Interface().(interface{ IsZero() bool }); ok {
-		if v.Kind() == reflect.Pointer && v.IsNil() {
+		if d := reflect.ValueOf(z); d.Kind() == reflect.Pointer && d.IsNil() {
 			return true
 		}
 		return z.IsZero()

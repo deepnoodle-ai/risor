@@ -185,7 +185,7 @@ func TestFuncSignatures(t *testing.T) {
 		{risor.Func("f", func(o order) *order { return &o }), "(a1: {id: string, note?: string, total: float}) => {id: string, note?: string, total: float} | null", true},
 		{risor.Func("f", func(n int8, u uint16) float32 { return 0 }), "(a1: int, a2: int) => float", true},
 		{risor.Func("f", func(t time.Time) time.Duration { return 0 }), "(a1: string) => int", true},
-		{risor.Func("f", func(s string) *label { return &label{text: s} }), "(a1: string) => Label", true},
+		{risor.Func("f", func(s string) *label { return &label{text: s} }), "(a1: string) => Label | null", true},
 		{risor.Func("f", func(m purse, n *purse) purse { return m }), "(a1: Money, a2: Money | null) => Money", true},
 		{risor.Func("geo.dist", math.Hypot, risor.Params("dx", "dy")), "(dx: float, dy: float) => float", false},
 	} {
@@ -640,7 +640,7 @@ func TestMethods(t *testing.T) {
 		`l.words("i")`:                     `["h",""] {1 0}`,
 		`l.fail("nope")`:                   `function-error host: nope {1 0}`,
 		`l.grow(2)`:                        `4 {3 1}`,
-		`newLabel("x").userID()`:           `"u-x" {2 0}`,
+		`newLabel("x")?.userID()`:          `"u-x" {2 0}`,
 		`m.add(m).string()`:                `"$21.00" {2 0}`,
 		`m.split(2).map(x => x.cents())`:   `[525,525] {9 3}`,
 		`m.over(1000.5)`:                   `true {1 0}`,
@@ -678,10 +678,10 @@ func (fakeLabel) OpaqueType() string { return "Label" }
 func TestMethodsReceiver(t *testing.T) {
 	env := newEnv(t, risor.Methods[*label]("Label"), risor.Var("l", "Label"))
 	assert.Equal(t, bindOutcome(t, env, `l.text()`, risor.Map{"l": fakeLabel{}}, false),
-		"function-error environment: the receiver of method text: expected Label, found opaque {1 0}")
+		"function-error environment: the receiver of method text: expected Label | null, found opaque {1 0}")
 	env = newEnv(t, risor.ReflectiveMethods[*label]("Label"), risor.Var("l", "Label"))
 	assert.Equal(t, bindOutcome(t, env, `l.text()`, risor.Map{"l": fakeLabel{}}, false),
-		"function-error environment: the receiver of method text: expected Label, found opaque {1 0}")
+		"function-error environment: the receiver of method text: expected Label | null, found opaque {1 0}")
 }
 
 // pinger has a method that takes the run's context and no argument.
