@@ -5911,7 +5911,7 @@
    {"name": "Pa", "type": "{p: Pa}"},
    {"name": "Qa", "type": "{p: Qa}"}
   ],
-  "env": "{v: {tag: \"a\", sub: \"s\", x: S1, y: Pa, z: Pa} | {tag: \"b\", sub: \"t\"} | {tag: \"c\", sub: \"s\" | \"u\", x: T1, y: Qa, z: Qa}}",
+  "env": "{v: {tag: \"a\", sub: \"s\", x: S1, y: Pa, z: Pa} | {tag: \"b\", sub: \"t\", x: any} | {tag: \"c\", sub: \"s\" | \"u\", x: T1, y: Qa, z: Qa}}",
   "source": "match v.sub { \"s\" => false, _ => v.tag == \"a\" }",
   "expect": {
    "type": "bool",

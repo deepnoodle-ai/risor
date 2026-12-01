@@ -102,8 +102,9 @@ export type Expected = { kind: "none" } | { kind: "type"; type: Type } | { kind:
 const PATH_ID = "\u0004";
 /**
  * Facts are keys: a path (the presence fact {p}) or, with package F4, a fact
- * of `is` (f04 6.4): TYPE_FACT, `=` or `!`, the path, TYPE_SEP, and the type's
- * printed text, so that two facts about one type by structure are one key.
+ * of `is` (f04 6.4): TYPE_FACT, `=` or `!`, `1` or `0` for field-test origin
+ * (f05 5.2, 5.3, R435), the path, TYPE_SEP, and the type's printed text, so
+ * that two facts about one type by structure and origin are one key.
  */
 const TYPE_FACT = "\u0001";
 const TYPE_SEP = "\u0002";
@@ -119,7 +120,6 @@ interface Layer {
   byPath?: Map<string, string[]>;
   /** For applyTypeFacts: by path, a type before this layer's facts about the path and after them. */
   memo?: Map<string, WeakMap<object, Type>>;
-  memoEpoch?: number;
 }
 
 /**
@@ -893,18 +893,11 @@ class Checker {
   private readonly factTypes = new Map<string, { kind: "=" | "!"; path: string; type: Type; field: boolean }>();
   /** The printed text of a fact's type, as a number: two facts about one type by structure are one key. */
   private readonly printKeys = new PrintKeys();
-  /** Bumped when a fact becomes a fact of a test of a field: what applyTypeFacts kept is then stale. */
-  private factEpoch = 0;
 
   private typeFact(kind: "=" | "!", path: string, type: Type, field = false): string {
-    const key = `${TYPE_FACT}${kind}${path}${TYPE_SEP}${this.printKeys.of(type)}`;
-    const known = this.factTypes.get(key);
-    if (known === undefined) this.factTypes.set(key, { kind, path, type, field });
-    else if (field && !known.field) {
-      known.field = true;
-      this.factEpoch++;
-      this.stepMemo = new WeakMap();
-    }
+    // 05 10.4, f04 6.4 item 3, R435: two facts are the same only when they agree on field-test origin.
+    const key = `${TYPE_FACT}${kind}${field ? "1" : "0"}${path}${TYPE_SEP}${this.printKeys.of(type)}`;
+    if (!this.factTypes.has(key)) this.factTypes.set(key, { kind, path, type, field });
     return key;
   }
 
@@ -931,13 +924,16 @@ class Checker {
         const as = ca.get(tf.path)!;
         const other = cb.get(tf.path);
         if (as.length === 1 && other !== undefined && other.length === 1) {
-          // f05 5.4 item 1: Unite, not Join. f17 12.5 item 10: a Unite past the bound of pairs, in any of its
-          // computations, gives no conforms fact about the path, as when a side has none. f05 5.4 item 4: so
-          // does a Unite whose union has more than 256 variants. Only the union the Unite makes can be over:
-          // the variants it takes are those of A and B, and Join makes no union (f05 2.6 item 5).
+          // f05 5.4 item 1: Unite, not Join, provided both agree on field-test origin (R435).
+          // f17 12.5 item 10: a Unite past the bound of pairs, in any of its computations, gives no conforms
+          // fact about the path, as when a side has none. f05 5.4 item 4: so does a Unite whose union has
+          // more than 256 variants. Only the union the Unite makes can be over: the variants it takes are
+          // those of A and B, and Join makes no union (f05 2.6 item 5).
           const o = this.factTypes.get(other[0])!;
-          const u = pastBound<Type | null>(() => unite(tf.type, o.type), () => null);
-          if (u !== null && (isAny(u) || u.union === undefined || u.union.variants.length <= (this.env.counts?.variants ?? VARIANT_LIMIT))) out.push(this.typeFact("=", tf.path, u, tf.field || o.field));
+          if (tf.field === o.field) {
+            const u = pastBound<Type | null>(() => unite(tf.type, o.type), () => null);
+            if (u !== null && (isAny(u) || u.union === undefined || u.union.variants.length <= (this.env.counts?.variants ?? VARIANT_LIMIT))) out.push(this.typeFact("=", tf.path, u, tf.field));
+          }
         }
         continue;
       }
@@ -968,10 +964,6 @@ class Checker {
       }
       const ks = this.layerFacts(layer).get(path);
       if (ks === undefined) continue;
-      if (layer.memoEpoch !== this.factEpoch) {
-        layer.memo = undefined;
-        layer.memoEpoch = this.factEpoch;
-      }
       let m = layer.memo?.get(path);
       const hit = m?.get(t);
       if (hit !== undefined) {
@@ -1758,21 +1750,27 @@ class Checker {
         const m = pt as Alts;
         // f17 12.5 item 10: a rule of facts never ends the check. Past the bound of pairs, the arm's own fact is
         // not given, and neither is the fact of its strings for the later arms.
-        const yes = pastBound(() => {
-          const hit = hitVariants(m, fp.key, strs);
-          return allStrings && strs.size > 0 && hit.length > 0 ? this.typeFact("=", fp.p, variantsType(hit), true) : null;
-        }, () => null);
-        if (yes !== null) armFacts = this.withFacts(facts, [yes, fp.p]);
-        if (plain && strs.size > 0) {
-          const no = pastBound(() => {
+        const armNarrow = pastBound<{ yes: string | null; no: { key: string; left: Type } | null } | null>(() => {
+          let yes: string | null = null;
+          if (allStrings && strs.size > 0) {
+            const hit = hitVariants(m, fp.key, strs);
+            if (hit.length > 0) yes = this.typeFact("=", fp.p, variantsType(hit), true);
+          }
+          let no: { key: string; left: Type } | null = null;
+          if (plain && strs.size > 0) {
             const all = allVariants(m, fp.key, strs);
-            if (all.length === 0) return null;
-            const t = variantsType(all);
-            return { key: this.typeFact("!", fp.p, t, true), left: without(m, t, true) };
-          }, () => null);
-          if (no !== null) {
-            facts = this.withFacts(facts, [no.key]);
-            pt = no.left;
+            if (all.length > 0) {
+              const t = variantsType(all);
+              no = { key: this.typeFact("!", fp.p, t, true), left: without(m, t, true) };
+            }
+          }
+          return { yes, no };
+        }, () => null);
+        if (armNarrow !== null) {
+          if (armNarrow.yes !== null) armFacts = this.withFacts(facts, [armNarrow.yes, fp.p]);
+          if (armNarrow.no !== null) {
+            facts = this.withFacts(facts, [armNarrow.no.key]);
+            pt = armNarrow.no.left;
           }
         }
       }

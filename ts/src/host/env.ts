@@ -183,6 +183,36 @@ function hasFn(t: SigNode): boolean {
   return t.params.some((p) => p.type.t === "fn");
 }
 
+function hasVar(n: TypeNode): boolean {
+  switch (n.t) {
+    case "var": return true;
+    case "list": return hasVar(n.elem);
+    case "map": return hasVar(n.rest);
+    case "record": return n.fields.some((f) => hasVar(f.type)) || (typeof n.rest !== "string" && hasVar(n.rest));
+    case "union": return n.alts.some(hasVar);
+    default: return false;
+  }
+}
+
+/**
+ * 05 19.2, 19.5, R434: in a parameter type of a host function or opaque method
+ * signature, a `Type` union that contains a `Var` at any depth may have no
+ * alternative beside it other than the literal keyword `null`.
+ */
+function validParamVars(n: TypeNode): boolean {
+  switch (n.t) {
+    case "list": return validParamVars(n.elem);
+    case "map": return validParamVars(n.rest);
+    case "record": return n.fields.every((f) => validParamVars(f.type)) && (typeof n.rest === "string" || validParamVars(n.rest));
+    case "union": {
+      if (!n.alts.some(hasVar)) return true;
+      const nonNull = n.alts.filter((a) => !(a.t === "word" && a.word === "null"));
+      return nonNull.length === 1 && validParamVars(nonNull[0]);
+    }
+    default: return true;
+  }
+}
+
 /**
  * Build a child of the base environment from declarations. `library` is the
  * set of library function names the environment has.
@@ -499,6 +529,15 @@ export function declare(d: Declarations, library: ReadonlySet<string>): DeclareR
   for (const fn of [...env.functions.values(), ...env.methods.values()]) {
     // An inherited signature was read against its own names when the parent was built.
     if (fn.scope !== undefined) continue;
+    let bad = false;
+    for (const p of fn.sig.params) {
+      if (p.type.t !== "fn" && !validParamVars(p.type)) {
+        errs.push(diag("bad-signature", `the signature of ${fn.name}: a type variable in a parameter union may stand only beside null`));
+        bad = true;
+        break;
+      }
+    }
+    if (bad) continue;
     for (const n of nodesOf(fn.sig)) {
       try {
         typeOf(n, true);

@@ -492,6 +492,7 @@ func (w *walker) resolveTypeLines(lines []*syntax.TypeLine) {
 	}
 	info := types.AnalyzeList(uses)
 	b := types.NewListBuild(info, names)
+	b.Variants = env.VariantLimit()
 	b.BuildFn = func(i int) (*types.Type, bool) {
 		t, ds := types.FromPTypeList(lines[i].Type, env,
 			func(name string, guarded bool) (*types.Type, bool) {
@@ -531,11 +532,14 @@ func (w *walker) resolveTypeLines(lines []*syntax.TypeLine) {
 			}
 		}
 		if ok && !b.Comp(c) {
-			// A definition over the size limit once the references at its
-			// top were replaced (12.2 item 4, 12.6): check-limit on the
-			// line's type, as F4 6.1 reports one.
+			// A definition over the variants or size limit once the references
+			// at its top were replaced (12.2 item 4, 12.6, F5 2.6 item 4):
+			// check-limit on the line's type, as F4 6.1 reports one.
 			for _, i := range c {
-				if b.Over[i] {
+				if b.OverVariants[i] {
+					res[i].diags = append(res[i].diags, Diag{Code: "check-limit", Span: lines[i].Type.Span, Tmpl: "variants",
+						Params: []messages.Param{messages.Word("limit", strconv.Itoa(env.VariantLimit()))}})
+				} else if b.Over[i] {
 					res[i].diags = append(res[i].diags, Diag{Code: "check-limit", Span: lines[i].Type.Span, Tmpl: "size"})
 				}
 			}

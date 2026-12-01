@@ -320,9 +320,10 @@ func (f fact) plainType() bool {
 func nn(p path) fact { return fact{p: p} }
 
 // same reports whether two facts are one fact, for the ∩ of 10.5: about one
-// type by F17 12.5 item 10, which makes no computation of pairs.
+// type by F17 12.5 item 10, which makes no computation of pairs, and agreeing
+// on whether they came from a test of a field (F4 6.4 item 3, R435).
 func (a fact) same(m *types.Meter, b fact) bool {
-	return a.kind == b.kind && a.p.equal(b.p) && (a.kind == factNonnull || a.kind == factNull || m.OneFactType(a.typ(), b.typ()))
+	return a.kind == b.kind && a.p.equal(b.p) && (a.kind == factNonnull || a.kind == factNull || (a.field == b.field && m.OneFactType(a.typ(), b.typ())))
 }
 
 // lamInfo is where a const-bound lambda was written. once marks a lambda

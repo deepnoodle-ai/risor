@@ -472,15 +472,21 @@ func orFacts(m *types.Meter, a, b facts, variants int) facts {
 		if p.kind == factConforms {
 			if _, ok := one(a, p.p); ok {
 				if q, ok := one(b, p.p); ok {
+					if p.field != q.field {
+						// F4 6.4 item 4, F5 5.4 item 1 (R435): when one came
+						// from a field test and the other did not, there is no
+						// conforms fact about p.
+						continue
+					}
 					if p.plainType() && q.plainType() {
 						if n := p.bound() + q.bound(); n <= variants {
-							out = append(out, fact{p: p.p, kind: factConforms, unite: &lazyUnite{a: p, b: q, m: m, bound: n}, field: p.field || q.field})
+							out = append(out, fact{p: p.p, kind: factConforms, unite: &lazyUnite{a: p, b: q, m: m, bound: n}, field: p.field})
 							continue
 						}
 					}
 					var u *types.Type
 					if !types.Guard(func() { u = m.Unite(p.typ(), q.typ()) }) && !types.UnionOverLimit(u, variants) {
-						out = append(out, fact{p: p.p, kind: factConforms, t: u, field: p.field || q.field}) // F5 5.4
+						out = append(out, fact{p: p.p, kind: factConforms, t: u, field: p.field}) // F5 5.4
 					}
 					continue
 				}

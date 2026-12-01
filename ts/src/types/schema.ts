@@ -227,12 +227,14 @@ class Mapper {
 
   run(): Type {
     let t = this.map(this.root, ROOT, true, 0).type;
-    this.setDefinitions();
-    if (this.opts.has("closed")) {
+    // Close closable records (f01 4.1) and strip fills (f01 4.4 item 3, R433) before setDefinitions(),
+    // so unfoldMemo never caches an unclosed or fill-bearing definition.
+    if (this.opts.size > 0) {
       const memo = new Map<Type, Type>();
       t = close(t, memo);
-      for (const { ref } of this.recursive.values()) ref.def = close(ref.def!, memo);
+      for (const entry of this.recursive.values()) entry.type = close(entry.type!, memo);
     }
+    this.setDefinitions();
     if (typeDepth(t) > MAX_DEPTH) fail("the type is deeper than 64");
     if (variantsOver(t)) fail("a union of more than 256 variants");
     // f17 12.4 item 5: 12.2 item 9, a definition that is any (R413).

@@ -149,8 +149,15 @@ type ListBuild struct {
 	// Over marks a recursive item whose definition passed MaxSize once a
 	// reference at its top was replaced by its definition (12.2 item 4,
 	// 12.6): its text was within the limit, so BuildFn did not report it.
-	Over  []bool
-	state []uint8
+	Over []bool
+	// OverVariants marks a recursive item whose definition passed the
+	// variants limit (Variants, or MaxVariants when 0) once a reference at
+	// its top was replaced by its definition (F5 2.6 item 4).
+	OverVariants []bool
+	// Variants is the union variant limit for unfolded definitions; 0 uses
+	// MaxVariants.
+	Variants int
+	state    []uint8
 	// BuildFn builds item i's type, naming items through Look. It reports
 	// false when the text has a diagnostic.
 	BuildFn func(i int) (*Type, bool)
@@ -160,7 +167,7 @@ type ListBuild struct {
 func NewListBuild(info *ListInfo, names []string) *ListBuild {
 	n := len(names)
 	b := &ListBuild{Info: info, Names: names, Named: make([]*Named, n), Built: make([]*Type, n),
-		Failed: make([]bool, n), Over: make([]bool, n), state: make([]uint8, n)}
+		Failed: make([]bool, n), Over: make([]bool, n), OverVariants: make([]bool, n), state: make([]uint8, n)}
 	for i := range names {
 		if info.Recursive[i] {
 			b.Named[i] = NewNamed(names[i])
@@ -199,9 +206,18 @@ func (b *ListBuild) build(i int) {
 	}
 	if b.Info.Recursive[i] && t.HasRefs() {
 		// A definition holds no reference at its top (12.2 item 4). The
-		// definitions that replace them may make it larger; not deeper,
-		// since each was tested where it was declared.
+		// definitions that replace them may make it larger or give it a
+		// union past the variants limit (F5 2.6 item 4); not deeper, since
+		// each was tested where it was declared.
 		t = Unfold(t)
+		lim := b.Variants
+		if lim <= 0 {
+			lim = MaxVariants
+		}
+		if (*Meter)(nil).OverVariantsLimit(t, lim) {
+			b.Failed[i], b.OverVariants[i] = true, true
+			return
+		}
 		if Size(t) > MaxSize {
 			b.Failed[i], b.Over[i] = true, true
 			return

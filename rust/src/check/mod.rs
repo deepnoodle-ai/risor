@@ -4811,8 +4811,10 @@ fn or_true(ts: Vec<Vec<Path>>) -> Vec<Path> {
                 acc = match (side.get(&(&f.root, f.keys.as_slice())), acc) {
                     (Some(&(1, g)), acc) => match (&g.kind, acc) {
                         (FactKind::Is(t, _), _) if i == 0 => Some(t.clone()),
-                        // F5 5.4: Unite, not Join.
-                        (FactKind::Is(t, _), Some(a)) => unite(&a, t),
+                        // F4 6.4 item 4, F5 5.4 (R435): Unite, not Join; drop
+                        // facts that differ in whether they came from a test
+                        // of a field.
+                        (FactKind::Is(t, g_field), Some(a)) if *g_field == field => unite(&a, t),
                         _ => None,
                     },
                     _ => None,

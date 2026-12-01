@@ -715,3 +715,89 @@ fn a_reference_counts_its_name_in_the_size_of_a_type() {
         assert_eq!(size, 2 + crate::value::size(&n), "weight {w}");
     }
 }
+
+/// #7.3: `EnvBuilder::build` passes function and method signatures' types into
+/// `reach(...)`, so a child that redeclares a parent's recursive named type
+/// still clashes when an inherited function or method returns that type.
+#[test]
+fn child_redeclaring_recursive_type_reached_by_function_or_method_clashes() {
+    // Inherited function returns parent's recursive `Node`.
+    let parent = Env::builder()
+        .named_type("Node", "{val: int, next?: Node}")
+        .function("mk", "() => Node", |_, _| Ok(Data::Null))
+        .build()
+        .unwrap();
+    let e = parent
+        .with()
+        .named_type("Node", "{val: string}")
+        .build()
+        .err()
+        .expect("redeclaring Node while mk returns parent's Node must fail");
+    assert_eq!(e.diagnostics[0].code, "name-clash");
+
+    // Inherited opaque method returns parent's recursive `Node`.
+    let parent = Env::builder()
+        .named_type("Node", "{val: int, next?: Node}")
+        .opaque("Box")
+        .method("Box", "mk", "() => Node", |_, _| Ok(Data::Null))
+        .build()
+        .unwrap();
+    let e = parent
+        .with()
+        .named_type("Node", "{val: string}")
+        .build()
+        .err()
+        .expect("redeclaring Node while Box.mk returns parent's Node must fail");
+    assert_eq!(e.diagnostics[0].code, "name-clash");
+}
+
+/// #7.3: `Env::description` passes function and method signatures' types into
+/// `reach(...)`, so a recursive schema `$defs.Sub` still reached by an
+/// inherited function or method stays in `description().types` after the child
+/// redeclares the outer alias, and `Env::from_description` succeeds.
+#[test]
+fn description_includes_recursive_schema_type_reached_only_by_function_or_method() {
+    let schema = r##"{
+        "type": "object",
+        "properties": {"sub": {"$ref": "#/$defs/Sub"}},
+        "required": ["sub"],
+        "additionalProperties": false,
+        "$defs": {
+            "Sub": {
+                "type": "object",
+                "properties": {"next": {"$ref": "#/$defs/Sub"}},
+                "additionalProperties": false
+            }
+        }
+    }"##;
+    // Inherited function returning Outer (which references $defs.Sub).
+    let parent = Env::builder()
+        .named_type_schema("Outer", schema, crate::SchemaOptions::default())
+        .function("mk", "() => Outer", |_, _| Ok(Data::Null))
+        .build()
+        .unwrap();
+    let child = parent.with().named_type("Outer", "int").build().unwrap();
+    let desc = child.description_text();
+    assert!(
+        desc.contains(r#""Sub":"#),
+        "description should include Sub: {desc}"
+    );
+    let round = Env::from_description(&desc).expect("from_description should succeed");
+    assert_eq!(round.description_text(), desc);
+
+    // Inherited opaque method returning Outer (which references $defs.Sub).
+    let parent = Env::builder()
+        .named_type_schema("Outer", schema, crate::SchemaOptions::default())
+        .opaque("Box")
+        .method("Box", "mk", "() => Outer", |_, _| Ok(Data::Null))
+        .build()
+        .unwrap();
+    let child = parent.with().named_type("Outer", "int").build().unwrap();
+    let desc = child.description_text();
+    assert!(
+        desc.contains(r#""Sub":"#),
+        "description should include Sub for method: {desc}"
+    );
+    let round = Env::from_description(&desc).expect("from_description should succeed for method");
+    assert_eq!(round.description_text(), desc);
+}

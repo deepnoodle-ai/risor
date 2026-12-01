@@ -29,6 +29,8 @@ struct Entry {
     size: u64,
     depth: usize,
     plain: bool,
+    /// Whether any schema fill stands anywhere in the field's type.
+    has_fills: bool,
     /// Required, or with a description: a Join with a record that lacks
     /// the key changes the field.
     strict: bool,
@@ -46,6 +48,7 @@ impl Entry {
             size,
             depth: field.ty.depth(),
             plain: field.ty.plain(),
+            has_fills: field.ty.has_fills(),
             strict: !field.optional || field.doc.0.is_some(),
             loose: field.ty.any && field.doc.0.is_none(),
             key,
@@ -66,6 +69,8 @@ struct Node {
     depth: usize,
     /// Whether every entry's type is plain.
     plain: bool,
+    /// Whether any entry's type carries a schema fill.
+    has_fills: bool,
     /// The number of strict entries.
     strict: usize,
     /// Whether every entry is loose.
@@ -87,6 +92,8 @@ fn node(entry: Arc<Entry>, left: Fields, right: Fields) -> Fields {
         .max(l.map_or(0, |n| n.depth))
         .max(r.map_or(0, |n| n.depth));
     let plain = entry.plain && l.is_none_or(|n| n.plain) && r.is_none_or(|n| n.plain);
+    let has_fills =
+        entry.has_fills || l.is_some_and(|n| n.has_fills) || r.is_some_and(|n| n.has_fills);
     let strict = entry.strict as usize + l.map_or(0, |n| n.strict) + r.map_or(0, |n| n.strict);
     let loose = entry.loose && l.is_none_or(|n| n.loose) && r.is_none_or(|n| n.loose);
     Fields(Some(Arc::new(Node {
@@ -98,6 +105,7 @@ fn node(entry: Arc<Entry>, left: Fields, right: Fields) -> Fields {
         size,
         depth,
         plain,
+        has_fills,
         strict,
         loose,
     })))
@@ -253,6 +261,11 @@ impl Fields {
     /// Whether no reference stands in any field's type.
     pub fn plain(&self) -> bool {
         self.0.as_ref().is_none_or(|n| n.plain)
+    }
+
+    /// Whether any schema fill stands in any field's type.
+    pub fn has_fills(&self) -> bool {
+        self.0.as_ref().is_some_and(|n| n.has_fills)
     }
 
     /// The number of fields that are required or carry a description.

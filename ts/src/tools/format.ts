@@ -56,7 +56,7 @@ export function formatTemplate(text: string, limit: number = SOURCE_LIMIT): Form
     const toks = lexPart(src, seg.span.start + 3, seg.span.start).filter((x) => x.kind !== "interpEnd" && x.kind !== "eof");
     const closeStart = raw.endsWith("}}") ? seg.span.end - 2 : seg.span.end - 1;
     const f = new Formatter(src, toks, seg.span.start + 3, closeStart, plain);
-    const body = layout(f.build((b) => b.expr(seg.expr)), Infinity);
+    const body = layout(f.build((b) => [b.expr(seg.expr), b.endMark()]), Infinity);
     // `trim` takes off what `\s` matches: white space and line ends.
     const trimmed = body.trim();
     if (!trimmed.includes("\n") && !f.hasLineComment) out += "${{ " + trimmed + " }}";
@@ -1031,7 +1031,10 @@ class Formatter {
         continue;
       }
       if (x.kind === "As") {
-        x = x.x;
+        const left = x.x;
+        if (this.level(left) < 6 || (left.kind === "Binary" && left.op === "??") || (left.kind === "Unary" && left.op === "!")) return false;
+        prev = x;
+        x = left;
         continue;
       }
       if (x.kind === "Member" || x.kind === "Index" || x.kind === "MethodCall") {
