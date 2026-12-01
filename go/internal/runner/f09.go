@@ -680,7 +680,9 @@ func LoadProgram(text []byte, path string, o casefile.Options) (*casefile.File, 
 	if err != nil {
 		return nil, invalid(err)
 	}
-	env, err := risor.NewEnv()
+	// The check deadline is off, as in each environment a runner builds
+	// (05-types.md 20.8 item 5).
+	env, err := risor.NewEnv(risor.Limits{CheckDeadline: risor.NoLimit})
 	if err != nil {
 		return nil, invalid(err)
 	}

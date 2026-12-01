@@ -1818,15 +1818,18 @@ deadline for that (`02-evaluation.md` 8.3). A check has one too.
    reports either.
 5. **Not deterministic.** The same program can pass on one machine and fail
    on another (`03-host.md` 3.6.2). A case cannot give a check deadline: a
-   runner of the cases of `03-host.md` 3.10 turns it off in every
-   environment it builds, so that the result of a case does not depend on
-   the machine. Each binding tests the deadline with tests of its own. A
-   check deadline of zero fails every check at its first test.
+   runner of the cases of `03-host.md` 3.10, the test runner of F9 among
+   them, turns it off in every environment it builds, so that the result of
+   a case does not depend on the machine. Each binding tests the deadline
+   with tests of its own. A check deadline of zero fails every check at its
+   first test.
 6. **What it covers.** Check and compile, and every call that checks a
-   program: the load of F10, a template of F2, the test runner. Completion
-   and hover never fail: past the deadline they give their empty result. A
-   binding may give them a signal too. Parse, the static rules alone (22) and the formatter do
-   work in proportion to the source, and take no deadline.
+   program: the load of F10, a template of F2. The test runner of F9 is a
+   runner of cases, so its checks take no deadline (item 5). Completion and
+   hover never fail: past the deadline they give their empty result. A
+   binding may give them a signal too. Parse, the static rules alone (22)
+   and the formatter do work in proportion to the source, and take no
+   deadline.
 7. **Why one second.** A program of this language is an expression over
    host data, and its check takes milliseconds. A check that takes a
    second is a shape that no limit here names, and the host is better

@@ -20,7 +20,8 @@ const CHAIN = 256;
 /** The repeats that give a form at least this many links, or the most its chains allow. */
 const repeats = (f: FlatForm, links: number) => Math.min(Math.ceil(links / (f.per ?? 1)), f.max ?? Infinity);
 
-const envOf = (f: FlatForm) => createEnv({ varRecord: f.env, limits: { steps: null, allocation: null } });
+// The check deadline is off: these programs are at the limits on purpose, and a slow machine must not stop their check (05 20.8).
+const envOf = (f: FlatForm) => createEnv({ varRecord: f.env, limits: { steps: null, allocation: null, checkDeadlineMs: null } });
 
 /** The position after the last code point of a text. */
 function end(text: string): { line: number; column: number } {
@@ -186,7 +187,7 @@ function diagnostics(): void {
   const n = CHAIN;
   const m: Record<string, unknown> = {};
   m.a = m;
-  const env = createEnv({ varRecord: "{y: string, m: any, c: bool}", limits: { steps: null, allocation: null } });
+  const env = createEnv({ varRecord: "{y: string, m: any, c: bool}", limits: { steps: null, allocation: null, checkDeadlineMs: null } });
   // The phase, the code, the program, and the columns of the diagnostic's span in a program of l code points.
   const failing: [string, string, string, (l: number) => [number, number]][] = [
     // The end of the text.

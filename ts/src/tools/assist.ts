@@ -7,7 +7,7 @@
 import type * as A from "../syntax/ast.ts";
 import type { Env, Expected } from "../host/api.ts";
 import { envAssistCheck, envCheckDeadlineMs, envDocOf, envExpectedType, envOf, printSignature } from "../host/api.ts";
-import { CheckStop, tickNode, withCheckBudget } from "../types/budget.ts";
+import { CheckStop, tickNow, withCheckBudget } from "../types/budget.ts";
 import { ChainError } from "../syntax/chains.ts";
 import { ParseError } from "../syntax/diagnostic.ts";
 import { lexCut } from "../syntax/lexer.ts";
@@ -123,7 +123,7 @@ function repair(tokens: Token[], src: Source): A.Program | null | typeof CHAIN {
   let next = FAR - 100000;
   for (let step = 0; step < 400; step++) {
     // Each attempt parses the whole text again: past the deadline, no more (05 20.8 item 6).
-    tickNode();
+    tickNow();
     let err: ParseError;
     try {
       return parseTokens(tokens, src);
@@ -161,7 +161,7 @@ function repair(tokens: Token[], src: Source): A.Program | null | typeof CHAIN {
       const pos = next++;
       const tok: Token = { kind, start: pos, end: pos, text, gap: true, cut: true };
       list.splice(idx, 0, tok);
-      tickNode();
+      tickNow();
       try {
         parseTokens(tokens, src);
         accepted = true;
@@ -456,9 +456,9 @@ function bounded<T>(env: Env, empty: T, f: () => T): T {
     // Tested when it starts and before it gives its result: a path that checks nothing, as the names of
     // the library after a failed repair, still gives nothing past the deadline.
     return withCheckBudget(envCheckDeadlineMs(env), undefined, () => {
-      tickNode();
+      tickNow();
       const r = f();
-      tickNode();
+      tickNow();
       return r;
     });
   } catch (e) {

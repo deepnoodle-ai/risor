@@ -102,6 +102,11 @@ func TestDeclSizeCountsText(t *testing.T) {
 	assert.Error(t, err)
 }
 
+// noCheckDeadline turns the check deadline off, for a test that checks a
+// large program on purpose: its check takes no second on a fast machine,
+// but may under the race detector on a slow one (05-types.md 20.8).
+var noCheckDeadline = risor.Limits{CheckDeadline: risor.NoLimit}
+
 // stopped asserts that err is the one diagnostic of a check that passed its
 // deadline (tmpl "deadline") or was cancelled (05-types.md 20.8 item 4).
 func stopped(t *testing.T, err error, tmpl string) {
@@ -216,7 +221,8 @@ func TestCheckDeadlineSetting(t *testing.T) {
 	time.Sleep(150 * time.Millisecond)
 	_, err = timed.Check(x)
 	assert.NoError(t, err)
-	// With no deadline the check is as before: a type, and no error.
+	// Under the default deadline a quick check is as before: a type, and
+	// no error.
 	plain, err := risor.NewEnv()
 	assert.NoError(t, err)
 	r, err := plain.Check(x)
@@ -261,7 +267,7 @@ func TestCheckCancel(t *testing.T) {
 	// Cancelled during the check, of a program that takes seconds, with
 	// the declarations it is written for.
 	slow := slowCheck()[0]
-	slowEnv, err := risor.NewEnv(risor.VarRecord(slow.env))
+	slowEnv, err := risor.NewEnv(risor.VarRecord(slow.env), noCheckDeadline)
 	assert.NoError(t, err)
 	x, err := risor.Parse(slow.src)
 	assert.NoError(t, err)

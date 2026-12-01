@@ -11,6 +11,9 @@ import { tokens } from "../../src/tools/tokens.ts";
 /** The types of each chain: more than the bound, so a comparison along it reaches the bound. */
 const N = 6000;
 
+/** The check deadline is off: each check here is large on purpose, and a slow machine must not stop it (05 20.8). */
+const OFF = { checkDeadlineMs: null };
+
 /** `type S0 = {a: S1}; ...; type S{N-1} = {a: S0};` as type lines or as named types. */
 function chain(name: string, n: number): { name: string; type: string }[] {
   const out: { name: string; type: string }[] = [];
@@ -39,7 +42,7 @@ const parts: Record<string, () => void> = {
   "type lines"() {
     const lines = [...chain("S", N), ...chain("T", N)].map((l) => `type ${l.name} = ${l.type};`).join("\n");
     const source = `${lines}\nconst s: S0 = x as S0;\nconst t: T0 = s;\n1`;
-    const env = createEnv({ vars: { x: "any" } });
+    const env = createEnv({ vars: { x: "any" }, limits: OFF });
     const r = through("compile", () => tryCompile(env, source));
     assert.equal(r.ok, false);
     if (!r.ok) {
@@ -57,7 +60,7 @@ const parts: Record<string, () => void> = {
 
   // An environment's named types: one list of 12,000 items (f17 12.4).
   "named types"() {
-    const env = through("declare", () => createEnv({ namedTypes: [...chain("S", N), ...chain("T", N)], vars: { s: "S0" } }));
+    const env = through("declare", () => createEnv({ namedTypes: [...chain("S", N), ...chain("T", N)], vars: { s: "S0" }, limits: OFF }));
     const r = through("compile", () => tryCompile(env, "const t: T0 = s; 1"));
     assert.equal(r.ok, false);
     if (!r.ok) assert.deepEqual(r.diagnostics.map((d) => d.code), ["check-limit"]);
@@ -72,7 +75,7 @@ const parts: Record<string, () => void> = {
 
   // as and is follow the data, to the depth limit of the run (f17 12.7 item 1).
   "as"() {
-    const env = createEnv({ namedTypes: chain("S", N), vars: { x: "any" } });
+    const env = createEnv({ namedTypes: chain("S", N), vars: { x: "any" }, limits: OFF });
     const r = tryCompile(env, "x as S0");
     assert.equal(r.ok, true);
     if (!r.ok) return;

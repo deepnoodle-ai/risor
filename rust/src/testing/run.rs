@@ -997,7 +997,13 @@ fn build_env_in(
         let r: Vec<&str> = r.iter().map(String::as_str).collect();
         b = b.reject(&r);
     }
-    let mut limits = Limits::default();
+    // `05-types.md` 20.8 item 5: a case gives no check deadline, and the
+    // runner turns it off, so the result of a case does not depend on the
+    // machine.
+    let mut limits = Limits {
+        check_deadline: None,
+        ..Limits::default()
+    };
     if let Some(s) = case.limits.steps {
         limits.steps = Some(s);
     }

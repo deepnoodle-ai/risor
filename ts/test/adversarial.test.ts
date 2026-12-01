@@ -562,7 +562,8 @@ describe("adversarial: the cost of a check", () => {
 
   /** The type text of a checked program, or the code and message of its first diagnostic; and the time of the check. */
   function checkTimed(varRecord: string, src: string, expected?: string): [string, number] {
-    const env = createEnv({ varRecord });
+    // The check deadline is off: each test bounds the time itself, past the default of 1,000 ms (05 20.8).
+    const env = createEnv({ varRecord, limits: { checkDeadlineMs: null } });
     const x = parse(src);
     return timed(() => {
       try {

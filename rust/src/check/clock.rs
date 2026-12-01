@@ -132,7 +132,7 @@ pub fn read() -> bool {
         if s.cancel.iter().any(|c| c.load(Ordering::Relaxed)) {
             return Some(Stop::Cancelled);
         }
-        if s.deadline.is_some_and(|d| Instant::now() >= d) {
+        if s.deadline.is_some_and(|d| now() >= d) {
             return Some(Stop::Deadline);
         }
         None
@@ -148,6 +148,46 @@ pub fn read() -> bool {
             LEFT.with(|l| l.set(if armed { EVERY } else { u32::MAX }));
             false
         }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests: how much later than the machine's clock the deadline is
+    /// read, once a check has started ([`late`]).
+    static LATE: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+}
+
+/// The time the deadline is compared with: the machine's, or in a test as
+/// much later as [`late`] says. A check's start is the machine's time, so
+/// the lateness is time the check seems to have taken.
+fn now() -> Instant {
+    #[cfg(test)]
+    {
+        Instant::now() + LATE.with(|l| l.get())
+    }
+    #[cfg(not(test))]
+    {
+        Instant::now()
+    }
+}
+
+/// For tests: while it lives, each check on this thread reads its deadline
+/// as if `by` had passed since it started, so a test of the deadline does
+/// not depend on the speed of the machine.
+#[cfg(test)]
+pub fn late(by: Duration) -> Late {
+    Late(LATE.with(|l| l.replace(by)))
+}
+
+/// The lateness of [`late`], until it drops.
+#[cfg(test)]
+pub struct Late(Duration);
+
+#[cfg(test)]
+impl Drop for Late {
+    fn drop(&mut self) {
+        LATE.with(|l| l.set(self.0));
     }
 }
 

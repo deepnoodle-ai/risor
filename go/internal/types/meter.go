@@ -60,13 +60,17 @@ func NewMeter(ctx context.Context, d time.Duration, timed bool) *Meter {
 		return m
 	}
 	if timed {
-		m.timer = time.AfterFunc(d, func() { m.stop.CompareAndSwap(running, stopDeadline) })
+		m.timer = AfterFunc(d, func() { m.stop.CompareAndSwap(running, stopDeadline) })
 	}
 	if done != nil {
 		m.unhook = context.AfterFunc(ctx, func() { m.stop.CompareAndSwap(running, stopCancelled) })
 	}
 	return m
 }
+
+// AfterFunc starts the timer of a check deadline: time.AfterFunc, which a
+// test replaces to see the deadline a check is given without waiting for it.
+var AfterFunc = time.AfterFunc
 
 // Close stops the meter's timer and lets go of its signal.
 func (m *Meter) Close() {

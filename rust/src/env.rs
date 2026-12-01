@@ -70,7 +70,10 @@ impl HostMethod {
     }
 }
 
-/// The limits of a run (`03-host.md` 3.6.1). `None` turns a limit off.
+/// The limits of a run and of a check (`03-host.md` 3.6.1). `None` turns
+/// a limit off. A limit not given takes its default: build from
+/// `Limits::default()`, or from a parent's `env.limits()`, and change the
+/// fields you mean to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
     /// Maximum evaluation steps (default `Some(1_000_000)`); `None` turns it off.
@@ -83,11 +86,18 @@ pub struct Limits {
     /// Wall-clock deadline measured from the start of a run (default `None`).
     pub deadline: Option<Duration>,
     /// Wall-clock deadline measured from the start of each check (default
-    /// `None`; `05-types.md` 20.8). A check past it fails with the one
-    /// diagnostic `check-limit`, phase `check`, no span; completion and
-    /// hover give their empty result. A run does not read it. A host that
-    /// checks text it did not write should set it.
+    /// `Some(`[`Limits::DEFAULT_CHECK_DEADLINE`]`)`, one second; `None`
+    /// turns it off; `05-types.md` 20.8). A check past it fails with the
+    /// one diagnostic `check-limit`, phase `check`, no span; completion and
+    /// hover give their empty result. A run does not read it. A host whose
+    /// programs are large sets a longer one or turns it off.
     pub check_deadline: Option<Duration>,
+}
+
+impl Limits {
+    /// The check deadline of an environment that gives none: one second
+    /// (`05-types.md` 20.8 item 1).
+    pub const DEFAULT_CHECK_DEADLINE: Duration = Duration::from_secs(1);
 }
 
 impl Default for Limits {
@@ -97,7 +107,7 @@ impl Default for Limits {
             allocation: Some(1_000_000),
             depth: 200,
             deadline: None,
-            check_deadline: None,
+            check_deadline: Some(Limits::DEFAULT_CHECK_DEADLINE),
         }
     }
 }

@@ -80,6 +80,9 @@ import { renderDetail as renderDetailOf, renderJSON as renderJSONOf, renderLine 
 export { HostError, RisorError, SOURCE_LIMIT };
 export type { Diagnostic, Pos, Span, Usage, TemplateMode, SchemaOption };
 
+/** The check deadline of an environment that gives none, in milliseconds (05-types.md 20.8 item 1, 03 3.6.1). */
+export const DEFAULT_CHECK_DEADLINE_MS = 1_000;
+
 /** Load step 0: declare (resolving the expected type and options). */
 export const STEP_DECLARE = 0;
 /** Load step 1: parse. */
@@ -161,13 +164,14 @@ export interface Limits {
   /** The deadline of one run, in milliseconds, or `null` for none (default). */
   deadlineMs?: number | null;
   /**
-   * The deadline of one check, in milliseconds from its start, or `null` for
-   * none (default). It bounds every check of the environment: `check`,
-   * `compile`, a load, a template's program, a case of the test runner.
-   * Past it a check fails with one diagnostic, `check-limit`, of phase
-   * `check`, with no span; completion and hover give their empty result. It
-   * is not the run's deadline, and it is not described. A host that checks
-   * text it did not write sets it (05-types.md 20.8).
+   * The deadline of one check, in milliseconds from its start (default
+   * 1,000), or `null` for none. It bounds every check of the environment:
+   * `check`, `compile`, a load, a template's program. Past it a check fails
+   * with one diagnostic, `check-limit`, of phase `check`, with no span;
+   * completion and hover give their empty result. It is not the run's
+   * deadline, and it is not described. The test runner takes none, even with
+   * a base that has one. A host whose programs are large sets a longer one or
+   * turns it off (05-types.md 20.8).
    */
   checkDeadlineMs?: number | null;
   /** Maximum call and value-walk depth, from 1 to 400 (default 200). */
@@ -410,7 +414,9 @@ export function buildEnv(options: InternalEnvOptions = {}): Env {
   const removed = new Set(options.without ?? []);
   const d = declare(decls, new Set([...FUNCTIONS.keys()].filter((k) => !removed.has(k))));
   if (!d.ok) throw new RisorError(d.diagnostics.map((x) => publicDiagnostic(x, null)));
-  return newEnv(d.env, options, limits.deadlineMs ?? null, limits.checkDeadlineMs ?? null);
+  // 05 20.8 item 1: a check deadline not given is the default; null turns it off.
+  const checkDeadlineMs = limits.checkDeadlineMs === undefined ? DEFAULT_CHECK_DEADLINE_MS : limits.checkDeadlineMs;
+  return newEnv(d.env, options, limits.deadlineMs ?? null, checkDeadlineMs);
 }
 
 /** The internal type of a JSON Schema with options. Throws RisorError `bad-type`. */
@@ -894,7 +900,7 @@ export class Env<V = any, N = any> {
   readonly #checkEnv: CheckEnv;
   readonly #classifier: Classifier;
   readonly #deadlineMs: number | null;
-  /** 05 20.8: the deadline of each check, in milliseconds; null for none. */
+  /** 05 20.8: the deadline of each check, in milliseconds (1,000 when not given); null for none. */
   readonly #checkDeadlineMs: number | null;
   readonly #options: InternalEnvOptions;
   readonly #docs = new Map<string, string>();

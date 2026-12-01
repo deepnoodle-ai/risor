@@ -28,6 +28,12 @@ const NoLimit = eval.NoLimit
 // zero field keeps the default.
 const ZeroLimit = -2
 
+// DefaultCheckDeadline is the check deadline of an environment that gives
+// none (05-types.md 20.8): a check of a program over host data takes
+// milliseconds, and one that takes a second is better refused than waited
+// for.
+const DefaultCheckDeadline = time.Second
+
 // Call is the call handle a host function receives: Context, Charge,
 // Allocate and Remaining (spec/core/03-host.md 3.5.2). When Charge or
 // Allocate returns an error, return it: the run then ends with the limit
@@ -136,9 +142,9 @@ func (o OpaqueType) apply(e *Env) { e.addOpaque(o) }
 
 // Limits declares the limits of a run (03-host.md 3.6), and the check
 // deadline. A zero field keeps the default, or what a parent environment
-// set: 1,000,000 steps, 1,000,000 units, no deadline, depth 200, no check
-// deadline. NoLimit turns the step or allocation limit or the check deadline
-// off; ZeroLimit sets a limit of 0.
+// set: 1,000,000 steps, 1,000,000 units, no deadline, depth 200, a check
+// deadline of 1 second. NoLimit turns the step or allocation limit or the
+// check deadline off; ZeroLimit sets a limit of 0.
 type Limits struct {
 	// Steps is the step limit (0 keeps the default 1,000,000; NoLimit turns
 	// it off; ZeroLimit sets 0).
@@ -156,9 +162,10 @@ type Limits struct {
 	// start (05-types.md 20.8): Check, Compile, Load, Complete and Hover.
 	// Past it a check fails with one check-limit diagnostic, of phase check
 	// and with no span; Complete and Hover give their empty result. It is
-	// off by default. 0 keeps the default or the parent's; NoLimit turns it
-	// off; ZeroLimit sets 0, which fails every check. A run does not read
-	// it. A host that checks text it did not write sets it.
+	// 1 second by default (DefaultCheckDeadline). 0 keeps the default or
+	// the parent's; NoLimit turns it off; ZeroLimit sets 0, which fails
+	// every check. A run does not read it. A host whose programs are large
+	// sets a longer one or turns it off.
 	CheckDeadline time.Duration
 }
 
@@ -300,7 +307,8 @@ type Env struct {
 	reject  []string
 	limits  eval.Limits
 	// checkDeadline is the check deadline (05-types.md 20.8), set when
-	// checkTimed is.
+	// checkTimed is: DefaultCheckDeadline unless the host gave another or
+	// turned it off.
 	checkDeadline time.Duration
 	checkTimed    bool
 	// untyped turns the typed layer off (package F11).
@@ -326,6 +334,7 @@ func NewEnv(decls ...Decl) (*Env, error) {
 	e := &Env{
 		version: "3.0", vars: map[string]*varDecl{}, funcs: map[string]*funcDecl{},
 		opaque: map[string]*opaqueDecl{}, removed: map[string]bool{}, limits: eval.DefaultLimits,
+		checkDeadline: DefaultCheckDeadline, checkTimed: true,
 	}
 	return e.build(decls)
 }

@@ -71,7 +71,8 @@ export class Engine {
         if (typeof console !== "undefined") console.error(`@deepnoodle/risor-service: ${message}`);
       }
     }
-    if (checkTimeoutMs !== null) env = env.with({ limits: { checkDeadlineMs: checkTimeoutMs } });
+    // Always given: null is none, where an environment given nothing has Risor's own default of one second.
+    env = env.with({ limits: { checkDeadlineMs: checkTimeoutMs } });
     const fns = description && (Object.keys(description.functions ?? {}).length > 0 || Object.values(description.opaque ?? {}).some((m) => Object.keys(m).length > 0));
     const noRun = fns
       ? serviceProblem("host-functions", "This environment declares host functions, which run only on the host. Give the preview a `run` callback that runs the program on your server.")

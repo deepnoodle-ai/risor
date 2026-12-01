@@ -9,6 +9,10 @@
 //
 // With RISOR_UPDATE=1 in the environment, Run writes each case's actual
 // outcome into its expect (update mode).
+//
+// The environment of each case has the check deadline off, whatever the
+// base environment sets, so that a case's result does not depend on the
+// machine (spec/core/05-types.md 20.8 item 5).
 package risortest
 
 import (

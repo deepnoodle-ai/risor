@@ -7,9 +7,16 @@ use crate::json::Json;
 /// (5.2 steps 1 to 3, 5.3), or why the file is invalid. The program is
 /// parsed, checked in the default environment with no expected result, and
 /// run with the default limits; step 4, the reading of the value, is the
-/// caller's.
+/// caller's. The check deadline is off, as in every environment a runner
+/// of cases builds (`05-types.md` 20.8 item 5).
 pub fn program_value(text: &str) -> Result<Json, String> {
-    let env = Env::default();
+    let env = Env::builder()
+        .limits(crate::env::Limits {
+            check_deadline: None,
+            ..Default::default()
+        })
+        .build()
+        .map_err(|e| crate::render::render_line(&e.diagnostics))?;
     let parsed =
         crate::syntax::parse(text).map_err(|e| crate::render::render_line(&e.diagnostics))?;
     let (program, _) =

@@ -78,6 +78,9 @@ fn main() {
             .limits(Limits {
                 steps: Some(limits.get("steps").unwrap().as_f64().unwrap() as u64),
                 allocation: Some(limits.get("allocation").unwrap().as_f64().unwrap() as u64),
+                // A runner of the suite's files turns the check deadline off
+                // (`05-types.md` 20.8 item 5).
+                check_deadline: None,
                 ..Limits::default()
             })
             .build()

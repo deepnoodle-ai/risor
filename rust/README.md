@@ -110,8 +110,9 @@ assert_eq!(program.run(&vars).unwrap().as_bool(), Some(true));
 
 Steps, allocation units, a deadline, and a depth limit bound every run. The
 depth limit defaults to `200` and may be set up to `400`. A check deadline,
-off by default, bounds each check, compile, completion and hover; a host that
-checks text it did not write should set it:
+one second by default, bounds each check, compile, completion and hover; a
+host whose programs are large sets a longer one, or turns it off with
+`check_deadline: None`:
 
 ```rust
 use risor::{parse, CompileOptions, Data, Env, Limits};

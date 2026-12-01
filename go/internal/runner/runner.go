@@ -299,7 +299,10 @@ func buildEnv(base *risor.Env, c *casefile.Case, st *stubState) (*risor.Env, err
 			return nil, err
 		}
 	}
-	var decls []risor.Decl
+	// A case cannot give a check deadline, and its result does not depend on
+	// the machine: the deadline is off in each environment a runner builds
+	// (05-types.md 20.8 item 5).
+	decls := []risor.Decl{risor.Limits{CheckDeadline: risor.NoLimit}}
 	if c.Version != "" {
 		decls = append(decls, risor.Version(c.Version))
 	}

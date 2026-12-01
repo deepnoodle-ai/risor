@@ -90,7 +90,8 @@ describe("a read by a computed key Joins the fields in key order, then the rest 
   // has more than 100,000. `any` in the fold makes the rest of it `any`.
   const chainOf = (name: string, l: string, r: string) =>
     `const ${name}0 = {${l}: 1, ${r}: 1}; ` + Array.from({ length: 14 }, (_, i) => `const ${name}${i + 1} = {${l}: ${name}${i}, ${r}: ${name}${i}};`).join(" ") + " ";
-  const env = createEnv({ varRecord: "{x: any, s: string, m: map<any>}" });
+  // The check deadline is off: these types reach the limit of the size on purpose, and a slow machine must not stop their check.
+  const env = createEnv({ varRecord: "{x: any, s: string, m: map<any>}", limits: { checkDeadlineMs: null } });
   const limit = "check check-limit: the type here has more than 100000 parts";
 
   test("a field of type any written first, whose key comes last, does not hide the Join past the limit", () => {
@@ -163,7 +164,7 @@ describe("a union has at most 256 variants in each form a type is given (05 20.9
     // Variants a{from} to a{from + n - 1}.
     const range = (from: number, n: number) => Array.from({ length: n }, (_, i) => `{k: "a${from + i}"}`).join(" | ");
     const typeOf = (types: Record<string, string>, src: string) => {
-      const env = createEnv({ namedTypes: Object.entries(types).map(([name, type]) => ({ name, type })), varRecord: "{v: any, m: {p: any}, w: {k: string}}" });
+      const env = createEnv({ namedTypes: Object.entries(types).map(([name, type]) => ({ name, type })), varRecord: "{v: any, m: {p: any}, w: {k: string}}", limits: { checkDeadlineMs: null } });
       const r = env.check(parse(src));
       return { type: r.type.toString(), sites: r.sites.length };
     };

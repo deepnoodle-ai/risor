@@ -159,7 +159,7 @@ func TestCheckedClass(t *testing.T) {
 // n is four times the 10,000 of 01-language.md 13.2 item 6, and each text
 // stays within the size of a source text (2.1).
 func TestCheckFlatPrograms(t *testing.T) {
-	env, _ := risor.NewEnv(risor.VarRecord("{c: bool, m: map<any>}"))
+	env, _ := risor.NewEnv(risor.VarRecord("{c: bool, m: map<any>}"), noCheckDeadline)
 	n := 40000
 	var consts strings.Builder
 	for i := 0; i < n; i++ {
