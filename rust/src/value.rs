@@ -58,11 +58,6 @@ impl<'h> Str<'h> {
         }
     }
 
-    /// The weight (`weight`), read from the string when it is kept.
-    pub fn weight(&self) -> u64 {
-        self.kept().unwrap_or_else(|| weight(self.as_str()))
-    }
-
     /// The size (`size`), from the weight when it is kept.
     pub fn size(&self) -> u64 {
         match self.kept() {
@@ -794,10 +789,13 @@ mod tests {
             }
         }
         let kept = Str::weighed("ab", Some(2));
-        assert_eq!((kept.weight(), kept.weight_upto(0), kept.size()), (2, 2, 0));
+        assert_eq!(
+            (kept.weight_upto(u64::MAX), kept.weight_upto(0), kept.size()),
+            (2, 2, 0)
+        );
         let big = "x".repeat(200);
         let unknown = Str::weighed(&big, None);
-        assert_eq!((unknown.weight(), unknown.size()), (200, 3));
+        assert_eq!((unknown.weight_upto(u64::MAX), unknown.size()), (200, 3));
         assert!(unknown.weight_upto(10) > 10);
     }
 
