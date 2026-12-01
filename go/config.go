@@ -277,7 +277,7 @@ type decoder struct {
 	// top is the depth of the values that are arguments, for the copy of
 	// arguments: 1 when the rest arguments are gathered into one list, else
 	// 0. That list is the binding's own and counts nothing, and an argument
-	// that is not a list or a map counts nothing (03-host.md 3.5.2 item 8).
+	// that is not a list or a map counts nothing (03-host.md 3.5.2 item 10).
 	top int
 	// stopped is set when a count passed the limit: the decode stops.
 	stopped bool
@@ -285,7 +285,7 @@ type decoder struct {
 
 // copyMeter counts what a decode copies, in units (F10 6.1 item 12): for
 // Decode against the copy limit, NoLimit for none; for the copy of an
-// argument, charged to the run of call (03-host.md 3.5.2 item 8).
+// argument, charged to the run of call (03-host.md 3.5.2 item 10).
 type copyMeter struct {
 	limit, used int64
 	call        *Call

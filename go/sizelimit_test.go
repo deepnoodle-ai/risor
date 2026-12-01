@@ -14,7 +14,7 @@ import (
 
 // The limits of size of issue #749: the text limit of JSONText (03-host.md
 // 3.2.4), the copy limit of Decode (F10 6.1 item 12) and the charge of the
-// copy of an argument (03-host.md 3.5.2 item 8). The suite pins the text
+// copy of an argument (03-host.md 3.5.2 item 10). The suite pins the text
 // limit with small texts (suite/groups/groups-json-limit.json); these test
 // what it cannot reach.
 
@@ -68,15 +68,16 @@ func TestJSONTextLimitOption(t *testing.T) {
 	assert.NoError(t, err)
 	_, err = risor.JSONText(strings.Repeat("a", 62), risor.TextLimit(-7))
 	limitDiag(t, err, "allocation-exceeded")
-	// The writer stops at the limit: 2^31 leaves fail at once, with the
-	// default limit as with a small one.
+	// The writer stops at the limit: 2^31 leaves fail at once with a small
+	// limit. With the default it writes 64,000,063 code units and no more,
+	// which takes seconds under the race detector, so only its end is tested.
 	big := sharedValue(30)
 	start := time.Now()
 	_, err = risor.JSONText(big, risor.TextLimit(10))
 	limitDiag(t, err, "allocation-exceeded")
+	assert.True(t, time.Since(start) < 5*time.Second, time.Since(start))
 	_, err = risor.JSONText(big)
 	limitDiag(t, err, "allocation-exceeded")
-	assert.True(t, time.Since(start) < 2*time.Minute, time.Since(start))
 }
 
 func TestDecodeCopyLimit(t *testing.T) {
@@ -161,7 +162,7 @@ func usageOf(t *testing.T, env *risor.Env, ctx context.Context, src string, vars
 }
 
 // The copy of an argument into its Go type charges the run before it is
-// made (03-host.md 3.5.2 item 8, R420).
+// made (03-host.md 3.5.2 item 10, R420).
 func TestFuncCopyCharges(t *testing.T) {
 	calls := 0
 	count := func(xs []float64) int { calls++; return len(xs) }

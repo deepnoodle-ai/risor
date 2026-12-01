@@ -183,7 +183,7 @@ Host functions in Risor are **synchronous** (`call(handle, ...args)`). Key rules
 - Mark fallible functions with `!` in their signature (`"(key: string) => string !"`).
 - Throw an `Error` (such as `new HostError("...")`) to report a catchable `function-error`. Throwing a non-`Error` value reports an uncatchable `function-panic`.
 - Use `handle.charge(steps)` and `handle.allocate(units)` proportionally to your work, and check `handle.signal?.aborted` for cancellable work.
-- Arguments arrive as the run's own values, not copies: a list is an `Array`, and a map made in the program is a `Map`. The binding copies nothing before the call, so it charges nothing for an argument (3.5.2 item 8). A function that copies or walks an argument whose parts may be shared (`decode(arg)`, `jsonText(arg)`) is bounded by that function's limit; a walk of your own is yours to bound with `handle.allocate`.
+- Arguments arrive as the run's own values, not copies: a list is an `Array`, and a map made in the program is a `Map`. The binding copies nothing before the call, so it charges nothing for an argument (3.5.2 item 10). A function that copies or walks an argument whose parts may be shared (`decode(arg)`, `jsonText(arg)`) is bounded by that function's limit; a walk of your own is yours to bound with `handle.allocate`.
 - Opaque types declare a `test(value)` predicate (use a TypeScript type guard `(v): v is Session => v instanceof Session` so `Infer` types variables of that opaque type as `Session`) and `methods`, where the receiver is the first argument after `handle`.
 
 <!-- risor-verify: {"mode": "ts", "expectStdout": "slug=hello-world token=alice:admin caught=missing key \"nope\"\n"} -->

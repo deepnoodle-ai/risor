@@ -194,7 +194,7 @@ func (c *funcConfig) typeOf(b *derivation) string {
 // number-range where it is read.
 //
 // The copy of an argument into its Go parameter type is work of the run
-// (03-host.md 3.5.2 item 8). A list or a map that is copied charges the run
+// (03-host.md 3.5.2 item 10). A list or a map that is copied charges the run
 // allocation units before it is copied, by the count of Decode: 1 + n for
 // a list of n elements, 1 + n for a map of n entries or a struct filled
 // from one, at each place a value stands. A string or a key counts

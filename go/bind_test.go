@@ -565,7 +565,7 @@ func TestFuncCalls(t *testing.T) {
 		`try { inf() } catch (e) { e.code }`: `"number-range" {3 10}`,
 		`try { boom() } catch { 1 }`:         `function-panic host: host function boom crashed {1 0}`,
 		// The copy of a list or a map into the Go type charges the run
-		// first (03-host.md 3.5.2 item 8): 1 + 2 for the list, 1 + 1 for
+		// first (03-host.md 3.5.2 item 10): 1 + 2 for the list, 1 + 1 for
 		// each struct filled from a map, 7 units on the 9 of the literal.
 		`total([{qty: 2}, {qty: 3}])`:    `5 {1 16}`,
 		`total([{qty: 2}, {qty: blob}])`: `function-error environment: argument 1 of total, at [1].qty: expected int, found "x" {1 16}`,

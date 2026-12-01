@@ -167,7 +167,7 @@ func (c *Call) Allocate(units int64) error {
 }
 
 // CopyCharge charges units to the run of a call for the binding's copy of an
-// argument into a host type (03-host.md 3.5.2 item 8), before the copy is
+// argument into a host type (03-host.md 3.5.2 item 10), before the copy is
 // made. With check it also makes the check of 02-evaluation.md 8.3 on the
 // deadline and the cancellation signal, as the run makes it in its own long
 // work. A failure is the run's: as for Allocate, the run then ends with it,

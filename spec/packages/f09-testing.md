@@ -277,7 +277,7 @@ Update mode is never on by default, and never implied by a missing `expect`.
 | Passes | `pass` | No: an `expect` that passes is kept as it is spelled |
 | Fails on `functions` (`03-host.md` 3.10.4) | `fail` | No |
 | Its outcome is a `declare` failure, and its `expect` is absent or not a failure of phase `declare` | `fail` | No |
-| Its new `expect` would hold a map with the key `$opaque`, or would make the file nest deeper than `03-host.md` 3.10.1 item 4 allows, or would be a `declare` failure with more than one diagnostic, or would hold a value too large to write (6.2 item 4) | `fail` | No |
+| Its new `expect` would hold a map with the key `$opaque`, or would make the file nest deeper than `03-host.md` 3.10.1 item 4 allows, or would be a `declare` failure with more than one diagnostic, or would hold a value too large to write (6.2 item 4), or would hold `jsonFails` beside `value` (F6 11.2 item 7) | `fail` | No |
 | A conform case (F4 9.2) whose three ways disagree | `fail` | No |
 | A runner case, a render case (F8 7.4), or a case not selected (8.1) | As in an ordinary run, or not run | No |
 | Any other case | `updated` | Yes |

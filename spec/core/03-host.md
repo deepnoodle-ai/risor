@@ -111,6 +111,11 @@ test, and does not write its own list of falsy values.
    The diagnostic is the one of a run that passes its allocation limit
    (`02-evaluation.md` 8.2): phase `run`, class `limit`, and the message of
    `allocation-exceeded` with the text limit as its `limit`.
+   A value whose text passes the limit may also have another failure of
+   this function: an opaque value, nesting past 200, a number out of range.
+   The function reports the one it meets first, and which it meets first is
+   a binding rule: a function may refuse a map that cannot fit before it
+   reads the map's entries.
 3. A host that writes a result for another party, as a command line and a
    service do, gives the function the allocation limit it gave the run.
    `spec/packages/f10-config.md` 9.2 says so for `eval`.
@@ -536,21 +541,6 @@ with `depth-exceeded`. No walk over host data loops for ever.
    host can declare the result as the limits of a nested run as it is.
    Reading it charges nothing.
 
-8. **An argument that a binding copies.** A binding may give the function
-   its arguments as host values of the function's own types, copied from the
-   run's values before the function is called. That copy is work of the run.
-   It charges allocation units by the count of the decode (F10 6.1 item 12),
-   before it copies: 1 + `n` for a list of `n` elements, 1 + `n` for a map
-   of `n` entries, and the size of each string and key. Here a string or a
-   key that the binding shares with the run counts nothing. The copy tests
-   the deadline and the cancellation signal as the run does
-   (`02-evaluation.md` 8.3). So a call whose argument is too large fails
-   with `allocation-exceeded`, `deadline-exceeded` or `cancelled`, and the
-   function is not called. An argument that is not a list or a map charges
-   nothing. A function that takes the run's values as they are copies
-   nothing and charges nothing here: the stubs of a case are such functions,
-   so no case's counts change (`15-build-rulings.md` R420).
-
 | Case | `remaining()` gives |
 | --- | --- |
 | A step limit of 100 and an allocation limit of 50; the call is the run's first charge | 99 steps and 50 units |
@@ -561,13 +551,29 @@ with `depth-exceeded`. No walk over host data loops for ever.
 
 8. The counts are deterministic. The usage at a call of a host function is
    the same in every implementation (`02-evaluation.md` 10.1 item 2), so
-   `remaining()` gives the same counts in every implementation.
+   `remaining()` gives the same counts in every implementation. The units
+   of item 10 are the one exception: they are charged only by a binding
+   that copies.
 9. `remaining()` gives no time. The deadline and cancellation reach the
    function through the cancellation signal (item 3), which the host passes
    to a nested run. A deadline limit of the environment (3.6.1) is measured
    by the run from its own start and is not on the signal: a host that needs
    a nested run to end by the caller's deadline gives it that time itself.
    3.2.5 shows the use: a nested run that cannot pass the caller's budget.
+10. **An argument that a binding copies.** A binding may give the function
+    its arguments as host values of the function's own types, copied from the
+    run's values before the function is called. That copy is work of the run.
+    It charges allocation units by the count of the decode (F10 6.1 item 12),
+    before it copies: 1 + `n` for a list of `n` elements, 1 + `n` for a map
+    of `n` entries, and the size of each string and key. Here a string or a
+    key that the binding shares with the run counts nothing. The copy tests
+    the deadline and the cancellation signal as often as the run does
+    (`02-evaluation.md` 8.3). So a call whose argument is too large fails
+    with `allocation-exceeded`, `deadline-exceeded` or `cancelled`, and the
+    function is not called. An argument that is not a list or a map charges
+    nothing. A function that takes the run's values as they are copies
+    nothing and charges nothing here: the stubs of a case are such functions,
+    so no case's counts change (`15-build-rulings.md` R420).
 
 ### 3.5.3 What a host function returns
 
