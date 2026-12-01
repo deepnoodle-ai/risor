@@ -739,7 +739,7 @@ impl<'a> Tree<'a> {
                                 let p = f.sig.params.get(k)?;
                                 match &p.ty {
                                     crate::types::text::ParamType::Type(t) => {
-                                        from_text(t, &self.env.data().names, None).ok()
+                                        from_text(t, f.names(&self.env.data().names), None).ok()
                                     }
                                     _ => None,
                                 }
@@ -778,7 +778,7 @@ fn env_names(env: &Env) -> Vec<Candidate> {
     }
     for f in &d.functions {
         if f.namespace.is_none() {
-            fns.push((f.name.clone(), print_sig(&f.sig, &d.names)));
+            fns.push((f.name.clone(), print_sig(&f.sig, f.names(&d.names))));
         }
     }
     fns.sort();
@@ -857,7 +857,7 @@ fn members(env: &Env, r: &Ty) -> Vec<Candidate> {
         for m in d.methods.iter().filter(|m| m.type_name == *o) {
             methods
                 .entry(m.name.clone())
-                .or_insert_with(|| print_sig(&m.sig, &d.names));
+                .or_insert_with(|| print_sig(&m.sig, m.names(&d.names)));
         }
     }
     out.extend(
@@ -895,7 +895,7 @@ fn namespace_entries(env: &Env, ns: &str) -> Vec<Candidate> {
             v.push((
                 f.base.clone(),
                 "function",
-                Some(print_sig(&f.sig, &d.names)),
+                Some(print_sig(&f.sig, f.names(&d.names))),
             ));
         }
     }
@@ -1507,7 +1507,8 @@ fn hover_in(tree: &Tree<'_>, w: Range, word: &str) -> Option<RawHover> {
                 }
                 for o in &r.opaque {
                     if let Some(m) = env.method(o, &name.name) {
-                        h.signature = Some(print_sig(&d.methods[m].sig, &d.names));
+                        h.signature =
+                            Some(print_sig(&d.methods[m].sig, d.methods[m].names(&d.names)));
                         h.doc = d.methods[m].doc.as_deref().map(String::from);
                         return Some(h);
                     }
@@ -1592,7 +1593,7 @@ fn call_hover(tree: &Tree<'_>, id: NodeId, mut h: RawHover) -> Option<RawHover> 
         }
         Res::CallHost(i) => {
             let f = &d.functions[*i as usize];
-            h.signature = Some(print_sig(&f.sig, &d.names));
+            h.signature = Some(print_sig(&f.sig, f.names(&d.names)));
             h.doc = f.doc.as_deref().map(String::from);
         }
         Res::CallLambda(l) | Res::SelfRef(l) => {

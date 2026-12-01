@@ -292,7 +292,9 @@ enum Fit {
 
 enum Callee<'r> {
     Lib(&'r Record),
-    Host(&'r Sig, bool),
+    /// A host function or method: its signature, whether it can fail, and
+    /// the type names its signature is resolved against (`HostFn::names`).
+    Host(&'r Sig, bool, &'r Names),
 }
 
 struct Checker<'a> {
@@ -1200,8 +1202,10 @@ impl<'a> Checker<'a> {
             | NodeKind::Each { .. } => self.chain(id),
             NodeKind::MethodCall { args, .. } => match self.res[id.index()] {
                 Res::CallHost(i) => {
-                    let sig = &self.env.data().functions[i as usize].sig;
-                    self.call(Callee::Host(sig, sig.fails), None, args, id, false)
+                    let d = self.env.data();
+                    let f = &d.functions[i as usize];
+                    let callee = Callee::Host(&f.sig, f.sig.fails, f.names(&d.names));
+                    self.call(callee, None, args, id, false)
                 }
                 // F6 2.4: an entry of a group, called through its namespace.
                 Res::CallLib(i) => self.call(
@@ -1224,8 +1228,10 @@ impl<'a> Checker<'a> {
                     false,
                 ),
                 Res::CallHost(i) => {
-                    let sig = &self.env.data().functions[i as usize].sig;
-                    self.call(Callee::Host(sig, sig.fails), None, args, id, false)
+                    let d = self.env.data();
+                    let f = &d.functions[i as usize];
+                    let callee = Callee::Host(&f.sig, f.sig.fails, f.names(&d.names));
+                    self.call(callee, None, args, id, false)
                 }
                 _ => {
                     self.plain_args(args);
@@ -3201,8 +3207,10 @@ impl<'a> Checker<'a> {
             }
         } else if let Some(t) = view.opaque.iter().next() {
             if let Some(mi) = self.env.method(t, name) {
-                let sig = &self.env.data().methods[mi].sig;
-                return self.call(Callee::Host(sig, sig.fails), None, args, s, true);
+                let d = self.env.data();
+                let m = &d.methods[mi];
+                let callee = Callee::Host(&m.sig, m.sig.fails, m.names(&d.names));
+                return self.call(callee, None, args, s, true);
             }
         }
         // F19 3.4 rows 1 and 4: the one kind of the receiver, null left out.
@@ -3253,6 +3261,12 @@ impl<'a> Checker<'a> {
         method: bool,
     ) -> Ty {
         let cs = self.span(call);
+        // A host signature's names are those of the environment that
+        // declared it (F4 3.4 item 1).
+        let names: &Names = match &callee {
+            Callee::Host(_, _, n) => n,
+            Callee::Lib(_) => self.opaque(),
+        };
         let (sig, recv_text, narrows, tested, renders, site) = match &callee {
             Callee::Lib(r) => (
                 &r.sig,
@@ -3262,7 +3276,7 @@ impl<'a> Checker<'a> {
                 r.renders.clone(),
                 if r.sig.fails { Some("value") } else { None },
             ),
-            Callee::Host(s, f) => (
+            Callee::Host(s, f, _) => (
                 *s,
                 None,
                 false,
@@ -3415,7 +3429,7 @@ impl<'a> Checker<'a> {
             let qs: Vec<Ty> = f
                 .params
                 .iter()
-                .map(|(_, q)| substitute(q, self.opaque(), &sol))
+                .map(|(_, q)| substitute(q, names, &sol))
                 .collect();
             let (dn, sn) = (self.diags.len(), self.sites.len());
             let before = sol.clone();
@@ -3455,7 +3469,7 @@ impl<'a> Checker<'a> {
                                 && before.contains_key(x)
                         })
                         .filter(|_| {
-                            let r0 = substitute(r, self.opaque(), &before);
+                            let r0 = substitute(r, names, &before);
                             fits(&b, &r0) != Some(false)
                         });
                     if let Some(&x) = seed {
@@ -3476,10 +3490,10 @@ impl<'a> Checker<'a> {
                         let qs: Vec<Ty> = f
                             .params
                             .iter()
-                            .map(|(_, q)| substitute(q, self.opaque(), &sol))
+                            .map(|(_, q)| substitute(q, names, &sol))
                             .collect();
                         let b2 = self.check_cb(cb, a, &qs);
-                        let rt = substitute(r, self.opaque(), &sol);
+                        let rt = substitute(r, names, &sol);
                         match fits(&b2, &rt) {
                             None => {
                                 let p = [
@@ -3497,7 +3511,7 @@ impl<'a> Checker<'a> {
                     } else {
                         // 13.5: the body is always fitted, after bind.
                         bind(r, &b, &mut sol);
-                        let rt = substitute(r, self.opaque(), &sol);
+                        let rt = substitute(r, names, &sol);
                         match fits(&b, &rt) {
                             None => {
                                 let p = [
@@ -3544,11 +3558,11 @@ impl<'a> Checker<'a> {
         }
         // 5. Fit, through the form.
         if let (Some(rt), Some((rn, _))) = (&recv_text, &recv) {
-            let t = substitute(rt, self.opaque(), &sol);
+            let t = substitute(rt, names, &sol);
             self.fit_form(*rn, &t, Fit::Arg);
         }
         for (a, pt, _) in &plain {
-            let t = substitute(pt, self.opaque(), &sol);
+            let t = substitute(pt, names, &sol);
             self.fit_form(*a, &t, Fit::Arg);
         }
         // 13.11: Core's list method `indexOf` compares its plain argument with
@@ -3575,7 +3589,7 @@ impl<'a> Checker<'a> {
                 sol.insert(*c, nt.clone());
             }
         }
-        let result = substitute(&sig.result, self.opaque(), &sol);
+        let result = substitute(&sig.result, names, &sol);
         if let Some(class) = site {
             self.site(class, cs);
         }
