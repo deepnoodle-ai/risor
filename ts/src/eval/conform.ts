@@ -6,7 +6,7 @@
 
 import { isAny, isNever, printType, tagSetOf, unfold } from "../types/type.ts";
 import type { Alts, Rec, Type, Union } from "../types/type.ts";
-import { ABSENT, BAD_NUMBER, Classifier, compareText, mapGet, mapKeys, readHost, size, div64 } from "../value/value.ts";
+import { ABSENT, BAD_NUMBER, Classifier, compareText, mapGet, mapKeys, readHost, size, div64, wellFormed } from "../value/value.ts";
 
 /** The value of `found` for a host number that cannot enter the language (f04 4.4 item 3). */
 export const CANNOT_ENTER: unique symbol = Symbol("a number that cannot enter");
@@ -115,7 +115,9 @@ class Walker {
     const t = unfold(t0);
     if (isAny(t)) return null;
     const ctx = this.ctx;
-    const v = readHost(raw);
+    // A string is made well formed only where its text is looked at (alternative), so a long
+    // string is not checked at each walk that only tests its kind.
+    const v = typeof raw === "string" ? raw : readHost(raw);
     const k = v === BAD_NUMBER ? null : ctx.cls.kind(v);
     const enters = (k === "list" && t.list !== undefined) || (k === "map" && t.map !== undefined);
     if (enters) ctx.enter();
@@ -139,10 +141,11 @@ class Walker {
         return wrong(v);
       case "string": {
         const s = t.str;
-        if (s === undefined) return wrong(v);
+        if (s === undefined) return wrong(wellFormed(v as string));
         if (s === "string") return null;
         this.ctx.charge(size(v as string));
-        return s.has(v as string) ? null : wrong(v);
+        const w = wellFormed(v as string);
+        return s.has(w) ? null : wrong(w);
       }
       case "list": {
         if (t.list === undefined) return wrong(v);

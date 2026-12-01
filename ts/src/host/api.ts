@@ -48,7 +48,7 @@ import type { Span as InnerSpan } from "../syntax/source.ts";
 import type { SigNode, TypeNode } from "../types/typetext.ts";
 import { parseType as parseTypeText, parseReceiver, parseEnvRecord } from "../types/typetext.ts";
 import { METHODS } from "../library/registry.ts";
-import type { Declarations, Environment, NamedTypeDecl } from "./env.ts";
+import type { Declarations, Environment, NamedTypeDecl, TypeScope } from "./env.ts";
 import { declareError, failure, isRisorDiagnostic, lineSpanOf, publicDiagnostic, renderForm, RisorError, spanFromLine, spanOf } from "./error.ts";
 import type { Diagnostic, Pos, Span, Usage } from "./error.ts";
 import { innerType, opaqueNamesIn, Type, typeClassifier, typeOf } from "./type.ts";
@@ -224,10 +224,14 @@ export interface InternalEnvOptions extends EnvOptions {
   inheritedTypes?: Declarations["inheritedTypes"];
   /** The host facts a child keeps from its parent (f14 2.6). */
   inheritedFacts?: string[][];
+  /** The functions a child keeps from its parent: the names their signatures are read against (f04 3.4). */
+  functionScopes?: Declarations["functionScopes"];
+  /** As functionScopes, for the methods a child keeps. */
+  methodScopes?: Declarations["methodScopes"];
 }
 
 /** Internal: the declarations of a child environment as the runner gives them. */
-export interface InternalWithOptions extends Omit<InternalEnvOptions, "opaque" | "inherited" | "inheritedTypes" | "inheritedFacts"> {
+export interface InternalWithOptions extends Omit<InternalEnvOptions, "opaque" | "inherited" | "inheritedTypes" | "inheritedFacts" | "functionScopes" | "methodScopes"> {
   opaque?: Record<string, ChildOpaqueType>;
 }
 
@@ -341,6 +345,8 @@ export function buildEnv(options: InternalEnvOptions = {}): Env {
     opaque: options.opaqueNames ?? Object.keys(options.opaque ?? {}),
     methods,
     functions,
+    functionScopes: options.functionScopes,
+    methodScopes: options.methodScopes,
     reject: options.reject,
     schemas: options.varSchemas,
     variableTexts: options.vars,
@@ -800,19 +806,19 @@ export class Env<V = any, N = any> {
       typeNames: { opaque: environment.opaque, named: environment.named },
       constants,
     };
-    const hostSig = (name: string, sig: SigNode, recv: TypeNode | null): CheckSig => ({
-      name, kind: "host", recv, sig, narrows: false, tested: [], renders: [],
+    const hostSig = (name: string, sig: SigNode, recv: TypeNode | null, scope: TypeScope | undefined): CheckSig => ({
+      name, kind: "host", recv, sig, narrows: false, tested: [], renders: [], ...(scope !== undefined ? { scope } : {}),
     });
     const methodSigs = new Map<string, Map<string, CheckSig>>();
     for (const m of environment.methods.values()) {
       if (!methodSigs.has(m.type)) methodSigs.set(m.type, new Map());
-      methodSigs.get(m.type)!.set(m.name, hostSig(`${m.type}.${m.name}`, m.sig, { t: "name", name: m.type }));
+      methodSigs.get(m.type)!.set(m.name, hostSig(`${m.type}.${m.name}`, m.sig, { t: "name", name: m.type }, m.scope));
     }
     this.#checkEnv = {
       opaque: environment.opaque,
       named: environment.named,
       variables: environment.variableTypes,
-      functions: new Map([...environment.functions].map(([k, fn]) => [k, hostSig(k, fn.sig, null)])),
+      functions: new Map([...environment.functions].map(([k, fn]) => [k, hostSig(k, fn.sig, null, fn.scope)])),
       library: environment.removed.size === 0 && groupEntries.length === 0
         ? LIBRARY_FUNCTIONS
         : new Map([...LIBRARY_FUNCTIONS].filter(([k]) => !environment.removed.has(k)).concat(groupEntries.map(([k]) => [k, GROUP_SIGS.get(k)!]))),
@@ -983,12 +989,12 @@ export class Env<V = any, N = any> {
       types.set(k, r !== null && r.name === k ? printUnfolded(t) : printType(t));
     }
     for (const [k, r] of e.recursive) if (!types.has(k) && r.def !== undefined) types.set(k, printType(r.def));
-    for (const m of e.methods.values()) opaque[m.type][m.name] = printSignature(m.sig, e.opaque, e.named);
+    for (const m of e.methods.values()) opaque[m.type][m.name] = printSignature(m.sig, (m.scope ?? e).opaque, (m.scope ?? e).named);
     for (const t of Object.keys(opaque)) opaque[t] = sorted(Object.entries(opaque[t]));
     return {
       version: e.version,
       variables: sorted([...e.variableTypes].map(([k, t]) => [k, printType(t)])),
-      functions: sorted([...e.functions].map(([k, f]) => [k, printSignature(f.sig, e.opaque, e.named)])),
+      functions: sorted([...e.functions].map(([k, f]) => [k, printSignature(f.sig, (f.scope ?? e).opaque, (f.scope ?? e).named)])),
       opaque,
       removed: [...e.removed].sort(compareText),
       reject: [...e.reject].sort(compareText),
@@ -1187,6 +1193,24 @@ export function childEnv(parent: Env, options: InternalWithOptions = {}): Env {
     else opaque[t] = { test: () => false, methods: { ...(o.methods ?? {}) }, doc: o.doc };
   }
   for (const t of childTypes) if (!opaqueNames.includes(t)) opaqueNames.push(t);
+  // f04 3.4 item 1: an inherited signature keeps the types it had in the parent, whatever names the child declares.
+  const parentScope: TypeScope = { opaque: pe.opaque, named: pe.named };
+  const functionScopes = new Map<string, TypeScope>();
+  for (const k of Object.keys(functions)) {
+    if (options.functions !== undefined && Object.hasOwn(options.functions, k)) continue;
+    const fn = pe.functions.get(k);
+    if (fn !== undefined) functionScopes.set(k, fn.scope ?? parentScope);
+  }
+  const methodScopes = new Map<string, TypeScope>();
+  for (const t of opaqueNames) {
+    if (childTypes.has(t)) continue;
+    for (const m of Object.keys(opaque[t]?.methods ?? {})) {
+      const own = options.opaque !== undefined && Object.hasOwn(options.opaque, t) ? options.opaque[t].methods : undefined;
+      if (own !== undefined && Object.hasOwn(own, m)) continue;
+      const md = pe.methods.get(`${t}.${m}`);
+      if (md !== undefined) methodScopes.set(`${t}.${m}`, md.scope ?? parentScope);
+    }
+  }
   // f04 3.4: the parent's named types, less those the child declares.
   const childNamed = new Set((options.namedTypes ?? []).map((t) => t.name));
   const inheritedTypes = new Map([...pe.named].filter(([k]) => !childNamed.has(k)));
@@ -1204,8 +1228,10 @@ export function childEnv(parent: Env, options: InternalWithOptions = {}): Env {
     namedTypes: options.namedTypes,
     inheritedTypes,
     functions,
+    functionScopes,
     opaque,
     opaqueNames,
+    methodScopes,
     reject: options.reject ?? (p.reject !== undefined ? p.reject : [...pe.reject]),
     // Field by field: a limit the child does not give is the parent's (03 3.3.2).
     // A key whose value is undefined is not given, as in createEnv.
