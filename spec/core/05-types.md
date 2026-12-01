@@ -1029,7 +1029,7 @@ method.
 | 1. Count | The arguments must cover every required parameter, and must not be more than the parameters unless the last is a rest parameter. Otherwise `arity` on the whole call: the call has type `never`, each plain argument is synthesized, no lambda argument is checked, and the call is not checked further. For a `Call` this `arity` is a static rule (22.5) and the type rules do not report it. For a `MethodCall` (argument zero not counted) it is a type rule. At run time the shape test makes the same test at every `MethodCall` (13.2; `04-library.md` 2.2). |
 | 2. Plain arguments | Argument zero first for a method, then left to right: synth the argument to A and bind(P, A). An argument taken by a rest parameter `...rest: P[]` is bound, and in step 5 fitted, against P. |
 | 3. Lambda arguments | Left to right, each against its parameter's `Fn`, `(q1: Q1, ..., qn: Qn) => R`. A lambda with more than n parameters is `arity` on the lambda argument (for a const-bound lambda named as the argument, as `xs.map(f)`, on the `Ident` `f`), and the lambda is not checked; this `arity` is a static rule in a `Call` (22.5) and a type rule in a `MethodCall`. Replace each bound `Var` in the Qs by its solution. A `Var` still unbound in the Q of a parameter that the lambda declares is `cannot-infer` on the lambda, and the lambda is not checked. A lambda may declare fewer than n parameters; a `Var` unbound only in a Q for which the lambda declares no parameter is no error, and the body is checked. So `[1].reduce((a, x) => a, y => y)` is `cannot-infer` on the first lambda (it declares `a`, whose Q is the unbound `A`), and `[].reduce(() => {} - 0, () => 0)` checks the first lambda's body, which reports `kind` on `{}`. Bind each parameter of the lambda to its Q by 12.2 and 12.4. Synth the body to B. If R is `unknown`: 13.7. Otherwise bind(R, B); then, unless the seed rule fires (3a), B must fit R with every `Var` replaced by its solution, an unbound `Var` by `never` (`arg-mismatch` on the body; a fit that used any records a `dynamic` site on the body, 1.3). So `[1].flatMap(x => x)` is `arg-mismatch` on the body `x`: `int` does not fit `never[]`. For `map`, R is `U`: U gains B, and the fit holds. |
-| 3a. The seed rule | In step 3, when a `Var` X in R also occurs in a Q and already had a solution A0 before the body was checked, and B does not fit A0, or fits A0 only by a fit that used any: discard the diagnostics and sites of that check of the body, set the solution of X to Join(A0, B), and check the body once more under that solution. The second check binds nothing. Its body's type must fit the solution of R as it stands after the seed (`arg-mismatch` on the body; a fit that used any records a `dynamic` site on the body). When B fits A0 without using any, the rule does not fire, and step 3 goes on with its fit. So `xs.reduce((a, x) => [a], 0)` is `arg-mismatch` on `[a]`, and in `xs.reduce((a, x) => c ? blob : a + x, 0)` the second check gives `a` the type `any`, so `a + x` records its `dynamic` site. |
+| 3a. The seed rule | In step 3, when a `Var` X in R also occurs in a Q and already had a solution A0 before the body was checked, and B does not fit A0, or fits A0 only by a fit that used any: discard the diagnostics and sites of that check of the body, set the solution of X to Join(A0, B), and check the body once more under that solution. The second check binds nothing. Its body's type must fit the solution of R as it stands after the seed (`arg-mismatch` on the body; a fit that used any records a `dynamic` site on the body). When B fits A0 without using any, the rule does not fire, and step 3 goes on with its fit. So `xs.reduce((a, x) => [a], 0)` is `arg-mismatch` on `[a]`, and in `xs.reduce((a, x) => c ? blob : a + x, 0)` the second check gives `a` the type `any`, so `a + x` records its `dynamic` site. The second check adds the lambda's length to the text that 20.3 counts. When that passes its limit, the lambda argument is `check-limit`, the body is not checked again, and the check ends. |
 | 4. Bounds | For each `where V: B`, the solution of V must fit `float` or `string` for `ordered`, and must fit `float` for `number`. An unbound V has solution `never`. A failure is `arg-mismatch` on the whole call. A bound that holds only by a fit that used any records a `dynamic` site on the call. |
 | 5. Fit | Each plain argument, argument zero included, must fit its parameter type, with every `Var` replaced by its solution (an unbound `Var` by `never`), **through its form** (15.1). At each place of failure the code is `maybe-null` if the type there has null and something else, and fits once null is removed, else `arg-mismatch`. A type of exactly `null` is `arg-mismatch`, so `rate(null)` is `expected string, found null`. For the list method `indexOf`, 13.11 tests the argument against the receiver's element type. |
 | 6. Result | The result type, with each `Var` replaced by its solution, and an unbound `Var` by `never`. If the signature has `!`: a `value` site on the call for a library entry, a `host` site on the call for a host function or method. After `arg-mismatch` the call keeps this type. |
@@ -1107,7 +1107,7 @@ a lambda argument there is checked, not `lambda-to-lambda`
 | f as an argument of a method on an `any` receiver | Checked as if the lambda were written there, by 13.3: every parameter is bound to `any` and the body is synthesized, in the scope and under the facts where the lambda was written. Its sites are kept. So in ``const f = () => ``.l; m.r(f)`` with `m` of type `any`, the body is checked and `.l` on a string is `kind`. |
 | No use | A const-bound lambda whose name no `Call` and no argument in its scope refers to (a read of the name as a value does not count, nor a reference in its own body or defaults) is checked once, where it is written, with every parameter bound to `any`. The sites of that check are dropped. Its diagnostics stand. |
 | Static diagnostics in the body | Reported once, where the text stands, by 22, whether the lambda has no use, one use or many. A check of the body by the type rules reports none. |
-| Limits | Each use counts against the limits of 20.2 and 20.3. Passing either is `check-limit` on the use, which then has type `never`. |
+| Limits | Each use counts against the limits of 20.2 and 20.3. Passing either is `check-limit` on the use, which then has type `never`. Each use also adds its lambda's length to the text that 20.3 counts; passing that limit is `check-limit` on the use, and the check ends. |
 
 A use is checked by the lambda and its parameter types alone. An implementation
 may keep the outcome of a body's check under that key, and counts a use whose
@@ -1325,7 +1325,7 @@ by name; the code stays a type rule everywhere else
 | `arity` | Too few or too many arguments, or a lambda with too many parameters (22.5; at a `MethodCall`, 13.5) | The whole call; or the lambda argument: the `Lambda`, or the `Ident` that names a const-bound lambda | | `never` for the call; the lambda is not checked |
 | `arg-mismatch` | An argument that does not fit its parameter; a plain argument at an `Fn`; a lambda body that does not fit R with its `Var`s solved (13.5 step 3, 3a); a bound that does not hold (13.2, 13.5) | For a plain argument, each place of failure (15.1); else the lambda's body, or the whole call | | The signature's result type (13.5, step 6) |
 | `cannot-infer` | A `Var` still unbound in the Q of a parameter that the lambda declares (13.5) | The lambda | | The lambda is not checked. |
-| `check-limit` | A limit of 20 is passed | The use of a const-bound lambda; the node whose type is too deep (20.4); for a type over the size limit, the node of the table of 20.7: the expression, the call, or for a name bound by a pattern with a default, the value bound | | `never` |
+| `check-limit` | A limit of 20 is passed | The use of a const-bound lambda; for the text limit of 20.3, the use or the lambda argument whose check passes it, and then the check ends; the node whose type is too deep (20.4); for a type over the size limit, the node of the table of 20.7: the expression, the call, or for a name bound by a pattern with a default, the value bound | | `never` |
 | `duplicate-case` | A `match` literal equal to an earlier one (22.8) | The later literal | | The literal is ignored. |
 | `unreachable-arm` | An arm after `_` (22.8) | The arm | | The arm is checked and joined. |
 | `recursion-needs-types` | A `const`-bound lambda refers to its own name in its body or its defaults (22.5); with F17, one whose parameters and result do not all carry a type (`spec/packages/f17-recursion.md` 11.2) | Its first such reference: the name of the `Call`, or the `Ident` | | `never` for a `Call`. Plain arguments are synthesized; a lambda argument there is not checked. |
@@ -1621,11 +1621,52 @@ the `const` lines in order, the children of a node left to right, a call's plain
 arguments before its body, and a lambda argument at step 3 of 13.5. A use met
 while a body is checked is counted at that point, each time that body is
 checked, also when an implementation reuses a kept check. A check that the seed
-rule discards (13.5 step 3a) keeps its counts. Every use past the 1,000th is
-`check-limit` on the use, and has type `never`. The check of an unused
-const-bound lambda is not a use, but the uses met in it count. So 1,001 calls of
-one const-bound lambda written one after another give `check-limit` on the last
-call, and on nothing else.
+rule discards (13.5 step 3a) keeps its counts. The second check that the seed
+rule makes of a const-bound lambda named at the call is one more body check,
+and counts 1 more: 501 calls `xs.reduce(f, 0)` whose seed rules all fire check
+the body of `f` 1,002 times, and the 501st is `check-limit` on its `f`. Every
+use past the 1,000th is `check-limit` on the use, and has type `never`. The
+check of an unused const-bound lambda is not a use, but the uses met in it
+count. So 1,001 calls of one const-bound lambda written one after another give
+`check-limit` on the last call, and on nothing else.
+
+**Lambda text.** The count of uses does not bound the checker's work. One use
+may check a long body, and the seed rule (13.5 step 3a) checks a body twice, so
+a nest of n calls whose seed rules all fire checks its innermost body 2^n times
+with no use at all. So a program may check at most **4,194,304** code points of
+lambda text, counted by these two events.
+
+| Event | Adds |
+| --- | --- |
+| A check that counts 1 above | The length of the lambda whose body it checks |
+| The second check that the seed rule makes, when it checks a body | The length of the lambda whose body it checks: the one written as the argument, or the const-bound lambda named there |
+
+1. The **length** of a lambda is the number of code points of the source in the
+   span of its `Lambda` node (`01-language.md` 4.3), from the first of its
+   first token to the last of its last. White space and comments between them
+   count.
+2. An event adds its length when its check of the body begins, in the order of
+   the walk above. A check that is both events adds it once: the second check
+   of a const-bound lambda named at the call counts 1 as a use, and adds the
+   length once. A length added in a check that the seed rule discards stays
+   added. An implementation that reuses a kept check adds what that check
+   added, event by event.
+3. The first check of a lambda written as an argument adds nothing. Its text
+   is part of the text that holds it, and is checked as often as that text is.
+4. A use that is `check-limit` by the count above or by 20.2 checks no body and
+   adds nothing.
+5. The event that takes the sum past 4,194,304 is `check-limit`, with the
+   template `text`: on the node a `check-limit` of the count above is on, or
+   for a second check on the lambda argument (13.5 step 3). The body is not
+   checked. **The check ends**: its diagnostics are this one alone. The
+   diagnostics of the static rules stand.
+
+So a lambda of 8,192 code points may be used 512 times, and the 513th use is
+`check-limit`. `xs.reduce((a0, x0) => "s", 0)`, with `xs` of type `int[]`, fires
+the seed rule: the seed is an `int` and the body a string. Twenty of them, each
+the body of the callback before it, are 543 code points and would check the
+innermost body 1,048,576 times. The program is `check-limit` on the callback
+whose second check takes the sum past 4,194,304, and nothing more is checked.
 
 ### 20.4 Type depth
 

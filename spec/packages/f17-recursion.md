@@ -90,6 +90,9 @@ limits), F1 (`spec/packages/f01-host-types.md`), F2
 | `05-types.md` 2.5 and 20.7 | A reference has depth 0 and size 1 (12.6) |
 | `05-types.md` 3.9 | A reference prints by its name (12.6) |
 | `05-types.md` 4.1, 4.2, F4 6.2, F5 2.5 | Fits, Equal, Join and disjoint follow references, coinductively, in a fixed order, with a bound of 4,096 pairs (12.5) |
+| F5 4.5 and 5.4 | Unite with a reference: the Join, then the union of the variants unfolded, each a named computation (12.5 item 9) |
+| `05-types.md` 10.5, F4 6.4, F5 5.4 | A computation that a rule of facts makes has an outcome past the bound of pairs, and is not `check-limit` (12.5 item 10) |
+| F4 6.4 item 3 | Two facts about types with a reference are the same when the types are identical as written (12.5 item 10) |
 | `05-types.md` 20.6 | The depth of a type no longer bounds those computations; the bound does (12.5 item 7) |
 | `05-types.md` 10.3, F4 6.2 | Truthy, Falsy, nonnull and without with a reference (12.5 item 8) |
 | F4 4.4 items 2 and 5, F4 5.4 item 4, F4 7.1 item 2 | A walk follows the data; the conformance function stops past the default depth limit (12.7) |
@@ -460,7 +463,9 @@ These join the rules of `05-types.md` 11.2.
      nothing when B has no list alternative, and then A0;
    - the body is checked once more under it, binds nothing, and its type must
      fit R under the new solution (`arg-mismatch` on the body; a fit that used
-     any records a `dynamic` site on the body).
+     any records a `dynamic` site on the body). This second check adds the
+     lambda's length to the text that `05-types.md` 20.3 counts, as the
+     second check of `reduce` does.
 
    For `reduce`, whose R is its `Var`, this reading is the rule as 13.5 states
    it.
@@ -558,7 +563,7 @@ guard is a place of the last row of its table.
 | `suite/recursion/guards-syntax.json` | The grammar of 2.1, the errors of 2.4 with F8's messages, levels |
 | `suite/recursion/guards-check.json` | The checker of 4.2 and 4.3: types, sites, coverage, facts, with F5 and F14 |
 | `suite/recursion/walk-run.json` | `walk`: values, steps, units, failures, limits, depth, traces, the static rules |
-| `suite/recursion/walk-check.json` | `walk`: types and sites, the seed rule |
+| `suite/recursion/walk-check.json` | `walk`: types and sites, the seed rule, and its second check against the lambda text of `05-types.md` 20.3 |
 | `suite/recursion/analysis.json` | Analysis of guards and of `walk` (F2) |
 | `suite/recursion/tools-format.json` | The formatter of 7.1 (F12) |
 | `suite/recursion/tools-assist.json` | Completion and hover of 7.2 (F12) |
@@ -570,7 +575,7 @@ guard is a place of the last row of its table.
 | `suite/recursion/tools-e1-format.json` | The formatter on a typed recursive lambda (F12) |
 | `suite/recursion/tools-e1-assist.json` | Hover and completion at a self-reference (11.7, F12) |
 | `suite/messages-recursion.json` | The entries of `circular-type` and of the template `pairs` of `check-limit` (9), and the five templates of step E3 (13.5), with their cases |
-| `suite/recursion/e2-static.json` | Recursive type lines: what resolves, `circular-type`, failures in a component, `name-clash` and `duplicate-name` (12.2, 12.3) |
+| `suite/recursion/e2-static.json` | Recursive type lines: what resolves, `circular-type` with its four templates, failures in a component, `name-clash` and `duplicate-name` (12.2, 12.3) |
 | `suite/recursion/e2-check.json` | The checker with recursive types: messages, fits, joins, narrowing, depth, the bound of 4,096 and the order of visits (12.5, 12.6) |
 | `suite/recursion/e2-run.json` | Runs over recursive data: the uses of `18` 4, `as` and `is`, the depth limit, conform cases (12.7) |
 | `suite/recursion/e2-declare.json` | Recursive named types of an environment, schemas with a `$ref` cycle and the order of their mapping, `name-clash`, the description (12.4) |
@@ -627,12 +632,16 @@ parameter (13.2 rule 2).
 Step E2 adds to the file `suite/messages-recursion.json` the entry of one
 code, and one template to an entry of `suite/messages-check.json`, as
 `suite/messages-entry-points.json` does (F16 9.1): the same code, params of
-the same kinds, a new template name.
+the same kinds, a new template name. The templates `field` and `any` of
+`circular-type` came later, with 12.2 item 6's rule for the fields of a
+union and with 12.2 item 9 (`15-build-rulings.md` R412, R413).
 
 | Code | Phase | Template | Text | Parameters |
 | --- | --- | --- | --- | --- |
 | `circular-type` | `check` | `direct` | `{name} refers to itself outside any list, map or record` | `name` (word): the line's name (12.2 item 3) |
 | `circular-type` | `check` | `union` | `{name} shares a kind with another type of its union; give the union a type line of its own` | `name` (word): the reference (12.2 item 6) |
+| `circular-type` | `check` | `field` | `{name} shares a kind with another type of the same field in another variant; give the field one type in every variant, or another key in one of them` | `name` (word): the reference (12.2 item 6, the fields of a union) |
+| `circular-type` | `check` | `any` | `{name} refers to itself, but its type is any; remove any from it, or write any alone` | `name` (word): the line's name (12.2 item 9) |
 | `check-limit` | `check` | `pairs` | `comparing the types here takes more than 4096 pairs of types` | none (12.5 item 7) |
 
 With step E2 the catalog has 32 check codes: F8's 30, F16's `name-clash` and
@@ -992,7 +1001,8 @@ among them. A reference whose definition is known is **complete**.
    A reference of the component being resolved is never complete there: its
    definition is set when every item of the component is resolved. A Join
    that meets such a reference keeps it beside the other side's alternatives
-   (12.5 item 4, step 3).
+   (12.5 item 4, step 3). The Joins of flat(U), for a union U of the text,
+   are such Joins (item 6).
 6. **A reference beside a type of its kind.** When the definitions of a
    component are set, a reference that shares a kind other than null with
    another alternative of a type where it stands, at any depth of a
@@ -1007,18 +1017,49 @@ among them. A reference whose definition is known is **complete**.
    the references among its alternatives in the order printed (12.6), then the
    list's element, then each record, by the order of F5's variants, with its
    fields in key order and then its rest. A reference is not followed.
-7. **Failure.** A line fails when its text has a diagnostic, when item 3 or
-   item 6 reports it, when it names a failed line of another component, or
-   when another line of its component fails. A component in which a line has
-   an undefined name or a cycle with no guard, or names a failed line of
-   another component, is not resolved: the rest of its lines' texts give no
-   diagnostic. A name of a failed line of another component is
+
+   **The fields of a union.** A read of a field of a union reads flat(U) (F5
+   2.3), where a key's type is the Join of its types in the variants. For a
+   union of a definition that Join is made while the component is resolved,
+   by 12.5 item 4 step 3, and flat(U) is that Join. So the rule holds for
+   flat(U) too, for each union U at any depth of a definition: a reference
+   that shares a kind other than null with another alternative of a type
+   where it stands, at any depth of flat(U), is `circular-type`, template
+   `field`, on the line's name, with the reference as `name`; `bad-type` in
+   an environment. So `type Root = {k: "a", x: Root} | {k: "b", x: {y:
+   int}}` is `circular-type`: across the variants the field `x` is Root or a
+   record, and Root is a record too. The fix is one type for the field in
+   every variant, or another key for it in one of them: a type line for
+   the record does not help, since its name stands for the record (item 4).
+   `type Root = {k: "a", x: Root} | {k: "b", x: int}` checks, and its `x`
+   reads as `int | Root`. The walk takes flat(U) after the variants of U: its fields in key
+   order and then its rest, each as a type before its parts. A line reports
+   one diagnostic by this item: the first reference its walk meets
+   (`15-build-rulings.md` R412).
+7. **Failure.** A line fails when its text has a diagnostic, when item 3,
+   item 6 or item 9 reports it, when it names a failed line of another
+   component, or when another line of its component fails. A component in
+   which a line has an undefined name or a cycle with no guard, or names a
+   failed line of another component, is not resolved: the rest of its lines'
+   texts give no diagnostic. A name of a failed line of another component is
    `undefined-name` there (F16 3.1 item 5). A line that fails because another
    line of its component failed has no diagnostic of its own. Items 2 and 3
    both report in one component: `type Aa = {b: Bb, x: Nope}; type Bb = Bb |
    Aa` has `undefined-name` on Nope and `circular-type` on Bb.
 8. **What a line declares.** A recursive line declares its reference; another
    line declares its type. A failed line declares nothing (F16 3.1 item 5).
+9. **A definition that is `any`.** `any` among the alternatives is `any`
+   alone (`05-types.md` 3.4), so `type Weird = any | Weird[]` has the
+   definition `any`. When the definitions of a component are set, a recursive
+   item whose definition is `any` is an error: `circular-type`, template
+   `any`, on the line's name, with the line's name as `name`; `bad-type` in
+   an environment. Each such line of the component has it. Item 6 is not
+   applied to a component that has such a line, so its other lines fail with
+   no diagnostic of their own (item 7). The `any` may come through a name:
+   `type Loose = any; type Deep = Loose | Deep[]` is `circular-type` on
+   Deep. An `any` at a guarded place is no error: `type Tree = {kids:
+   Tree[], meta: any}` checks. So no reference unfolds to `any`, and a type
+   is `any` only where it is written so (`15-build-rulings.md` R413).
 
 | Text | Outcome |
 | --- | --- |
@@ -1027,6 +1068,10 @@ among them. A reference whose definition is known is **complete**.
 | `type Json = null \| bool \| float \| string \| Json[] \| map<Json>` | Recursive. Each use of Json is guarded |
 | `type Outer = Inner \| null; type Inner = {n: int}` | Neither is recursive. A line may name a later line |
 | `type Rows = Rows[] \| int[][]` | `circular-type`, `union`: the Join of the two lists puts Rows, a list, beside `int[]` |
+| `type Root = {k: "a", x: Root} \| {k: "b", x: {y: int}}` | `circular-type`, `field`: in flat(U) the field `x` puts Root, a record, beside `{y: int}` (item 6) |
+| `type Tree = {k: "leaf", sub: Tree[]} \| {k: "node", sub: {id: int}[]}` | `circular-type`, `field`: the element of `sub` in flat(U) is `{id: int} \| Tree` |
+| `type Expr = {k: "lit", v: float} \| {k: "neg", v: Expr}` | Recursive. In flat(U) `v` is `float \| Expr`, which shares no kind |
+| `type Weird = any \| Weird[]` | `circular-type`, `any`: the definition is `any` (item 9) |
 | `type Ping = {p: Pong, x: Nope}; type Pong = {q: Ping}` | `undefined-name` on Nope. Pong fails with no diagnostic |
 
 ### 12.3 Type lines
@@ -1113,9 +1158,12 @@ its component failed is `bad-type` too.
    each reference at its top replaced by that reference's definition. The
    replacement joins nothing: a definition that then has two alternatives of
    one kind other than null is `bad-type`, as a reference beside a type of
-   its kind is (12.2 item 6, R265). Then 12.2 item 6 is applied, and each
+   its kind is (12.2 item 6, R265). Then 12.2 item 9 and item 6 are applied:
+   a definition that is `any` fails, and so does a reference beside a type of
+   its kind, in a definition or in the flat of a union of one. Each
    definition's depth and size are tested (12.6). A failure is `bad-type`.
-   12.2 item 6 holds for the schema's own type too, which is no definition:
+   12.2 item 6 holds for the schema's own type too, which is no definition,
+   and for the flat of each union in it:
    `{"anyOf": [{"$ref": "#/$defs/node"}, {"type": "object", ...}]}`, with
    `node` a recursive object, puts a reference beside a record and is
    `bad-type`, so that every type a description prints reads back (R316).
@@ -1161,11 +1209,15 @@ named types, its variables' types and its signatures, at any depth.
 A rule of `05-types.md` that reads a type's alternatives, its kinds, its
 record, its element or its variants reads its unfolding. Merge, the reads of
 9.2, `kind`, the narrowing of 10.4 and F5's tag tests are such rules. Fits,
-Equal, Join and disjoint (F4 6.2) follow references by the rules below.
+Equal, Join, disjoint (F4 6.2) and Unite (F5 4.5) follow references by the
+rules below.
 
 1. **One computation.** A call of Fits, Equal, Join or disjoint by a rule of
    the checker is one computation. A Fits that a Join makes, as in item 4, is
-   part of the Join's computation.
+   part of the Join's computation. So is each Join, Fits or Equal that Core's
+   rule makes of the parts of the two types: the Join of two records joins
+   their fields in the computation of the Join of the records, and not in
+   one computation for each field (`15-build-rulings.md` R417).
 2. **Pairs.** A computation keeps the pairs it is in progress on, and the
    pairs that have failed in it. Two types are **identical as written** when
    they have the same alternatives, the same references and identical parts,
@@ -1191,7 +1243,7 @@ Equal, Join and disjoint (F4 6.2) follow references by the rules below.
 | 2 | A is `null` alone: B with `null` added. B is `null` alone: A with `null` added. `null` is added as written |
 | 3 | A or B has a reference that is not complete: A's alternatives and B's, joined by kind as Core's Join joins them, with every reference of both kept beside, unfolded nowhere (12.2 item 5) |
 | 4 | A and B are identical as written: A |
-| 5 | The unfolding of A or of B is `any`: `any` |
+| 5 | No rule. This step gave `any` when the unfolding of A or of B was `any`. No definition is `any` (12.2 item 9), so step 1 has decided every such Join. The step keeps its number, since other rules cite the steps after it |
 | 6 | A surely fits B: B. Else B surely fits A: A. A surely fits B when Fits(A, B) holds, in this computation, with no `any` used |
 | 7 | The pair (A, B) is in progress: `any` |
 | 8 | The pair is entered, as in item 3 step 5. Each reference of A that shares a kind other than null with B, and that B does not have, is unfolded, and so is each such reference of B. The two are joined by Core's rule. The references not unfolded stand beside the result |
@@ -1230,7 +1282,7 @@ Equal, Join and disjoint (F4 6.2) follow references by the rules below.
 
 | Where | Outcome |
 | --- | --- |
-| A rule of the checker | `check-limit`, template `pairs`, on the innermost node whose check is in progress. A fit that a `const` line makes after its value is checked is on the value; the fit of the program's result to the expected result is on the result. **The check ends**: its diagnostics are this one alone. The diagnostics of the static rules stand |
+| A rule of the checker, the rules of facts excepted (item 10) | `check-limit`, template `pairs`, on the innermost node whose check is in progress. A fit that a `const` line makes after its value is checked is on the value; the fit of the program's result to the expected result is on the result. **The check ends**: its diagnostics are this one alone. The diagnostics of the static rules stand |
 | A program type, a type line among them | `check-limit`, template `pairs`, on the program type, as F4 6.1 reports `check-limit` |
 | An environment, a schema, `TypeOf` | `bad-type`. The Equal of two recursive types of one name (12.4) is the exception: it counts as not equal, so `name-clash`. In a host function's signature it is `bad-signature`, as every error in a signature is (`03-host.md` 3.3.4; R317) |
 | A host's call of the type API (Fits, Join, Equal of a binding) | A binding rule: Go gives `false`, or an invalid type for Join |
@@ -1241,6 +1293,9 @@ Equal, Join and disjoint (F4 6.2) follow references by the rules below.
    next twice, take 4,095 entries to fit and never more than twelve pairs in
    progress. With the count, a computation's work and the depth of its native
    recursion are bounded by the bound times the work of one pair.
+   An implementation that keeps the result of a computation, or of a part of
+   one, to use it again counts the pairs that the computation enters without
+   it: a result kept changes no count.
 8. **Truthy, Falsy, nonnull and without.**
 
 | Rule | With a reference R |
@@ -1249,6 +1304,63 @@ Equal, Join and disjoint (F4 6.2) follow references by the rules below.
 | Falsy | Applied to R's unfolding |
 | nonnull | R is unfolded when its definition has `null`; otherwise it stays |
 | without(X, T) (F4 6.2) | Each reference of X that shares a kind with T, `null` included, is unfolded. The others stay |
+
+9. **Unite(A, B)** (F5 4.5) is made of the computations of this section, so
+   that it enters the same pairs in every implementation.
+
+| Step | Rule |
+| --- | --- |
+| 1 | J is Join(A, B) by item 4: one computation, the whole of it, also where step 3 or step 4 below replaces a part of J |
+| 2 | J is `any`: Unite(A, B) is J. Neither A nor B has a reference: the variants of step 3 are those of A's map alternative and of B's, as F5 4.5 takes them. A or B has a reference, and J was decided at one of steps 1 to 6 of item 4: Unite(A, B) is J. Otherwise step 8 decided J, and the variants are those of A's map alternative and of B's with the references unfolded that step 8 unfolded. A reference that step 8 did not unfold stands beside the result and gives no variant |
+| 3 | The variants are taken in order, A's before B's. Each is tested against the variants kept before it, in the order they were kept: Equal(kept, new) (item 5), references followed, each test a computation of its own. At the first test that holds the new variant is dropped and its tests stop; when none holds it is kept. A test of two records with no reference in either enters no pair |
+| 4 | When two or more variants are left and they form a tagged union (F5 2.1), Unite(A, B) is J with its map alternative replaced by that union. flat of the union is F5 2.3's, a Join of its variants folded from the left, each Join of the fold a computation of its own (item 4). Otherwise Unite(A, B) is J |
+
+| A | B | Unite(A, B) |
+| --- | --- | --- |
+| `Aa` | `Bb` | `{kids: Aa[], tag: "a"} \| {kids: Bb[], n: int, tag: "b"}`: step 8 unfolds both, and the two records form a union. It is the type that `Aa \| Bb` written is (12.2 item 5), and its flat is that type's: `kids` reads `{kids: any[], n?: int, tag: "a" \| "b"}[]` |
+| `Aa` | `{tag: "c"}` | `{kids: Aa[], tag: "a"} \| {tag: "c"}` |
+| `Aa` | `{m: int, tag: "a"}` | `{kids?: Aa[], m?: int, tag: "a"}`: the two share a tag string, so the map alternative is the Join's |
+| `Aa` | `Aa \| null` | `Aa \| null`, by step 6 |
+| `Aa` | `int` | `int \| Aa`: step 8 unfolds nothing |
+
+   Here `type Aa = {tag: "a", kids: Aa[]}` and `type Bb = {tag: "b", kids:
+   Bb[], n: int}`. So after `x is Aa || x is Bb` (F5 5.4) a test of `x.tag`
+   narrows `x` to one of the two records, as it does when neither type is
+   recursive (`15-build-rulings.md` R414). The Join of step 1 is made in
+   full though step 4 replaces its map alternative: a Unite never holds where
+   the Join of the same two types passes the bound.
+10. **A rule of facts never ends the check.** The rules that combine facts
+    and apply them (`05-types.md` 10.4, 10.5 and 13.8; F4 6.4; F5 5) make
+    computations of this section. One of them that passes the bound (item 7)
+    is not `check-limit`. It has the outcome below, and the check goes on.
+
+| Computation | Where | Past the bound |
+| --- | --- | --- |
+| Unite: its Join, an Equal of its step 3, a Join of the flat of its step 4 | T(d \|\| e) unites two conforms facts about one path (F4 6.4 item 4, F5 5.4) | There is no conforms fact about the path, as when a side has none |
+| Fits | A conforms fact {p: T} is applied: "the type of p already surely fits T" (F4 6.4) | It does not surely fit: p has the type T |
+| Fits, disjoint | A does-not-conform fact is applied: without tests whether an alternative or a variant surely fits T, or is disjoint from it (F4 6.2, F5 4.5) | The test does not hold: the alternative or the variant stays |
+| Join | The variants that without, hit or all leave form a union, and its flat is made (F5 2.3, 4.5 item 2) | without removes nothing: the path keeps its type. A test of a field (F5 5.2) gives no fact about the path, true or false, and an arm of a `match` on a field (F5 5.3) gives none: the subject keeps its type in that arm and in the arms after it |
+
+    The ∩ of `05-types.md` 10.5 makes no computation. Two facts are about
+    one type (F4 6.4 item 3) when the two types are identical as written
+    (item 2), or are the same by structure with no reference in either. So
+    with `type Aa = {x: Aa[]}` and `type Bb = {x: Bb[]}`, the facts {p: Aa}
+    and {p: Bb} are two facts, and `!(v is Aa) && !(v is Bb)` gives its false
+    branch no fact about `v` (`15-build-rulings.md` R418).
+
+    The tests that hit and all make of one variant (F5 4.5) compare a
+    field's type with a set of strings. No program is known in which one
+    passes the bound: a tag whose type is a chain of 4,200 named types is
+    tested within it (`ran`, the three implementations). Should one pass it,
+    the test of the field gives no fact, as in the last row.
+
+    Each outcome narrows less than the computation would have, so the
+    checker's promises hold. The rule is here because an implementation may
+    combine and apply facts when it first needs them or when it meets the
+    test, and a `check-limit` there would be on a node, or in a program, that
+    depends on which (`15-build-rulings.md` R416). The tests of `x is T` and
+    `x as T` themselves (F4 6.3) are rules of the checker on that node, and
+    are `check-limit` as item 7 says.
 
 ### 12.6 Depth, size and printing
 
@@ -1629,9 +1741,9 @@ same code and phase, params among that code's, new template names.
    `steps-exceeded`.
 6. **Counts.** This step adds no check code. With F4, F5, F8, F16 and F17 the
    check codes are 32: the 31 of F16 9.1 item 2 and step E2's `circular-type`
-   (9). Their templates are 81: the 72 of `suite/messages-check.json`, the 1
-   of `suite/messages-entry-points.json` and the 8 of
-   `suite/messages-recursion.json`, 3 of step E2 and 5 of this step.
+   (9). Their templates are 84: the 73 of `suite/messages-check.json`, the 1
+   of `suite/messages-entry-points.json` and the 10 of
+   `suite/messages-recursion.json`, 5 of step E2 and 5 of this step.
 
 ### 13.6 Analysis
 

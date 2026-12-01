@@ -21,7 +21,7 @@ import {
   ANY, BOOL, FLOAT, INT, NEVER, NULL, STRING, alternatives, depth, falsyPart, finiteValues, fits, fromNode, hasNull,
   hasOpaque, isAny, isNever, join, joinAll, kindCount, lit, listOf, merge, nonnull, overlap, record, recordValues,
   truthyPart, withNull, mapOf, opaque, hasAny, typeSize, SIZE_LIMIT, TypeAcc, surelyFits, disjoint, without, printType, unite, hitVariants, allVariants, variantsType, tagSetOf,
-  unfold, PairLimit, refType,
+  unfold, PairLimit, refType, pastBound,
 } from "./type.ts";
 import type { Alts, Field, Fit, Rec, Type, Union } from "./type.ts";
 import { CATALOG } from "../generated/messages.ts";
@@ -150,16 +150,41 @@ interface Mark {
   s: number;
 }
 
-export function check(program: A.Program, res: Resolution, env: CheckEnv, expected: Expected, staticDiags: Diagnostic[], source?: Source, entryExpected?: ReadonlyMap<string, Type>): CheckResult {
-  const c = new Checker(res, env);
+/** The most code points of lambda text a program checks (05 20.3, "Lambda text"). */
+export const TEXT_LIMIT = 4_194_304;
+
+/** The lambda text of 05 20.3 passed its limit, at a span: the check ends there. */
+class TextLimit extends Error {
+  readonly span: Span;
+  constructor(span: Span) {
+    super("the program checks more than 4194304 code points of lambda text");
+    this.span = span;
+  }
+}
+
+/**
+ * Check a program. `sourceLength`: the code points of its source, when the
+ * program's spans may pass its end, as in a program that assist repaired (f12
+ * 3.3); otherwise the length of `source`, if given.
+ */
+export function check(program: A.Program, res: Resolution, env: CheckEnv, expected: Expected, staticDiags: Diagnostic[], source?: Source, entryExpected?: ReadonlyMap<string, Type>, sourceLength?: number): CheckResult {
+  const c = new Checker(res, env, sourceLength ?? source?.length ?? Infinity);
   let t: Type;
   try {
     t = c.program(program, expected, entryExpected);
   } catch (e) {
-    if (!(e instanceof PairLimit)) throw e;
-    // f17 12.5 item 7: past the bound the check ends; its diagnostics are this one alone, and the static rules' stand.
-    const span = e.span ?? program.result?.span ?? program.span;
-    const diags: Diagnostic[] = [...staticDiags, { phase: "check", code: "check-limit", span: sp(span), message: catalogMessage("check-limit", "pairs", {}) }];
+    let span: Span;
+    let template: string;
+    if (e instanceof PairLimit) {
+      span = e.span ?? program.result?.span ?? program.span;
+      template = "pairs";
+    } else if (e instanceof TextLimit) {
+      span = e.span;
+      template = "text";
+    } else throw e;
+    // f17 12.5 item 7 and 05 20.3: past the bound of pairs, or past the limit of lambda text, the check ends;
+    // its diagnostics are this one alone, and the static rules' stand.
+    const diags: Diagnostic[] = [...staticDiags, { phase: "check", code: "check-limit", span: sp(span), message: catalogMessage("check-limit", template, {}) }];
     diags.sort((a, b) => a.span!.start - b.span!.start || a.span!.end - b.span!.end || cmp(a.code, b.code));
     return { type: NEVER, sites: [], diagnostics: diags, dynamicSpans: new Set(), hostSpans: new Set(), valueSpans: new Set(), types: c.typesOf(), slotTypes: c.slotTypesOf(), entryTypes: c.entryTypesOf() };
   }
@@ -318,15 +343,21 @@ class Checker {
   /** Package F16: a fit at an annotation, where a fit that uses `any` does not hold (f16 3.3). */
   private strict = false;
   private uses = 0;
+  /** The code points of lambda text checked so far (05 20.3, "Lambda text"). */
+  private text = 0;
   /** expanded nesting of a node = node.level + offset (20.2). */
   private offset = 0;
 
   /** Package F14: for each member, the host facts it is a member of (f14 1.1). */
   private readonly memberFacts = new Map<string, (readonly string[])[]>();
 
-  constructor(res: Resolution, env: CheckEnv) {
+  /** The end of the source: a span past it holds no text (05 20.3). */
+  private readonly sourceEnd: number;
+
+  constructor(res: Resolution, env: CheckEnv, sourceEnd: number) {
     this.res = res;
     this.env = env;
+    this.sourceEnd = sourceEnd;
     for (const f of env.facts ?? []) for (const m of new Set(f)) {
       if (!this.memberFacts.has(m)) this.memberFacts.set(m, []);
       this.memberFacts.get(m)!.push(f);
@@ -545,11 +576,15 @@ class Checker {
     if (pt === undefined || !this.fieldFactsHold(pt, fp.p)) return { t: [], f: [] };
     this.volatile++;
     const m = pt as Alts;
-    const hit = hitVariants(m, fp.key, strs);
-    const all = allVariants(m, fp.key, strs);
-    const yes: string[] = hit.length > 0 ? [this.typeFact("=", fp.p, variantsType(hit), true), fp.p] : [];
-    const no: string[] = all.length > 0 ? [this.typeFact("!", fp.p, variantsType(all), true)] : [];
-    return negated ? { t: no, f: yes } : { t: yes, f: no };
+    // f17 12.5 item 10: a rule of facts never ends the check. A computation of the test past the bound of pairs
+    // (hit, all, the type of the variants) gives the test no fact.
+    return pastBound(() => {
+      const hit = hitVariants(m, fp.key, strs);
+      const all = allVariants(m, fp.key, strs);
+      const yes: string[] = hit.length > 0 ? [this.typeFact("=", fp.p, variantsType(hit), true), fp.p] : [];
+      const no: string[] = all.length > 0 ? [this.typeFact("!", fp.p, variantsType(all), true)] : [];
+      return negated ? { t: no, f: yes } : { t: yes, f: no };
+    }, () => ({ t: [], f: [] }));
   }
 
   // ---- the facts of `is` (package F4, f04 6.4) ------------------------------
@@ -586,8 +621,11 @@ class Checker {
         const as = ca.get(tf.path)!;
         const other = cb.get(tf.path);
         if (as.length === 1 && other !== undefined && other.length === 1) {
-          // f05 5.4 item 1: Unite, not Join.
-          out.push(this.typeFact("=", tf.path, unite(tf.type, this.factTypes.get(other[0])!.type), tf.field || this.factTypes.get(other[0])!.field));
+          // f05 5.4 item 1: Unite, not Join. f17 12.5 item 10: a Unite past the bound of pairs, in any of its
+          // computations, gives no conforms fact about the path, as when a side has none.
+          const o = this.factTypes.get(other[0])!;
+          const u = pastBound<Type | null>(() => unite(tf.type, o.type), () => null);
+          if (u !== null) out.push(this.typeFact("=", tf.path, u, tf.field || o.field));
         }
         continue;
       }
@@ -604,8 +642,10 @@ class Checker {
       const tf = this.factTypes.get(k);
       if (tf === undefined || tf.path !== path) continue;
       const before = t;
-      if (tf.kind === "=") t = surelyFits(t, tf.type) ? t : tf.type;
-      else t = without(t, tf.type);
+      // f17 12.5 item 10: past the bound of pairs, p does not surely fit T and has the type T; in without, a test
+      // that passes it does not hold, and the alternative or variant stays.
+      if (tf.kind === "=") t = pastBound(() => surelyFits(t, tf.type), () => false) ? t : tf.type;
+      else t = without(t, tf.type, true);
       if (tf.field) {
         // A type a fact of a test of a field gave: such a fact is in force at p (f05 5.2 item 3).
         if (t === before || this.narrowedByField.has(t) === false) t = { ...t };
@@ -1296,13 +1336,24 @@ class Checker {
       let armFacts = facts;
       if (pt !== undefined && fp !== null && !isAny(pt)) {
         const allStrings = arm.literals.length > 0 && arm.literals.every((l) => l.kind === "String");
-        const hit = hitVariants(pt as Alts, fp.key, strs);
-        if (allStrings && strs.size > 0 && hit.length > 0) armFacts = this.withFacts(facts, [this.typeFact("=", fp.p, variantsType(hit), true), fp.p]);
+        const m = pt as Alts;
+        // f17 12.5 item 10: a rule of facts never ends the check. Past the bound of pairs, the arm's own fact is
+        // not given, and neither is the fact of its strings for the later arms.
+        const yes = pastBound(() => {
+          const hit = hitVariants(m, fp.key, strs);
+          return allStrings && strs.size > 0 && hit.length > 0 ? this.typeFact("=", fp.p, variantsType(hit), true) : null;
+        }, () => null);
+        if (yes !== null) armFacts = this.withFacts(facts, [yes, fp.p]);
         if (plain && strs.size > 0) {
-          const all = allVariants(pt as Alts, fp.key, strs);
-          if (all.length > 0) {
-            facts = this.withFacts(facts, [this.typeFact("!", fp.p, variantsType(all), true)]);
-            pt = without(pt, variantsType(all));
+          const no = pastBound(() => {
+            const all = allVariants(m, fp.key, strs);
+            if (all.length === 0) return null;
+            const t = variantsType(all);
+            return { key: this.typeFact("!", fp.p, t, true), left: without(m, t, true) };
+          }, () => null);
+          if (no !== null) {
+            facts = this.withFacts(facts, [no.key]);
+            pt = no.left;
           }
         }
       }
@@ -2159,6 +2210,8 @@ class Checker {
    */
   private lambdaUse(la: LambdaArg & { fn: null }, qs: Type[], f: Facts, level: number, again = false, callName = ""): { type: Type } | null {
     if (la.id === null) {
+      // 20.3 item 3: the first check of a lambda written as an argument adds no text; the seed rule's second does.
+      if (again) this.addText(la.lambda, la.span);
       const t = this.lambdaBody(la.lambda, qs.map((type) => ({ given: true, type })), f, "lib", callName);
       return { type: t };
     }
@@ -2167,7 +2220,9 @@ class Checker {
       la.lambda.params.forEach((p, i) => this.passed(p, qs[i] ?? NEVER));
       return { type: this.onceTypes.get(la.id) ?? NEVER };
     }
-    if (!again && !this.useLimit(la.lambda, level + 1, la.span)) return null;
+    // A use, and the seed rule's second check of a const-bound lambda named at the call too: it counts 1 as a use,
+    // and as both events of the lambda text adds the length once (20.3 item 2).
+    if (!this.useLimit(la.lambda, level + 1, la.span)) return null;
     const saved = this.offset;
     this.offset = level + 1 + this.offset + 1 - la.lambda.level;
     const t = this.lambdaBody(la.lambda, qs.map((type) => ({ given: true, type })), this.lambdaFacts.get(la.id) ?? NO_FACTS, "lib", callName);
@@ -2287,7 +2342,10 @@ class Checker {
     this.strict = saved;
   }
 
-  /** The limits of 20.2 and 20.3 at a use. False: `check-limit` was reported. */
+  /**
+   * The limits of 20.2 and 20.3 at a use. False: `check-limit` was reported.
+   * A use that passes both adds its lambda's text (20.3), which may end the check.
+   */
   private useLimit(l: A.Lambda, useLevel: number, span: Span): boolean {
     this.uses++;
     const expanded = useLevel + this.offset;
@@ -2296,7 +2354,21 @@ class Checker {
       else this.say("check-limit", span, "nesting", { name: this.res.lambdaNames?.get(this.res.lambdas.indexOf(l)) ?? "" });
       return false;
     }
+    this.addText(l, span);
     return true;
+  }
+
+  /**
+   * An event of the lambda text (05 20.3): a check of l's body begins, and
+   * adds l's length, the code points of the source in the span of its
+   * `Lambda` node. Spans are code-point offsets, so the length is their
+   * difference; a token that assist's repair inserted stands past the end of
+   * the source and adds nothing. The event that takes the sum past the limit
+   * is `check-limit`, template `text`, at `span`, and the check ends.
+   */
+  private addText(l: A.Lambda, span: Span): void {
+    this.text += Math.max(0, Math.min(l.span.end, this.sourceEnd) - l.span.start);
+    if (this.text > TEXT_LIMIT) throw new TextLimit(sp(span));
   }
 
   private lambdaBody(l: A.Lambda, args: { given: boolean; type: Type }[], f: Facts, mode: Mode = "call", callName = ""): Type {

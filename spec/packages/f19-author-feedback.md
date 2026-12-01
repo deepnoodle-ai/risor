@@ -414,7 +414,7 @@ entries for `undefined-name`, `undefined-function`, `no-method`, `kind` and
 
 1. **Counts.** With this package the catalog has 62 `parse` codes with 103
    templates: F8's 60 and 99, and the 2 and 4 of 4.3. It has 32 check codes,
-   unchanged, with 86 templates: the 81 of F17 13.5 item 6, and the 5 of 2
+   unchanged, with 89 templates: the 84 of F17 13.5 item 6, and the 5 of 2
    and 3.5. The `run` phase is unchanged: 19 codes and 64 templates.
 2. Section 3.4 chooses the hint templates. F8 3.5 chooses every other.
 

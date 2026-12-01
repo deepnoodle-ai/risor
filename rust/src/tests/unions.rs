@@ -72,6 +72,28 @@ fn a_test_of_the_tag_narrows() {
 }
 
 #[test]
+fn the_right_operand_of_and_reads_the_unite_of_or() {
+    // F4 6.4 item 4, F5 5.4: T(d || e) holds {v: Unite(Ab, Bb)}, in a chain
+    // of operators as in a test of `if`.
+    let env = Env::builder().var_record("{v: any}").build().unwrap();
+    let types = "type Ab = {tag: \"a\"}; type Bb = {tag: \"b\", n: int}; ";
+    for tail in [
+        "(v is Ab || v is Bb) && v.n > 0",
+        "if ((v is Ab || v is Bb) && true) { v.n } else { 0 }",
+    ] {
+        let p = crate::parse(&format!("{types}{tail}")).unwrap();
+        let e = env.check(&p, &crate::Expected::None).unwrap_err();
+        assert_eq!(e.diagnostics[0].code, "maybe-absent", "{tail}");
+    }
+    let p = crate::parse(&format!(
+        "{types}(v is Ab || v is Bb) && v.tag == \"b\" && v.n > 0"
+    ))
+    .unwrap();
+    let r = env.check(&p, &crate::Expected::None).unwrap();
+    assert_eq!(r.ty.to_string(), "bool");
+}
+
+#[test]
 fn a_schema_union_round_trips_through_a_description() {
     let schema = r#"{"oneOf": [{"type": "object", "properties": {"kind": {"const": "a"}}, "required": ["kind"]},
                      {"type": "object", "properties": {"kind": {"const": "b"}}, "required": ["kind"]}]}"#;

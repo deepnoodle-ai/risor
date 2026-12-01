@@ -495,6 +495,47 @@ impl Cx {
     /// unfolded; the two are joined by Core's rule; the other references
     /// stand beside.
     fn join_entered(&mut self, a: &Ty, b: &Ty) -> Step<Ty> {
+        let (x, y, kept) = Self::unfold_pair(a, b);
+        let mut out = self.join_core(&x, &y)?;
+        if !out.any {
+            out.refs.extend(kept);
+        }
+        Ok(out)
+    }
+
+    /// Join(A, B) by 12.5 item 4, and whether step 8 decided it: what step 2
+    /// of Unite reads (F17 12.5 item 9). Steps 1 to 7 are `join`'s; at the
+    /// top of a computation no pair is in progress, so a pair met at step 7
+    /// is entered.
+    pub(super) fn join_traced(&mut self, a: &Ty, b: &Ty) -> Step<(Ty, bool)> {
+        let incomplete = a.refs.iter().chain(&b.refs).any(|r| !r.complete());
+        if a.any
+            || b.any
+            || a.is_never()
+            || b.is_never()
+            || (a.refs.is_empty() && b.refs.is_empty())
+            || a.is_exactly_null()
+            || b.is_exactly_null()
+            || incomplete
+            || a == b
+            || a.view().any
+            || b.view().any
+        {
+            return Ok((self.join(a, b)?, false));
+        }
+        if self.fits(a, b)? == Some(false) {
+            return Ok((b.clone(), false));
+        }
+        if self.fits(b, a)? == Some(false) {
+            return Ok((a.clone(), false));
+        }
+        Ok((self.decide(Kind::Join, a, b)?.ty(), true))
+    }
+
+    /// The two sides of step 8 of 12.5 item 4: each reference of one side
+    /// that shares a kind other than null with the other side, and that the
+    /// other side does not have, unfolded; and the references kept beside.
+    pub(super) fn unfold_pair(a: &Ty, b: &Ty) -> (Ty, Ty, BTreeSet<super::Ref>) {
         let (ka, kb) = (Kinds::of(a), Kinds::of(b));
         let mut kept: BTreeSet<super::Ref> = BTreeSet::new();
         let mut x = a.without_refs();
@@ -521,15 +562,9 @@ impl Cx {
                 }
             }
         }
-        let refs_x = std::mem::take(&mut x.refs);
-        let refs_y = std::mem::take(&mut y.refs);
-        let mut out = self.join_core(&x, &y)?;
-        if !out.any {
-            out.refs.extend(kept);
-            out.refs.extend(refs_x);
-            out.refs.extend(refs_y);
-        }
-        Ok(out)
+        kept.extend(std::mem::take(&mut x.refs));
+        kept.extend(std::mem::take(&mut y.refs));
+        (x, y, kept)
     }
 
     /// Core's Join of two types with no reference at their top, whose parts
@@ -720,7 +755,7 @@ impl Cx {
     /// Two records' keys in code point order, each once, each field's mark
     /// before its type, then the rests (12.5 item 6): a key that one lacks
     /// ends the test where the order meets it, after the keys before it.
-    fn equal_rec(&mut self, x: &Rec, y: &Rec) -> Step<bool> {
+    pub(super) fn equal_rec(&mut self, x: &Rec, y: &Rec) -> Step<bool> {
         let (mut xs, mut ys) = (x.fields.iter().peekable(), y.fields.iter().peekable());
         loop {
             match (xs.peek(), ys.peek()) {

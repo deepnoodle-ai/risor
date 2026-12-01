@@ -15,18 +15,35 @@ func (c *checker) synth(n syntax.Node, fs facts) *types.Type {
 	return t
 }
 
-// pairStop ends a check whose computation passed the pair bound of F17
-// 12.5, at the innermost node whose check was in progress.
-type pairStop struct{ sp syntax.Span }
+// stopCheck ends a check with one check-limit diagnostic: of template
+// pairs, for a computation past the pair bound of F17 12.5, at the
+// innermost node whose check was in progress; of template text, for the
+// lambda text of 20.3, at the use or lambda argument that passed it.
+type stopCheck struct {
+	sp   syntax.Span
+	tmpl string
+}
 
 // catchPairs turns a computation past the pair bound into the end of the
 // check, at node n.
 func (c *checker) catchPairs(n syntax.Node) {
 	if r := recover(); r != nil {
 		if _, ok := r.(*types.PairLimit); ok {
-			panic(pairStop{n.Span()})
+			panic(stopCheck{n.Span(), "pairs"})
 		}
 		panic(r)
+	}
+}
+
+// addText adds the length of lambda l, the code points in the span of its
+// Lambda node, to the lambda text that 20.3 counts: at a check that counts
+// one use, or at the seed rule's second check of a body. The event that
+// takes the sum past MaxText ends the check, with check-limit on at.
+func (c *checker) addText(at syntax.Node, l *syntax.Lambda) {
+	sp := l.Span()
+	c.text += sp.End - sp.Start
+	if c.text > MaxText {
+		panic(stopCheck{at.Span(), "text"})
 	}
 }
 
@@ -689,10 +706,12 @@ func (c *checker) match(n *syntax.Match, fs facts) *types.Type {
 		if isPath && kept == 1 && keptNull && !a.Default {
 			armFs = armFs.with(c.nullFacts(p)) // F14 4.3: the arm of null alone
 		}
-		if fok && allStrings && len(strs) > 0 {
-			if h := types.Hit(mi, fkey, strs); !h.IsNever() {
-				armFs = af.with(facts{{p: fp, kind: factConforms, t: h, field: true}, nn(fp)})
-			}
+		hitT, allT := types.Never, types.Never
+		if fok && len(strs) > 0 {
+			hitT, allT = types.HitAll(mi, fkey, strs)
+		}
+		if allStrings && !hitT.IsNever() {
+			armFs = af.with(facts{{p: fp, kind: factConforms, t: hitT, field: true}, nn(fp)})
 		}
 		if guarded {
 			// F17 4.2, 4.3: the guard is tested under the arm's facts, its
@@ -706,11 +725,9 @@ func (c *checker) match(n *syntax.Match, fs facts) *types.Type {
 			continue
 		}
 		arms = append(arms, c.synth(a.Result, armFs))
-		if fok && len(strs) > 0 {
-			if at := types.All(mi, fkey, strs); !at.IsNever() {
-				af = af.with(facts{{p: fp, kind: factNotConforms, t: at, field: true}})
-				mi = types.MarkTested(types.WithoutType(mi, at))
-			}
+		if !allT.IsNever() {
+			af = af.with(facts{{p: fp, kind: factNotConforms, t: allT, field: true}})
+			mi = types.MarkTested(types.WithoutType(mi, allT))
 		}
 		if listsNull && isPath {
 			af = af.with(facts{nn(p)})
@@ -800,6 +817,7 @@ func (c *checker) constLine(k *syntax.Const, fs facts) {
 					c.m(useTmpl(c.uses), word("name", np.Name)).diag("check-limit", lam.Span())
 					return
 				}
+				c.addText(lam, lam)
 				c.withLambda(lam, info, base, func() {
 					c.bindArgs(lam, nil, nil, fs)
 					info.result = c.resultOf(lam, c.synth(lam.Body, fs), formAnnot)
@@ -1176,10 +1194,11 @@ func (c *checker) fieldFactsOk(q syntax.Node, ss []string) (t, f facts, ok bool)
 	if !ok {
 		return nil, nil, false
 	}
-	if h := types.Hit(m, key, ss); !h.IsNever() { // item 6: no fact with no variant
+	h, a := types.HitAll(m, key, ss)
+	if !h.IsNever() { // item 6: no fact with no variant
 		t = facts{{p: p, kind: factConforms, t: h, field: true}, nn(p)}
 	}
-	if a := types.All(m, key, ss); !a.IsNever() {
+	if !a.IsNever() {
 		f = facts{{p: p, kind: factNotConforms, t: a, field: true}}
 	}
 	return t, f, true

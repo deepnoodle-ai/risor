@@ -460,6 +460,22 @@ function compute<T>(f: (c: Comp) => G<T>): T {
   }
 }
 
+/**
+ * A computation, or several, that a rule of facts makes (f17 12.5 item 10):
+ * past the bound of pairs it has the outcome `past`, with no diagnostic, and
+ * the check goes on. Inside a computation in progress the bound is that
+ * computation's, and passing it ends that one.
+ */
+export function pastBound<T>(f: () => T, past: () => T): T {
+  if (current !== null) return f();
+  try {
+    return f();
+  } catch (e) {
+    if (e instanceof PairLimit) return past();
+    throw e;
+  }
+}
+
 const keysMemo = new WeakMap<Rec, string[]>();
 
 /** A record's keys in code point order. */
@@ -617,8 +633,14 @@ function nullAlone(t: Alts): boolean {
   return t.null === true && t.refs === undefined && kindsOf(t).size === 0;
 }
 
-/** Join with references (f17 12.5 item 4), in its steps. */
-function* joinG(c: Comp, a: Type, b: Type): G<Type> {
+/** Where step 8 of a Join decided it: the two types with the references unfolded that it unfolded (f17 12.5 item 9). */
+interface Step8 {
+  a?: Alts;
+  b?: Alts;
+}
+
+/** Join with references (f17 12.5 item 4), in its steps. `s8`, for the Join of a Unite: set when step 8 decides it. */
+function* joinG(c: Comp, a: Type, b: Type, s8?: Step8): G<Type> {
   // 1.
   if (isAny(a) || isAny(b)) return ANY;
   if (a === b && !hasDesc(a)) return a;
@@ -633,7 +655,7 @@ function* joinG(c: Comp, a: Type, b: Type): G<Type> {
   if (hasIncomplete(a) || hasIncomplete(b)) return (yield join0G(c, withoutRefs(a), withoutRefs(b), refsUnion(a.refs, b.refs))) as Type;
   // 4.
   if (c.tid(a) === c.tid(b)) return a;
-  // 5.
+  // 5. No rule: no definition is `any` (f17 12.2 item 9, R413), so no unfolding is. The test below is a guard only.
   const ua = unfold(a);
   const ub = unfold(b);
   if (isAny(ua) || isAny(ub)) return ANY;
@@ -652,7 +674,13 @@ function* joinG(c: Comp, a: Type, b: Type): G<Type> {
   const b2 = unfoldSome(b, (r) => !(a.refs ?? []).includes(r) && r.def !== undefined && shares(kindsOf(r.def), ka));
   let out: Type;
   if (isAny(a2) || isAny(b2)) out = ANY;
-  else out = (yield join0G(c, withoutRefs(a2), withoutRefs(b2), refsUnion(a2.refs, b2.refs))) as Type;
+  else {
+    if (s8 !== undefined) {
+      s8.a = a2;
+      s8.b = b2;
+    }
+    out = (yield join0G(c, withoutRefs(a2), withoutRefs(b2), refsUnion(a2.refs, b2.refs))) as Type;
+  }
   c.joinOn.delete(key);
   return out;
 }
@@ -1721,8 +1749,13 @@ function* recordsDisjointG(c: Comp, r: Rec, s: Rec): G<boolean> {
  * without(X, T): what is left of X when a value of type X does not conform to
  * T (f04 6.2). f17 12.5 item 8: each reference of X that shares a kind with T,
  * null included, is unfolded; the others stay.
+ *
+ * `facts`: without is applied for a does-not-conform fact (f17 12.5 item 10).
+ * A test of an alternative or a variant that passes the bound of pairs does
+ * not hold, and the alternative or variant stays. The flat of the variants
+ * left is a computation too; past the bound every variant stays.
  */
-export function without(x0: Type, t: Type): Type {
+export function without(x0: Type, t: Type, facts = false): Type {
   if (isAny(x0)) return x0;
   let x: Type = x0;
   let keep: readonly Ref[] | undefined;
@@ -1736,7 +1769,7 @@ export function without(x0: Type, t: Type): Type {
     x = withoutRefs(x);
   }
   const out: Mutable = {};
-  const keep1 = (alt: Alts) => !surelyFits(alt, t);
+  const keep1 = (alt: Alts) => (facts ? pastBound(() => !surelyFits(alt, t), () => true) : !surelyFits(alt, t));
   if (x.null && keep1(NULL)) out.null = true;
   if (x.bool && keep1(BOOL)) out.bool = true;
   if (x.num && keep1({ num: x.num })) out.num = x.num;
@@ -1754,10 +1787,15 @@ export function without(x0: Type, t: Type): Type {
   if (x.map) {
     // f05 4.5: the map alternative loses each variant that surely fits T.
     const left = variantsOf(x).filter((v) => keep1({ map: v }));
-    if (left.length === variantsOf(x).length) {
+    const all = () => {
       out.map = x.map;
       if (x.union) out.union = x.union;
-    } else if (left.length > 0) Object.assign(out, variantsType(left));
+    };
+    if (left.length === variantsOf(x).length) all();
+    else if (left.length > 0) {
+      if (facts) pastBound<unknown>(() => Object.assign(out, variantsType(left)), all);
+      else Object.assign(out, variantsType(left));
+    }
   }
   if (x.opaque) {
     const names = [...x.opaque].filter((n) => keep1(opaque(n)));
@@ -1822,14 +1860,29 @@ export function findTag(recs: readonly Rec[]): string | null {
 
 const flatMemo = new WeakMap<Union, Rec>();
 
-/** flat(U) (f05 2.3). */
+/**
+ * flat(U) (f05 2.3): the Join of the variants folded from the left, each Join
+ * of the fold one computation (f17 12.5 items 1 and 9). It is made once, when
+ * the union is, and is a part of the type from then on.
+ */
 function flatOf(u: Union): Rec {
   let f = flatMemo.get(u);
   if (f === undefined) {
-    f = u.variants.reduce((x, y) => joinRec(x, y));
+    f = joinRecs(u.variants);
     flatMemo.set(u, f);
   }
   return f;
+}
+
+/**
+ * The Join of records folded from the left (f05 2.3, 4.5 item 2). With a
+ * reference in either record, each Join of the fold is one computation by
+ * f17 12.5 item 4, as the Join of the two types whose map alternatives they
+ * are: Core's record Join would make a computation of each field's Join, and
+ * count the pairs of each apart (f17 12.5 item 7, R417).
+ */
+function joinRecs(recs: readonly Rec[]): Rec {
+  return recs.reduce((x, y) => (recHasRef(x) || recHasRef(y) ? compute((c) => joinRecG(c, x, y)) : joinRec(x, y)));
 }
 
 /** A type whose only alternative is a map alternative of these variants, or null when two or more form no union. */
@@ -1844,7 +1897,7 @@ export function mapAlt(recs: readonly Rec[]): Alts | null {
 
 /** The type of a list of variants (f05 4.5 item 2). */
 export function variantsType(recs: readonly Rec[]): Alts {
-  return mapAlt(recs) ?? { map: recs.reduce((x, y) => joinRec(x, y)) };
+  return mapAlt(recs) ?? { map: joinRecs(recs) };
 }
 
 /** The tag type of a union: the literal set of every string of every tag set (f05 2.3 item 2). */
@@ -1852,15 +1905,30 @@ export function tagSetOf(v: Rec, tag: string): ReadonlySet<string> {
   return (v.fields.get(tag)!.type as Alts).str as ReadonlySet<string>;
 }
 
-/** Unite(A, B) (f05 4.5). */
+/**
+ * Unite(A, B) (f05 4.5), by the steps of f17 12.5 item 9, each a computation
+ * of its own: 1. J = Join(A, B), whole. 2. With a reference among the
+ * alternatives of A or B, J decided before step 8 of the Join is the Unite;
+ * otherwise the variants are those that step 8 unfolded. 3. A variant the same
+ * by structure as one taken before is dropped, each test an Equal. 4. Two or
+ * more left that form a tagged union replace J's map alternative, the union's
+ * flat made by flatOf.
+ */
 export function unite(a: Type, b: Type): Type {
-  const j = join(a, b);
-  if (isAny(a) || isAny(b) || isAny(j)) return j;
-  const ua = unfold(a);
-  const ub = unfold(b);
-  if (isAny(ua) || isAny(ub) || !ua.map || !ub.map || !j.map) return j;
+  if (isAny(a) || isAny(b)) return ANY;
+  let va: Alts = a;
+  let vb: Alts = b;
+  let j: Type;
+  if (a.refs !== undefined || b.refs !== undefined) {
+    const s8: Step8 = {};
+    j = a === b && !hasDesc(a) ? a : compute((c) => joinG(c, a, b, s8));
+    if (s8.a === undefined || s8.b === undefined) return j;
+    va = s8.a;
+    vb = s8.b;
+  } else j = join(a, b);
+  if (isAny(j) || !j.map) return j;
   const recs: Rec[] = [];
-  for (const v of [...variantsOf(ua), ...variantsOf(ub)]) if (!recs.some((w) => sameRecord(v, w))) recs.push(v);
+  for (const v of [...variantsOf(va), ...variantsOf(vb)]) if (!recs.some((w) => sameRecord(v, w))) recs.push(v);
   if (recs.length < 2) return j;
   const m = mapAlt(recs);
   if (m === null) return j;

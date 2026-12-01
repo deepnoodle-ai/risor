@@ -350,42 +350,46 @@ func (t *Type) withoutNullPlain() *Type {
 	return c
 }
 
-// join with references (12.4): null is added as written; a pair that one
-// side surely fits gives the other; a pair in progress gives any; else the
-// references that share a kind with the other side are unfolded and the
-// two are joined by kind.
+// join with references (12.5 item 4): null is added as written; a pair that
+// one side surely fits gives the other; a pair in progress gives any; else
+// the references that share a kind with the other side are unfolded and the
+// two are joined by kind. Step 5 has no rule: no definition is any (12.2
+// item 9).
 func (c *rctx) joinRefs(a, b *Type) *Type {
+	r, _ := c.joinRefsAt(a, b)
+	return r
+}
+
+// joinRefsAt is joinRefs, and reports whether step 8 decided the Join, for
+// Unite (12.5 item 9 step 2).
+func (c *rctx) joinRefsAt(a, b *Type) (*Type, bool) {
 	if isNullOnly(b) {
-		return WithNull(a)
+		return WithNull(a), false
 	}
 	if isNullOnly(a) {
-		return WithNull(b)
+		return WithNull(b), false
 	}
 	if a.incomplete() || b.incomplete() {
-		return c.lazyJoin(a, b)
+		return c.lazyJoin(a, b), false
 	}
 	if identical(a, b) {
-		return a
-	}
-	if a.u().any || b.u().any {
-		return Any
+		return a, false
 	}
 	if c.surely(a, b) {
-		return b
+		return b, false
 	}
 	if c.surely(b, a) {
-		return a
+		return a, false
 	}
 	if c.find(c.joins, a, b) {
-		return Any
+		return Any, false
 	}
 	c.enter()
 	c.joins = append(c.joins, pairT{a, b})
 	defer func() { c.joins = c.joins[:len(c.joins)-1] }()
 	ap, ak := splitRefs(a, b)
 	bp, bk := splitRefs(b, a)
-	r := c.joinPlain(ap, bp)
-	return withRefs(r, append(ak, bk...))
+	return withRefs(c.joinPlain(ap, bp), append(ak, bk...)), true
 }
 
 // splitRefs unfolds each reference of t that shares a kind with other and

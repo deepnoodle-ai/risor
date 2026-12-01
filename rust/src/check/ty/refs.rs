@@ -542,10 +542,50 @@ pub fn can_be_falsy(u: &Ty) -> bool {
             .any(|r| r.fields.values().all(|f| f.optional))
 }
 
+/// Where F17 12.2 item 6 found a reference beside a type of its kind: in a
+/// type of the definition, or in flat(U) of a union of it (R412).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Beside {
+    /// Template `union`.
+    Union,
+    /// Template `field`: at some depth of flat(U).
+    Field,
+}
+
+impl Beside {
+    /// The template of `circular-type`.
+    pub fn template(self) -> &'static str {
+        match self {
+            Beside::Union => "union",
+            Beside::Field => "field",
+        }
+    }
+
+    /// The text of the same finding in a `bad-type` message.
+    pub fn message(self, name: &str) -> String {
+        match self {
+            Beside::Union => format!("{name} shares a kind with another type of its union"),
+            Beside::Field => format!(
+                "{name} shares a kind with another type of the same field in another variant"
+            ),
+        }
+    }
+}
+
 /// F17 12.2 item 6: the first reference of a definition that shares a kind
 /// other than null with another alternative of a type where it stands, in
 /// a walk that takes a type before its parts. References are not followed.
-pub fn beside_its_kind(t: &Ty) -> Option<String> {
+/// The walk takes flat(U) of each union after its variants: its fields in
+/// key order and then its rest, and a reference found at any depth there is
+/// [`Beside::Field`].
+pub fn beside_its_kind(t: &Ty) -> Option<(String, Beside)> {
+    // A part met again found nothing the first time, so it is not walked
+    // again: a union's flat shares most of its parts with its variants.
+    let mut seen: HashSet<usize> = HashSet::new();
+    beside_walk(t, Beside::Union, &mut seen)
+}
+
+fn beside_walk(t: &Ty, at: Beside, seen: &mut HashSet<usize>) -> Option<(String, Beside)> {
     if !t.refs.is_empty() {
         for r in &t.refs {
             let own = Kinds::of(&Ty {
@@ -555,24 +595,50 @@ pub fn beside_its_kind(t: &Ty) -> Option<String> {
             let mut others = t.clone();
             others.refs.remove(r);
             if own.shares(&Kinds::of(&others), false) {
-                return Some(r.name().to_string());
+                return Some((r.name().to_string(), at));
             }
         }
     }
     if let Some(e) = &t.list {
-        if let Some(n) = beside_its_kind(e) {
-            return Some(n);
-        }
-    }
-    for r in t.variants() {
-        for f in r.fields.values() {
-            if let Some(n) = beside_its_kind(&f.ty) {
+        if seen.insert(Arc::as_ptr(e) as *const () as usize) {
+            if let Some(n) = beside_walk(e, at, seen) {
                 return Some(n);
             }
         }
-        if let Some(n) = beside_its_kind(&r.rest) {
-            return Some(n);
+    }
+    let rec = |r: &Rec, at: Beside, seen: &mut HashSet<usize>| -> Option<(String, Beside)> {
+        for f in r.fields.values() {
+            if let Some(n) = beside_walk(&f.ty, at, seen) {
+                return Some(n);
+            }
         }
+        beside_walk(&r.rest, at, seen)
+    };
+    match (&t.variants, &t.map) {
+        (Some(vs), flat) => {
+            if seen.insert(Arc::as_ptr(vs) as *const () as usize) {
+                for v in vs.iter() {
+                    if let Some(n) = rec(v, at, seen) {
+                        return Some(n);
+                    }
+                }
+            }
+            if let Some(flat) = flat {
+                if seen.insert(Arc::as_ptr(flat) as *const () as usize) {
+                    if let Some(n) = rec(flat, Beside::Field, seen) {
+                        return Some(n);
+                    }
+                }
+            }
+        }
+        (None, Some(m)) => {
+            if seen.insert(Arc::as_ptr(m) as *const () as usize) {
+                if let Some(n) = rec(m, at, seen) {
+                    return Some(n);
+                }
+            }
+        }
+        (None, None) => {}
     }
     None
 }

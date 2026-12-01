@@ -568,7 +568,7 @@ fn catalog_recursion_cases() {
     println!("suite/messages-recursion.json, checked: {total}");
     assert_eq!(total.invalid, 0, "lists were invalid");
     assert!(failed.is_empty(), "cases failed: {failed:?}");
-    assert_eq!(total.pass, 8);
+    assert_eq!(total.pass, 10);
 }
 
 /// Package F17: the record of `suite/library-recursion.json`, run as those
