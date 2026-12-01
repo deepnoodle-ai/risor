@@ -1052,6 +1052,10 @@ shell's completion script. What they do is the product's (1.2).
    number of 1 or more. Its default is 10.
 4. `--format json` sets the form of the value (F10 9.2) and of the
    diagnostics.
+5. The value is written with the allocation limit of the run as its text
+   limit (F10 9.2 item 7): the default, or the one `--allocation` gives. A
+   value whose text is larger fails with `allocation-exceeded`, and nothing
+   is written to standard output.
 
 ### 4.5 `check`
 
