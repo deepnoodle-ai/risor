@@ -704,6 +704,9 @@ the cut is not read.
 
 The text before the cut, with the hole of 3.4 for completion, is made a program
 by the **repair**.
+A repaired program whose tree has a chain of more than 256 links
+(`01-language.md` 13.3) is not a program: the repair fails, and completion
+and hover give their empty result.
 
 1. The tokens are parsed by `01-language.md` 3 and the packages, with this one
    change: where the parser, at the end of the tokens, would report a `parse`

@@ -125,7 +125,11 @@ It needs no environment. A text gives the same parsed template, or the same
    first diagnostic is the first one met, reading from the start of the text.
    Otherwise the parts are parsed in order, and the first diagnostic is the
    first that the parser meets (`01-language.md` 14.1), a closing brace of 2.2
-   item 5 included.
+   item 5 included. The chains of the parts (`01-language.md` 13.3) are
+   counted when every part has parsed, so a parse diagnostic of a later
+   part comes before a chain that is too long in an earlier one. Of the
+   chains that are too long, in any part, the one reported is chosen by
+   13.3 item 2, with positions in the whole text.
 4. A template that has a `parse` diagnostic has no program and no report.
 5. The codes are those of Core (`03-host.md` 3.7.3). This package adds no code.
 

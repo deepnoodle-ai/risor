@@ -211,9 +211,11 @@ structure. The order of variants does not matter.
    One `check-limit` is reported for a program type, as F4 6.1 item 2 says:
    `depth` when it is too deep, else `variants` when a union in it is over
    the count, else `size`.
-5. No rule of the checker makes a union (4.1 item 1), and no rule adds a
-   variant to one: narrowing, Pick and the meet (5, 8.3) give a union of the
-   same variants or fewer. So a union the checker meets is within the limit.
+5. Join makes no union (4.1 item 1), and narrowing, Pick and the meet (5,
+   8.3) give a union of the same variants or fewer. One rule can make a
+   larger union: the Unite of two facts in `d || e` (5.4 item 1). A Unite
+   whose union would have more than 256 variants gives no fact (5.4 item
+   4). So a union the checker meets is within the limit.
 6. The limit is there for the cost of the check. A `match`, a test or a
    chain over a union does work for each variant at each arm, so a union of
    thousands of variants made one small program cost seconds
@@ -512,6 +514,11 @@ The facts of 5.2 and 5.3 are of F4's two kinds, so `!`, `&&`, `||`, `? :` and an
 3. A test checked under earlier facts computes its M under them: in `d && e` and
    in the right operand of `d || e`, M is the map alternative as the facts of d
    leave it.
+4. **A Unite past the limit of variants.** When Unite(A, B) of item 1 would
+   be a union of more than 256 variants (2.6 item 3), there is no conforms
+   fact about the path, as when a side has none. Nothing is reported, and
+   the check goes on: the path keeps the type it had. This is the outcome
+   that F17 12.5 item 10 gives a Unite past its bound.
 
 | Written, `u: {kind: "a", x: int} \| {kind: "b", y: int} \| {kind: "c"}` | Type |
 | --- | --- |
