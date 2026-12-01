@@ -73,6 +73,11 @@ func TestJudge(t *testing.T) {
 	if vs := cs.judge(c, killed); len(vs) != 1 || vs[0].rule != "budget:time" || vs[0].impl != 1 {
 		t.Errorf("a stopped run: %+v", vs)
 	}
+	wrote := ms([]time.Duration{ms10, ms10, ms10}, []int64{mb, mb, mb}, 10)
+	wrote[2] = meas{r: res{fail: "output"}, wall: ms10, rss: mb, alone: true, killed: "output"}
+	if vs := cs.judge(c, wrote); len(vs) != 1 || vs[0].rule != "budget:output" || vs[0].impl != 2 {
+		t.Errorf("a run past the output guard: %+v", vs)
+	}
 	crashed := ms([]time.Duration{ms10, 3 * time.Second, ms10}, []int64{mb, mb, mb}, 10)
 	crashed[1].r = res{fail: "status 134: abort"}
 	if vs := cs.judge(c, crashed); len(vs) != 0 {

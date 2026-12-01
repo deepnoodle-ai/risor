@@ -137,3 +137,12 @@ func TestSkew(t *testing.T) {
 		t.Errorf("median %d, 97th percentile %d", xs[len(xs)/2], xs[len(xs)*97/100])
 	}
 }
+
+func TestFamiliesUnknown(t *testing.T) {
+	if _, err := Families([]string{"spine", "nope"}); err == nil {
+		t.Error("an unknown family was accepted")
+	}
+	if _, err := Families(FamilyNames()); err != nil {
+		t.Error(err)
+	}
+}

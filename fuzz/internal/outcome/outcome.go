@@ -112,7 +112,11 @@ func Parse(raw string) (*Line, error) {
 	}
 	if v, ok := l.Fields["sites"]; ok {
 		l.HasSites = true
-		l.Sites, _ = v.([]any)
+		sites, isList := v.([]any)
+		if !isList && v != nil {
+			return nil, fmt.Errorf("sites: not an array")
+		}
+		l.Sites = sites
 	}
 	var phase *string
 	if err := get("phase", &phase); err != nil {

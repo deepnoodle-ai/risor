@@ -56,3 +56,9 @@ func TestDiffBigField(t *testing.T) {
 		t.Errorf("big values that differ compared as %q", d)
 	}
 }
+
+func TestParseSitesNotAList(t *testing.T) {
+	if _, err := Parse(`{"name":"a","type":"int","sites":"x","phase":null,"value":1,"steps":0,"units":0}`); err == nil {
+		t.Error("a sites field that is not an array parsed")
+	}
+}

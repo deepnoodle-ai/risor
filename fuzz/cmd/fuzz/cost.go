@@ -70,12 +70,12 @@ type meas struct {
 	wall   time.Duration
 	rss    int64
 	alone  bool
-	killed string // "timeout" or "memory" when the guard stopped the run
+	killed string // "timeout", "memory" or "output" when a guard stopped the run
 }
 
 // violation is one rule a case broke in one implementation.
 type violation struct {
-	rule         string // budget:time, budget:memory, ratio:time, ratio:memory, charge:time, charge:memory
+	rule         string // budget:time, budget:memory, budget:output, ratio:time, ratio:memory, charge:time, charge:memory
 	impl         int
 	value, limit float64 // seconds or bytes
 }
@@ -86,6 +86,9 @@ func (cs *costState) describe(v violation) string {
 	name := cs.cfg.impls[v.impl].Name
 	if v.isTime() {
 		return fmt.Sprintf("%s %s %.2fs > %.2fs", v.rule, name, v.value, v.limit)
+	}
+	if v.rule == "budget:output" {
+		return fmt.Sprintf("%s %s wrote more than %.0fMB", v.rule, name, v.limit/mb)
 	}
 	return fmt.Sprintf("%s %s %.0fMB > %.0fMB", v.rule, name, v.value/mb, v.limit/mb)
 }
@@ -186,6 +189,8 @@ func (cs *costState) aloneGuarded(k int, c *gen.Case, g impl.Guard) meas {
 		m.killed, m.r.fail = "timeout", "timeout"
 	case r.Memory:
 		m.killed, m.r.fail = "memory", "memory"
+	case r.Output:
+		m.killed, m.r.fail = "output", "output"
 	case r.Failed():
 		m.r.fail = r.Describe()
 	default:
@@ -341,6 +346,9 @@ func (cs *costState) judge(c *gen.Case, ms []meas) []violation {
 		case m.wall > cc.charge && m.wall > time.Duration(float64(cc.rate)*work(c, m)):
 			add("charge:time", m.wall.Seconds(), max(cc.charge.Seconds(), cc.rate.Seconds()*work(c, m)))
 		}
+		if m.killed == "output" {
+			add("budget:output", float64(impl.MaxOutput), float64(impl.MaxOutput))
+		}
 		switch {
 		case m.killed == "memory" || m.rss > cc.budgetMem:
 			add("budget:memory", float64(m.rss), float64(cc.budgetMem))
@@ -366,6 +374,8 @@ func (cs *costState) over(v violation, c *gen.Case, m meas) bool {
 		return m.killed == "timeout" || m.wall > cc.budget
 	case "budget:memory":
 		return m.killed == "memory" || m.rss > cc.budgetMem
+	case "budget:output":
+		return m.killed == "output"
 	case "charge:time":
 		return m.killed == "timeout" || m.wall > cc.charge && m.wall > time.Duration(float64(cc.rate)*work(c, m))
 	case "charge:memory":

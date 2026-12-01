@@ -160,6 +160,17 @@ func init() {
 	}
 }
 
+// Families checks names of families and gives them back. A name that is not
+// a family is an error that lists the families.
+func Families(names []string) ([]string, error) {
+	for _, n := range names {
+		if familyByName[n] == nil {
+			return nil, fmt.Errorf("unknown family %q; the families are %s", n, strings.Join(FamilyNames(), ", "))
+		}
+	}
+	return names, nil
+}
+
 // FamilyNames gives the names of the families of scaled shapes.
 func FamilyNames() []string {
 	var out []string
@@ -182,18 +193,14 @@ func skew(r *rand.Rand, lo, hi int) int {
 }
 
 // GenerateScaled makes a scaled case. The seed, the round and the index fix
-// every choice. families, when not empty, names the families to draw from.
+// every choice. only, when not empty, names the families to draw from; each
+// is a name that Families accepts.
 func GenerateScaled(r *rand.Rand, name string, only []string, noCheckShare int) *Case {
 	pool := families
 	if len(only) > 0 {
 		pool = nil
 		for _, n := range only {
-			if f := familyByName[n]; f != nil {
-				pool = append(pool, *f)
-			}
-		}
-		if len(pool) == 0 {
-			pool = families
+			pool = append(pool, *familyByName[n])
 		}
 	}
 	s := &Shape{Record: r.IntN(2) == 0}

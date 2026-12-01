@@ -20,6 +20,13 @@ func TestMain(m *testing.M) {
 		}
 		time.Sleep(10 * time.Second)
 		os.Exit(int(b[len(b)-4096]) - 1)
+	case "output":
+		b := make([]byte, 64<<10)
+		for i := 0; i < 64; i++ {
+			os.Stdout.Write(b)
+		}
+		time.Sleep(10 * time.Second)
+		os.Exit(0)
 	case "ok":
 		os.Stdout.WriteString("{}\n")
 		os.Exit(0)
@@ -77,5 +84,22 @@ func TestRunMeasures(t *testing.T) {
 	}
 	if canPoll && r.PeakRSS <= 0 {
 		t.Errorf("no peak memory")
+	}
+}
+
+func TestRunOutputGuard(t *testing.T) {
+	old := maxOutput
+	maxOutput = 1 << 20
+	defer func() { maxOutput = old }()
+	start := time.Now()
+	r, err := helper("output").Run("file", 20*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !r.Output || r.Memory || r.Timeout || !r.Failed() || r.Describe() != "output" {
+		t.Errorf("not stopped by the output guard: %+v", Result{Timeout: r.Timeout, Memory: r.Memory, Output: r.Output, Status: r.Status})
+	}
+	if time.Since(start) > 8*time.Second {
+		t.Errorf("the guard took %v", time.Since(start))
 	}
 }

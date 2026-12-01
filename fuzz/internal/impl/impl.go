@@ -75,9 +75,10 @@ type Result struct {
 	Stderr  []byte
 	Status  int
 	Timeout bool
-	// Memory is set when the memory guard killed the run, or when it wrote
-	// more than MaxOutput.
+	// Memory is set when the memory guard killed the run.
 	Memory bool
+	// Output is set when the run wrote more than MaxOutput and was killed.
+	Output bool
 	// Wall is the time from the start of the process to its end.
 	Wall time.Duration
 	// PeakRSS is the largest resident memory of the process, in bytes, from
@@ -86,8 +87,8 @@ type Result struct {
 }
 
 // Failed says whether the run is itself a finding: a crash, a timeout, a
-// run past the memory guard or a status other than 0.
-func (r *Result) Failed() bool { return r.Timeout || r.Memory || r.Status != 0 }
+// run past the memory guard or the output guard, or a status other than 0.
+func (r *Result) Failed() bool { return r.Timeout || r.Memory || r.Output || r.Status != 0 }
 
 // Describe says in a few words how the run failed.
 func (r *Result) Describe() string {
@@ -96,6 +97,9 @@ func (r *Result) Describe() string {
 	}
 	if r.Memory {
 		return "memory"
+	}
+	if r.Output {
+		return "output"
 	}
 	msg := strings.TrimSpace(string(r.Stderr))
 	if len(msg) > 300 {
@@ -121,6 +125,9 @@ func (i *Impl) Run(file string, timeout time.Duration) (*Result, error) {
 // outcome command writes for a value is about 64 MB (03-host.md 3.2.4 item
 // 2); a run that writes more is stopped, as a run past the memory guard.
 const MaxOutput = 256 << 20
+
+// maxOutput is MaxOutput, but in a test.
+var maxOutput = MaxOutput
 
 // capped is a buffer that calls full, once, when it passes its limit, and
 // keeps nothing past it.
@@ -160,7 +167,7 @@ func (i *Impl) RunGuarded(file string, g Guard) (*Result, error) {
 	cmd := exec.CommandContext(ctx, i.Cmd[0], args...)
 	cmd.Dir = i.Dir
 	cmd.Env = append(os.Environ(), i.Env...)
-	stdout := &capped{limit: MaxOutput, full: cancel}
+	stdout := &capped{limit: maxOutput, full: cancel}
 	stderr := &capped{limit: 1 << 20, full: func() {}}
 	cmd.Stdout, cmd.Stderr = stdout, stderr
 	cmd.WaitDelay = time.Second
@@ -197,7 +204,11 @@ func (i *Impl) RunGuarded(file string, g Guard) (*Result, error) {
 	if cmd.ProcessState != nil {
 		res.PeakRSS = peakRSS(cmd.ProcessState)
 	}
-	if overMem.Load() || stdout.over.Load() || maxRSS > 0 && res.PeakRSS > maxRSS {
+	if stdout.over.Load() {
+		res.Output = true
+		return res, nil
+	}
+	if overMem.Load() || maxRSS > 0 && res.PeakRSS > maxRSS {
 		res.Memory = true
 		return res, nil
 	}

@@ -159,6 +159,10 @@ func run() int {
 			cfg.opts.Families = append(cfg.opts.Families, n)
 		}
 	}
+	if _, err := gen.Families(cfg.opts.Families); err != nil {
+		fmt.Fprintln(os.Stderr, "fuzz: -families:", err)
+		return 2
+	}
 	for _, n := range strings.Split(*exclude, ",") {
 		if n = strings.TrimSpace(n); n != "" {
 			cfg.opts.Exclude[n] = true
