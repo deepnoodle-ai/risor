@@ -653,10 +653,10 @@ Not tested by either audit: the REPL and the testing runner of F9.
 ## 10. Questions for the owner
 
 These were open when the report was written, and the report settled none of
-them. Each now has an outcome, marked **Outcome**. The owner gave the choice
-on each tradeoff to the fixes on 2026-11-30, with a preference for a clean
-refusal over support of an edge case; no ruling below has a separate approval
-from the owner.
+them. Each now has an outcome, marked **Outcome**. The rulings named are
+build rulings, made with the fixes under the rule of issue #756: where a
+choice has a tradeoff, the fix refuses the edge case cleanly. None carries a
+"settled by the owner" line.
 
 1. **A budget for the check.** Findings 4 to 8 share one cause: the check's work
    and memory are bounded only by two narrow limits. A limit on the total work
