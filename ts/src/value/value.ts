@@ -38,7 +38,7 @@ export function readHost(v: unknown): unknown {
       if (v > 9007199254740991n || v < -9007199254740991n) return BAD_NUMBER;
       return Number(v);
     case "string":
-      return v.isWellFormed() ? v : v.toWellFormed();
+      return wellFormed(v);
     default:
       return v;
   }

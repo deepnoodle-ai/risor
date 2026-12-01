@@ -95,6 +95,13 @@ describe("named types in a child environment (f04 3.4)", () => {
       assert.deepEqual(d.opaque, { Store: { get: "(o: {id: int}) => {id: int}", put: "() => {id: string}" } });
       assert.equal(env.hover("mk()", { line: 1, column: 1 })?.signature, "() => {id: int}");
     }
+    // A grandchild that declares Order again: each inherited signature keeps the types of the environment that declared it.
+    const grand = child.with({ namedTypes: [{ name: "Order", type: "{id: bool}" }] });
+    assert.equal(grand.compile(parse("mk().id + st.get(order).id")).run(vars), 16);
+    assert.equal(grand.compile(parse("mk2().id.trim() + st.put().id")).run(vars), "st");
+    assert.equal(code(() => grand.compile(parse("st.get({id: true})"))), "arg-mismatch");
+    assert.deepEqual(grand.describe().functions, { mk: "() => {id: int}", mk2: "() => {id: string}" });
+    assert.deepEqual(grand.describe().opaque, { Store: { get: "(o: {id: int}) => {id: int}", put: "() => {id: string}" } });
     // A child that replaces the function or the opaque type reads its own Order.
     const own = parent.with({
       namedTypes: [{ name: "Order", type: "{id: string}" }],
