@@ -488,8 +488,15 @@ export function declare(d: Declarations, library: ReadonlySet<string>): DeclareR
 
   // f17 12.4: the recursive types the declarations reach. Two of one name are one type, or name-clash.
   {
-    // One walk from every root: each type is visited once, however many roots reach it.
-    const reached = refsReached([...env.named.values(), ...env.variableTypes.values()]);
+    // One walk from every root: each type is visited once, however many roots reach it. An
+    // environment's own signatures reach only its named types; an inherited one may reach a
+    // recursive type of its parent that the child's names no longer hold.
+    const inheritedSigs: Type[] = [];
+    for (const fn of [...env.functions.values(), ...env.methods.values()]) {
+      if (fn.scope === undefined) continue;
+      for (const n of nodesOf(fn.sig)) inheritedSigs.push(fromNode(n, { opaque: fn.scope.opaque, named: fn.scope.named, variable: () => ANY }));
+    }
+    const reached = refsReached([...env.named.values(), ...env.variableTypes.values(), ...inheritedSigs]);
     const same = (a: Ref, b: Ref): boolean => {
       if (a === b) return true;
       try {

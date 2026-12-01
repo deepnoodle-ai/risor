@@ -1197,7 +1197,7 @@ export function childEnv(parent: Env, options: InternalWithOptions = {}): Env {
   const parentScope: TypeScope = { opaque: pe.opaque, named: pe.named };
   const functionScopes = new Map<string, TypeScope>();
   for (const k of Object.keys(functions)) {
-    if (options.functions?.[k] !== undefined) continue;
+    if (options.functions !== undefined && Object.hasOwn(options.functions, k)) continue;
     const fn = pe.functions.get(k);
     if (fn !== undefined) functionScopes.set(k, fn.scope ?? parentScope);
   }
@@ -1205,7 +1205,8 @@ export function childEnv(parent: Env, options: InternalWithOptions = {}): Env {
   for (const t of opaqueNames) {
     if (childTypes.has(t)) continue;
     for (const m of Object.keys(opaque[t]?.methods ?? {})) {
-      if (options.opaque?.[t]?.methods?.[m] !== undefined) continue;
+      const own = options.opaque !== undefined && Object.hasOwn(options.opaque, t) ? options.opaque[t].methods : undefined;
+      if (own !== undefined && Object.hasOwn(own, m)) continue;
       const md = pe.methods.get(`${t}.${m}`);
       if (md !== undefined) methodScopes.set(`${t}.${m}`, md.scope ?? parentScope);
     }

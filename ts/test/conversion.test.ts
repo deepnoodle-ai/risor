@@ -109,6 +109,30 @@ describe("named types in a child environment (f04 3.4)", () => {
       opaque: { Store: { test: (v) => v instanceof Store, methods: { get: { type: "() => Order", call: () => ({ id: "y" }) } } } },
     });
     assert.equal(own.compile(parse("mk().id + st.get().id")).run(vars), "xy");
+    // A function or method named as a property of every object is inherited as any other.
+    const named = createEnv({
+      namedTypes: [{ name: "Order", type: "{id: int}" }],
+      vars: { st: "Store" },
+      functions: { toString: { type: "() => Order", call: () => ({ id: 7 }) } },
+      opaque: { Store: { test: (v) => v instanceof Store, methods: { valueOf: { type: "() => Order", call: () => ({ id: 9 }) } } } },
+    }).with({
+      namedTypes: [{ name: "Order", type: "{id: string}" }],
+      functions: { mk2: { type: "() => Order", call: () => ({ id: "s" }) } },
+      opaque: { Store: { methods: { put: { type: "() => Order", call: () => ({ id: "t" }) } } } },
+    });
+    assert.equal(named.compile(parse("toString().id + st.valueOf().id")).run(vars), 16);
+    assert.deepEqual(named.describe().functions, { mk2: "() => {id: string}", toString: "() => {id: int}" });
+    assert.deepEqual(named.describe().opaque, { Store: { put: "() => {id: string}", valueOf: "() => {id: int}" } });
+  });
+
+  test("an inherited signature that reaches a recursive type the child names again is name-clash", () => {
+    // The description could not say which Node the signature means (f17 12.4).
+    const parent = createEnv({
+      namedTypes: [{ name: "Node", type: "{value: int, next: Node | null}" }],
+      functions: { mk: { type: "() => Node", call: () => ({ value: 1, next: null }) } },
+    });
+    assert.equal(code(() => parent.with({ namedTypes: [{ name: "Node", type: "string" }] })), "name-clash");
+    assert.deepEqual(parent.with({ namedTypes: [{ name: "Other", type: "string" }] }).describe().functions, { mk: "() => Node" });
   });
 
   test("a parent's opaque name for a named type, or a named type's name for an opaque type, is name-clash", () => {
