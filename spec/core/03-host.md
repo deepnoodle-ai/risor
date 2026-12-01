@@ -331,7 +331,7 @@ then, with phase `declare`, except `no-implementation`, which compile reports.
 | An `env` record with an optional field (`{a?: int}`) or a rest (`{a: int, ...}`), or `env` text that is not a record by the grammar, parentheses included (`({a: int})`). In every implementation | `bad-type` |
 | A removed entry whose name names no entry of the library, in the version the environment has: `lenn`, `repeat` (a method is named with its kind), `string.map`, `list`, `number.abs`. Removing one entry twice, in one environment or in a child, is no error | `bad-name` |
 | A rejected class that is not a check class | `bad-class` |
-| A step or allocation limit that is negative or not a whole number, a negative deadline or check deadline, or a depth limit that is not a whole number from 1 to 400, or a source limit that is not a whole number from 0 to 1,048,576 (3.6.1). A binding whose types cannot hold such a limit never reports it | `bad-limit` |
+| A step or allocation limit that is negative or not a whole number, a negative deadline or check deadline, or a depth limit that is not a whole number from 1 to 400, a source limit that is not a whole number from 0 to 1,048,576, a chain length or union variant limit that is not a whole number from 1 to 256, or a map merge limit that is not a whole number from 0 to 32 (3.6.1). A binding whose types cannot hold such a limit never reports it | `bad-limit` |
 | A version the implementation does not offer (3.9) | `unsupported-version` |
 | A compile against an environment that has a function or a method with no implementation | `no-implementation` |
 
@@ -651,7 +651,9 @@ host sets the limits as a declaration of the environment.
 | Check deadline | 1 second | Give it as a duration of wall-clock time, measured from the start of a check, or turn it off (`05-types.md` 20.8) | `check-limit`, of phase `check` |
 | Depth | 200 | Set a whole number from 1 to 400. It cannot be turned off | `depth-exceeded` |
 | Source nesting | 100 levels | Nothing. It is fixed | `nesting-exceeded`, of phase `parse` |
-| Chain length | 256 links (`01-language.md` 13.3) | Nothing. It is fixed | `nesting-exceeded`, of phase `parse` |
+| Chain length | 256 links (`01-language.md` 13.3) | Set a whole number from 1 to 256. It cannot be raised past the default or turned off | `nesting-exceeded`, of phase `parse`, past 256; `check-limit`, template `chain`, past a lower limit (`05-types.md` 20.9) |
+| Union variants | 256 (`spec/packages/f05-unions.md` 2.6) | Set a whole number from 1 to 256. It cannot be raised past the default or turned off | `check-limit`, template `variants` |
+| Map merges | 32 spreads and computed keys in one map literal (`05-types.md` 20.9) | Set a whole number from 0 to 32. It cannot be raised past the default or turned off | `check-limit`, template `merges` |
 | Source size | 1,048,576 code points | Set a whole number from 0 to 1,048,576. It cannot be raised past the default or turned off | `source-too-large`, of phase `parse` |
 
 1. A host cancels a run through the cancellation signal it passed to the run.
@@ -674,6 +676,14 @@ host sets the limits as a declaration of the environment.
    source limit (`01-language.md` 2.1 item 6).
 6. `source-too-large` is not a run code. It has no class, and no program can
    catch it.
+7. **The three counts bound the work of a check.** Chain length, union
+   variants and map merges are the counts of `05-types.md` 20.9. Each default
+   is the most the specification allows, and a host that runs programs it
+   does not trust may set a lower one. A lower limit holds for the program
+   only: type text and schemas the host declares are held to the defaults
+   (`spec/packages/f05-unions.md` 2.6). The check applies a lower limit; the
+   parse applies only the default chain length, so a program compiled
+   without a check is held to the defaults.
 
 ### 3.6.2 Determinism
 
@@ -1042,7 +1052,7 @@ the one contract for all runners.
 | `reject` | The whole set of rejected check classes, as a list of names | The base environment's set |
 | `returns` | The expected result (3.2.3): a type text, or the word `condition` | Nothing is expected |
 | `vars` | An object: the value of each variable the case supplies | No variable is supplied |
-| `limits` | An object with any of `steps`, `allocation`, `depth` and `source`, each a whole number. Each of the first three given replaces the base environment's limit. `source` is the source limit of the parse (3.6.1 item 5), from 0 to 1,048,576 | The base environment's limits, and the default source limit |
+| `limits` | An object with any of `steps`, `allocation`, `depth`, `chain`, `variants`, `merges` and `source`, each a whole number. Each of the first six given replaces the base environment's limit: `chain`, `variants` and `merges` are the chain length, union variant and map merge limits of 3.6.1. `source` is the source limit of the parse (3.6.1 item 5), from 0 to 1,048,576 | The base environment's limits, and the default source limit |
 | `check` | `true` or `false`. `false` says that the case's program is one the type rules reject, on purpose. Every runner then compiles it with the static rules alone (3.2.1, item 4), never with the type rules. Such a case has no `type` or `sites` in `expect`, and a `check` failure it expects has static codes only (3.10.13) | `true` |
 | `precondition` | `false`, or `true`. `false` says that the case breaks the precondition on purpose (`05-types.md` 18.4): a value in `vars` or a stub's `result` that breaks its declared type, or a stub with `error` whose signature has no `!` | `true` |
 | `skip` | A reason, as a string. The case is not run | The case is run |
@@ -1417,6 +1427,9 @@ the static codes.
         "steps": {"type": "integer", "minimum": 0},
         "allocation": {"type": "integer", "minimum": 0},
         "depth": {"type": "integer", "minimum": 1, "maximum": 400},
+        "chain": {"type": "integer", "minimum": 1, "maximum": 256},
+        "variants": {"type": "integer", "minimum": 1, "maximum": 256},
+        "merges": {"type": "integer", "minimum": 0, "maximum": 32},
         "source": {"type": "integer", "minimum": 0, "maximum": 1048576}
       },
       "additionalProperties": false
