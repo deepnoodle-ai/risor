@@ -244,6 +244,49 @@ describe("f01 4.4 item 3: a Join in a program keeps no fill, a Join of a mapping
     assert.ok(fillsLost > 300, `${fillsLost} Joins where the two modes differ`);
   });
 
+  test("records of 32 fields or more, built by the Joins of a mapping, then joined by a program's", () => {
+    // A Join that extends a record of 32 fields or more keeps its fields in a line, with counts made once
+    // (src/types/type.ts FieldLine). A line made while a schema is mapped is read by a program's Joins later.
+    const r = rng(4301);
+    const pick = <X,>(xs: readonly X[]) => xs[Math.floor(r() * xs.length)];
+    const field = (plainRequired: boolean): Field => {
+      const base = pick([T.INT, T.STRING, T.join(T.INT, T.NULL)]);
+      const roll = r();
+      return roll < 0.3 ? filled(base, pick([T.NULL, T.lit("d")])) : { type: base, optional: !plainRequired || roll < 0.8 };
+    };
+    const wide = () => {
+      const n = 32 + Math.floor(r() * 8);
+      return T.record(Array.from({ length: n }, (_, i) => [`k${i}`, field(r() < 0.1)] as [string, Field]));
+    };
+    const small = (prefix: string) => {
+      const fields: [string, Field][] = [];
+      for (let i = 0; i < 3; i++) if (r() < 0.5) fields.push([`${prefix}${i}`, field(r() < 0.3)]);
+      // Now and then a key of the wide record.
+      if (r() < 0.3) fields.push([`k${Math.floor(r() * 32)}`, field(r() < 0.3)]);
+      return T.record(fields);
+    };
+    let lines = 0;
+    for (let i = 0; i < 600; i++) {
+      const w = wide();
+      // Made while a schema is mapped: the Join extends the wide record's fields in a line.
+      const m = T.withFillJoins(() => T.join(w, small("n")));
+      const m2 = r() < 0.5 ? T.withFillJoins(() => T.join(m, small("o"))) : m;
+      if (!T.isAny(m2) && !(m2.map!.fields instanceof Map)) lines++;
+      for (const x of [m, m2]) {
+        const c = r() < 0.4 ? T.record([]) : small(r() < 0.5 ? "n" : "p");
+        assert.deepEqual(shape(T.join(x, c)), shape(plainJoin(x, c, false)), `a program's Join after a mapping's line, ${i}`);
+        assert.deepEqual(shape(T.join(c, x)), shape(plainJoin(c, x, false)), `a program's Join before a mapping's line, ${i}`);
+        assert.deepEqual(shape(T.withFillJoins(() => T.join(x, c))), shape(T.withFillJoins(() => plainJoin(x, c, true))), `a mapping's Join, ${i}`);
+      }
+      // A line made by a program's Joins, read by a mapping's.
+      const p = T.join(w, small("q"));
+      const c = small("n");
+      assert.deepEqual(shape(T.withFillJoins(() => T.join(p, c))), shape(T.withFillJoins(() => plainJoin(p, c, true))), `a mapping's Join after a program's line, ${i}`);
+      assert.deepEqual(shape(T.withFillJoins(() => T.join(c, p))), shape(T.withFillJoins(() => plainJoin(c, p, true))), `a mapping's Join before a program's line, ${i}`);
+    }
+    assert.ok(lines > 300, `${lines} records held in a line`);
+  });
+
   test("a program reads a filled field joined with a record that lacks it as maybe absent, at any depth", () => {
     const obj = (props: Record<string, unknown>, required: string[] = []) => ({ type: "object", properties: props, required, additionalProperties: false });
     const env = createEnv({
@@ -269,6 +312,26 @@ describe("f01 4.4 item 3: a Join in a program keeps no fill, a Join of a mapping
     assert.equal(out("(f ? n : r).v.x"), "int | null");
     // A value read through unchanged keeps what the host filled.
     assert.equal(out("(f ? p : p).v.x"), "int");
+  });
+
+  test("a record of 32 fields joined while a schema is mapped, then by a program, keeps no fill", () => {
+    // The anyOf's two records join while the schema is mapped, into a line of 33 fields; the program's Join
+    // with an empty record must not read the line's counts of the mapping (f01 4.4 item 3).
+    const props: Record<string, unknown> = { x: { type: "integer", default: 5 } };
+    for (let i = 1; i < 32; i++) props[`a${i}`] = { type: "integer" };
+    const env = createEnv({
+      varSchemas: {
+        p: { schema: { anyOf: [{ type: "object", properties: props, additionalProperties: false }, { type: "object", additionalProperties: false }] }, options: ["defaults-applied"] },
+      },
+      varRecord: "{f: bool}",
+    });
+    const out = (src: string) => {
+      const c = tryCheck(env, parse(src));
+      return c.ok ? c.type : c.diagnostics.map((d) => d.code).join(", ");
+    };
+    assert.equal(out("p.x"), "int");
+    assert.equal(out("(f ? p : {}).x"), "maybe-absent");
+    assert.equal(out("(f ? {} : p).x"), "maybe-absent");
   });
 
   test("the mapping of a schema still keeps fills apart: an anyOf of two exact records fills each key", () => {

@@ -661,17 +661,32 @@ function oneSide(f: Field, rest: Type): Field {
 
 // ---- Records of a chain of Joins (05 20.7) ------------------------------------------
 
-/** A field that a Join with a record lacking its key, of rest never, gives back unchanged (oneSide). */
+/**
+ * A field that a Join with a record lacking its key, of rest never, gives back
+ * unchanged (oneSide): optional with no fill; while a schema is mapped, a
+ * field that carries a fill too (f01 4.4 item 3).
+ */
 function settled(f: Field): boolean {
   return f.desc === undefined && (f.fill === undefined ? f.optional : keepFills && !f.optional);
+}
+
+/** A field that only the Joins of a mapping give back unchanged: it carries a fill (settled while keepFills). */
+function filledSettled(f: Field): boolean {
+  return f.desc === undefined && f.fill !== undefined && !f.optional;
 }
 
 /** Counts kept for each field of a line, summed over a range at once. */
 interface Measure {
   /** The field's part of the size of its record (recSize): its key's text and its type. */
   size: number;
-  /** 1 when the field is not settled. */
+  /**
+   * 1 when the field is not settled by the Joins of a program. A line outlives
+   * the mode it was made in, so its counts hold for both modes: a mapping's
+   * Joins settle the fields `filled` counts as well (f01 4.4 item 3).
+   */
   open: number;
+  /** 1 when the field is settled by the Joins of a mapping only (filledSettled). */
+  filled: number;
   /** 1 when the field is not optional (Falsy reads it). */
   required: number;
   /** 1 when the field's type has a reference at some depth (recHasRef). */
@@ -698,7 +713,8 @@ class Sums {
 }
 
 function measure(k: string, f: Field): Measure {
-  return { size: textSize(k) + typeSize(f.type), open: settled(f) ? 0 : 1, required: f.optional ? 0 : 1, ref: hasRefDeep(f.type) ? 1 : 0 };
+  const program = f.desc === undefined && f.fill === undefined && f.optional;
+  return { size: textSize(k) + typeSize(f.type), open: program ? 0 : 1, filled: filledSettled(f) ? 1 : 0, required: f.optional ? 0 : 1, ref: hasRefDeep(f.type) ? 1 : 0 };
 }
 
 /**
@@ -720,6 +736,7 @@ class FieldLine {
   readonly index = new Map<string, number>();
   readonly size = new Sums();
   readonly open = new Sums();
+  readonly filled = new Sums();
   readonly required = new Sums();
   readonly ref = new Sums();
 
@@ -762,11 +779,13 @@ class FieldLine {
     if (front) {
       this.size.pushFront(m.size);
       this.open.pushFront(m.open);
+      this.filled.pushFront(m.filled);
       this.required.pushFront(m.required);
       this.ref.pushFront(m.ref);
     } else {
       this.size.pushBack(m.size);
       this.open.pushBack(m.open);
+      this.filled.pushBack(m.filled);
       this.required.pushBack(m.required);
       this.ref.pushBack(m.ref);
     }
@@ -843,13 +862,16 @@ class FieldView implements ReadonlyMap<string, Field> {
 /** Records of at least this many fields are kept in a line when a Join extends them. */
 const LINE_MIN = 32;
 
-/** A count of the fields of r: from the line of a view at once, else one by one. */
-function fieldCount(r: Rec, s: (line: FieldLine) => Sums, test: (f: Field) => boolean): number {
-  if (r.fields instanceof FieldView) return r.fields.count(s(r.fields.line));
+/** The fields of r that are not settled in the mode in force (settled): from the line's counts at once, else one by one. */
+function openCount(r: Rec): number {
+  if (r.fields instanceof FieldView) {
+    const v = r.fields;
+    return v.count(v.line.open) - (keepFills ? v.count(v.line.filled) : 0);
+  }
   let n = 0;
   for (const f of r.fields.values()) {
     tick();
-    if (test(f)) n++;
+    if (!settled(f)) n++;
   }
   return n;
 }
@@ -889,7 +911,7 @@ function joinRecAfter(a: Rec, b: Rec): Rec | null {
     if (join(fa.type, fb.type) !== fa.type) return null;
     if (!settled(fa)) sharedOpen++;
   }
-  if (fieldCount(a, (l) => l.open, (f) => !settled(f)) !== sharedOpen) return null;
+  if (openCount(a) !== sharedOpen) return null;
   const rest = join(a.rest, b.rest);
   let fields: FieldView;
   if (add.length === 0) fields = av ?? FieldView.of(a.fields);
@@ -922,7 +944,7 @@ function joinRecBefore(a: Rec, b: Rec): Rec | null {
     // A line holds a key once: b's line must not hold it at all.
     if (bv !== null ? bv.line.index.has(k) : b.fields.has(k)) return null;
   }
-  if (fieldCount(b, (l) => l.open, (f) => !settled(f)) !== 0) return null;
+  if (openCount(b) !== 0) return null;
   const add: [string, Field][] = [];
   for (const [k, fa] of a.fields) {
     tick();
