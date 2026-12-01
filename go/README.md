@@ -56,15 +56,20 @@ func (a *Account) CanPay(cents int64) bool { return cents <= a.Cents }
 env, err := risor.NewEnv(
 	risor.Var("id", "string"),
 	risor.Methods[*Account]("Account", risor.ForMethod("CanPay", risor.Params("cents"))),
-	risor.Func("account", findAccount, risor.Params("id")), // (id: string) => Account !
+	risor.Func("account", findAccount, risor.Params("id")), // (id: string) => Account | null !
 	risor.Func("upper", strings.ToUpper),                   // (a1: string) => string
 )
 ```
 
+`findAccount` returns a `*Account`, and a nil pointer reaches a run as null,
+so the result's type is `Account | null`. A host whose function never
+returns nil writes the signature itself:
+`risor.Signature("(id: string) => Account !")`.
+
 | Go | Signature |
 | --- | --- |
 | A first `*risor.Call` or `context.Context` | Not a parameter. The function gets the call handle, to charge steps and units, or the run's context |
-| Each other parameter | A parameter whose type is `TypeOf` of its Go type. Go keeps no parameter names, so they are `a1`, `a2`, ... unless `risor.Params` names them |
+| Each other parameter | A parameter whose type is `TypeOf` of its Go type. Go keeps no parameter names, so they are `a1`, `a2`, ... unless `risor.Params` names them. A pointer type `*T` gives `T \| null`, as for `TypeOf` |
 | A last parameter `...T` | A rest parameter `...aN: T'[]`, where `T'` is `TypeOf` of `T`. `func(sep string, parts ...string) string` gives `(a1: string, ...a2: string[]) => string` |
 | No result, `R`, `error`, `(R, error)` | `=> null`, `=> R`, `=> null !`, `=> R !` |
 | A method of `Methods[T]` | Its Go name with the first word in lower case: `Text` gives `text`, `URL` `url`, `HTTPStatus` `httpStatus`, `UserID` `userID`. `risor.Rename` and `risor.Skip` change the set |

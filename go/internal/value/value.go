@@ -9,6 +9,8 @@
 //	map     map[string]any, or a host map with string keys
 //	opaque  any other value; a value that implements Opaque names its type
 //
+// A nil pointer is null, whatever its type implements.
+//
 // A value the language builds is always one of nil, bool, float64, string,
 // []any and map[string]any.
 package value
@@ -185,11 +187,22 @@ func kindOf(v any, ptrDepth int) Kind {
 		return List
 	case map[string]any:
 		return Map
-	case Opaque, deepPointer:
+	case Opaque:
+		if nilPointer(v) {
+			return Null // R411: a nil pointer is null, an opaque type's among them
+		}
+		return OpaqueKind
+	case deepPointer:
 		return OpaqueKind
 	default:
 		return reflectKind(v, ptrDepth)
 	}
+}
+
+// nilPointer reports whether v is a nil pointer of some type.
+func nilPointer(v any) bool {
+	rv := reflect.ValueOf(v)
+	return rv.Kind() == reflect.Pointer && rv.IsNil()
 }
 
 func reflectKind(v any, ptrDepth int) Kind {
@@ -290,7 +303,12 @@ func readAt(orig, v any, ptrDepth int) (any, ReadError) {
 		return Num(float64(x)), ReadOK
 	case float32:
 		return Read(float64(x))
-	case Opaque, deepPointer:
+	case Opaque:
+		if nilPointer(v) {
+			return nil, ReadOK // R411: a nil pointer is null
+		}
+		return v, ReadOK
+	case deepPointer:
 		return v, ReadOK
 	case encoding.TextMarshaler:
 		if s, ok := marshalText(x); ok {
@@ -592,8 +610,35 @@ func OpaqueTypeName(v any) string {
 // Weight returns the weight of a string: its code points, those above
 // U+FFFF counted twice (02-evaluation.md 4).
 func Weight(s string) int64 {
+	w, _ := weigh(s, 0, len(s))
+	return w
+}
+
+// WeightTo is Weight, with a pass that stops once the weight is past limit.
+// It gives the weight and true when the weight is at most limit; else a
+// weight past limit and false, found without passing the whole string. A
+// string no longer than limit is passed whole.
+func WeightTo(s string, limit int64) (int64, bool) {
+	if int64(len(s)) <= limit {
+		w := Weight(s)
+		return w, w <= limit
+	}
 	var w int64
 	for i := 0; i < len(s); {
+		n, next := weigh(s, i, min(i+4096, len(s)))
+		w, i = w+n, next
+		if w > limit {
+			return w, false
+		}
+	}
+	return w, w <= limit
+}
+
+// weigh counts the weight of s from byte i, a code point's start, to byte
+// end or just past it. It gives the weight and the byte where it stopped.
+func weigh(s string, i, end int) (int64, int) {
+	var w int64
+	for i < end {
 		c := s[i]
 		switch {
 		case c < 0x80:
@@ -608,7 +653,7 @@ func Weight(s string) int64 {
 		}
 		w++
 	}
-	return w
+	return w, i
 }
 
 // Size returns the size of a string: its weight divided by 64. A weight is

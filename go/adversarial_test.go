@@ -498,3 +498,65 @@ func TestAdversarialEditorToolsOnHostileText(t *testing.T) {
 		assert.True(t, time.Since(t0) < 2*time.Second)
 	}
 }
+
+// Second adversarial review, finding 10. A run keeps the weight of a long
+// string, and a weight's pass stops once the charge it is for must fail. So
+// work that weighs one string at each of many uses passes over it once.
+// Before, each program passed over the whole string at each use: from 0.9 s
+// to 6 s each on an M-series Mac. After, a few milliseconds.
+func TestAdversarialStringWeights(t *testing.T) {
+	ctx := context.Background()
+	env, err := risor.NewEnv(risor.Var("h", "any"))
+	assert.NoError(t, err)
+	h := strings.Repeat("é", 2_000_000)
+	const pre = "const s = \"a\".repeat(2000000);\nconst xs = range(2000).map(_ => s);\n"
+	for src, want := range map[string]string{
+		`xs.join("")`:                               "steps-exceeded",
+		`xs.sort()[0] == s`:                         "steps-exceeded",
+		`len(xs.indexBy(x => x))`:                   "steps-exceeded",
+		`len(string(xs))`:                           "steps-exceeded",
+		`len(range(1000).map(_ => s.repeat(0)))`:    "",
+		`len(range(1000).filter(_ => h is string))`: "",
+	} {
+		x, err := risor.Parse(pre + src)
+		assert.NoError(t, err)
+		p, err := env.Compile(x)
+		assert.NoError(t, err, src)
+		t0 := time.Now()
+		_, err = p.Run(ctx, risor.Map{"h": h})
+		d := time.Since(t0)
+		if want == "" {
+			assert.NoError(t, err, src)
+		} else {
+			assert.Equal(t, risorErrCode(t, err), want, src)
+		}
+		t.Logf("%s: %v", src, d)
+		assert.True(t, d < 250*time.Millisecond, src)
+	}
+}
+
+type adversarialDoc struct {
+	S string `json:"s"`
+}
+
+// Second adversarial review, finding 11: the typed layer compares a host
+// string with the run's kept read of it, and does not validate it again at
+// each ==. Before, 2000 comparisons on 4 MB took about 2 s; after, a few
+// milliseconds.
+func TestAdversarialTypedStringEquality(t *testing.T) {
+	ty, err := risor.TypeOf[adversarialDoc]()
+	assert.NoError(t, err)
+	env, err := risor.NewEnv(risor.VarType("d", ty))
+	assert.NoError(t, err)
+	x, err := risor.Parse(`[len(range(2000).filter(_ => d.s == "a")), len(range(2000).filter(_ => d.s != "a"))]`)
+	assert.NoError(t, err)
+	p, err := env.Compile(x)
+	assert.NoError(t, err)
+	t0 := time.Now()
+	v, err := p.Run(context.Background(), risor.Map{"d": adversarialDoc{S: strings.Repeat("b", 4_000_000)}})
+	d := time.Since(t0)
+	assert.NoError(t, err)
+	assert.Equal(t, v, any([]any{0.0, 2000.0}))
+	t.Logf("typed ==: %v", d)
+	assert.True(t, d < 250*time.Millisecond)
+}

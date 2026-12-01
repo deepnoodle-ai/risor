@@ -267,7 +267,7 @@ type run struct {
 	maxDepth           int
 	deadline           time.Time
 	pending            *failure
-	strs               map[strKey]string
+	strs               map[strKey]*strEntry
 	hasDeepPtr         bool
 
 	// args is a stack of argument values for calls whose callee does not
@@ -478,20 +478,29 @@ func (r *run) readString(s string) string {
 		return value.ReplaceInvalid(s)
 	}
 	key := strKey{unsafe.StringData(s), len(s)}
-	if x, ok := r.strs[key]; ok {
-		return x
+	if e, ok := r.strs[key]; ok {
+		return e.x
 	}
 	x, _ := value.Read(s)
 	if r.strs == nil {
-		r.strs = map[strKey]string{}
+		r.strs = map[strKey]*strEntry{}
 	}
-	r.strs[key] = x.(string)
+	r.strs[key] = &strEntry{s: s, x: x.(string), w: -1, esc: -1}
 	return x.(string)
 }
 
 type strKey struct {
 	p *byte
 	n int
+}
+
+// strEntry is what a run keeps of a long string it has read: the string,
+// held so that its bytes stay where the key says while the run lasts; its
+// valid form; and, once found, its weight and the bytes its JSON form adds
+// (weight.go). -1 is not found yet.
+type strEntry struct {
+	s, x   string
+	w, esc int64
 }
 
 // protect runs c and returns its value, or the failure it raised.

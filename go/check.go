@@ -137,13 +137,14 @@ type CheckResult struct {
 // types (05-types.md 19), reporting the errors that need the checker
 // (19.5, second table).
 func (e *Env) typeEnv() {
-	// A child whose declarations leave the scope of type names as its
-	// parent's shares the parent's types of every inherited declaration.
+	// A child keeps the parent's types of every inherited declaration, also
+	// when it declares a named type of a name they use (F4 3.4 item 1): the
+	// child's named type applies in the child only. Only the child's own
+	// declarations are resolved against its names.
 	p := e.parent
 	if p != nil && !e.scopeChanged() {
 		e.opaqueSet = p.opaqueSet
 	} else {
-		p = nil
 		opaque := make(map[string]bool, len(e.opaque))
 		for n := range e.opaque {
 			opaque[n] = true

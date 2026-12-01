@@ -672,14 +672,14 @@ first that applies gives the type.
 
 | Go | Type |
 | --- | --- |
-| A type that implements the binding's `Opaque` interface, a struct type among them | Its opaque name. This row is tried before every other. The name is asked of the type's zero value, so the method that gives it must not read its receiver |
+| `*T`, every pointer type | `U \| null`. This row is tried before every other. A nil pointer is presented as null, whatever `*T` implements. `U` is the opaque name when `*T` implements `Opaque` and `T` does not, asked of the nil pointer; else `string` when `*T` implements `encoding.TextMarshaler` and `T` implements neither; else the type of `T` by these rows |
+| A type that implements the binding's `Opaque` interface, a struct type among them | Its opaque name. This row is tried after the pointer row and before every other. The name is asked of the type's zero value, so the method that gives it must not read its receiver |
 | A type that implements `encoding.TextMarshaler` | `string`, presented as the text its `MarshalText` gives. A value whose `MarshalText` returns an error is presented as null, which breaks the declared type (`03-host.md` 3.4.8) |
 | `bool`, `string` | `bool`, `string` |
 | Every integer type | `int` |
 | `float32`, `float64` | `float` |
 | `[]T`, `[N]T` | `T[]`. A nil slice is presented as an empty list |
 | `map[string]T` | `map<T>`. A nil map is presented as an empty map |
-| `*T` | `T \| null` |
 | Every interface type, `any` among them | `any`. The value an interface holds is presented by the rules of its own type, and a nil interface as null |
 | A struct | An exact record of the fields it presents, by the rules below |
 | Anything else | `bad-type` |
@@ -697,6 +697,15 @@ first that applies gives the type.
    an embedded pointer to an unexported struct type, `struct{ *inner }`. It
    takes part in deciding which field a name means, but it is not presented
    and is not in the record.
+6. So `*regexp.Regexp` and `*big.Int`, whose pointer receivers implement
+   `encoding.TextMarshaler`, give `string | null`, and a `*Session` whose
+   pointer receiver implements `Opaque` gives `Session | null`. A nil
+   `*Session` is null: `s != null` is `false` for it, and no method is called
+   with a nil receiver.
+7. A host whose pointer is never nil declares the variable by type text
+   instead, `Var("s", "Session")`. A nil pointer there breaks the declared
+   type (`03-host.md` 3.4.8), and the run fails where it reads it with class
+   `environment`.
 
 ### 6.3 Rust (binding rules)
 

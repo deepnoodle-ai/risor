@@ -333,6 +333,11 @@ func (d *decoder) decode(v any, dst reflect.Value, path []any, depth int) {
 		d.fail(path, "not-conforming", fmt.Sprintf("an opaque value of type %s is not data, and is not decoded", value.OpaqueTypeName(v)))
 		return
 	}
+	// Null is a nil pointer, whatever the pointer type implements (R411).
+	if k == value.Null && rt.Kind() == reflect.Pointer {
+		dst.Set(reflect.Zero(rt))
+		return
+	}
 	// An opaque Go type refuses every value (6.4 item 8).
 	if rt.Implements(opaqueIface) && !(rt.Kind() == reflect.Pointer && rt.Elem().Implements(opaqueIface)) {
 		if d.args {

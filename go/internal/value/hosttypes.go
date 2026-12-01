@@ -239,14 +239,37 @@ func isEmptyValue(v reflect.Value) bool {
 	return false
 }
 
-// isZeroValue is what encoding/json leaves out under omitzero: an IsZero
-// method's answer, else the zero value.
+type zeroer interface{ IsZero() bool }
+
+var zeroerType = reflect.TypeFor[zeroer]()
+
+// isZeroValue is what encoding/json leaves out under omitzero. As there,
+// the field's declared type decides whether its IsZero method is asked:
+//
+//   - An interface type that declares IsZero: a nil interface, or one that
+//     holds a nil pointer, is zero, and IsZero is not called on it.
+//   - A pointer type with IsZero: a nil pointer is zero.
+//   - Another type with IsZero, through its pointer when only the pointer
+//     has the method.
+//   - Every other type, any among them: the zero value of the type. An any
+//     that holds a nil pointer is not zero.
 func isZeroValue(v reflect.Value) bool {
-	if z, ok := v.Interface().(interface{ IsZero() bool }); ok {
-		if v.Kind() == reflect.Pointer && v.IsNil() {
-			return true
+	t := v.Type()
+	switch {
+	case t.Kind() == reflect.Interface && t.Implements(zeroerType):
+		return v.IsNil() || (v.Elem().Kind() == reflect.Pointer && v.Elem().IsNil()) ||
+			v.Interface().(zeroer).IsZero()
+	case t.Kind() == reflect.Pointer && t.Implements(zeroerType):
+		return v.IsNil() || v.Interface().(zeroer).IsZero()
+	case t.Implements(zeroerType):
+		return v.Interface().(zeroer).IsZero()
+	case reflect.PointerTo(t).Implements(zeroerType):
+		if !v.CanAddr() {
+			c := reflect.New(t).Elem()
+			c.Set(v)
+			v = c
 		}
-		return z.IsZero()
+		return v.Addr().Interface().(zeroer).IsZero()
 	}
 	return v.IsZero()
 }
