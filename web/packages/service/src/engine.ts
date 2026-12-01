@@ -12,8 +12,8 @@ import { DEFAULT_TIMEOUT_MS } from "./defaults.ts";
 interface Held {
   description: Description | undefined;
   env: Env;
-  /** The environment for runs, with a deadline, by deadline. */
-  runners: Map<number, Env>;
+  /** The environment for runs, with a deadline, by deadline, and the allocation limit of its runs. */
+  runners: Map<number, { env: Env; allocation: number | null }>;
   /** A problem that stops every run, when the description declares a function or a method. */
   noRun: Problem | null;
 }
@@ -128,15 +128,17 @@ export class Engine {
     // the developer's mistake is on the console, not in the user's result.
     if (h.noRun) return { ok: false, stage: "declare", problems: [h.noRun] };
     const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-    let env = h.runners.get(timeoutMs);
-    if (!env) {
+    let runner = h.runners.get(timeoutMs);
+    if (!runner) {
       try {
-        env = h.env.with({ limits: { ...h.env.describe().limits, deadlineMs: timeoutMs } });
+        const limits = h.env.describe().limits;
+        runner = { env: h.env.with({ limits: { ...limits, deadlineMs: timeoutMs } }), allocation: limits.allocation };
       } catch (e) {
         return { ok: false, stage: "declare", problems: diagnosticsOf(e).map((d) => toProblem(d, null)) };
       }
-      h.runners.set(timeoutMs, env);
+      h.runners.set(timeoutMs, runner);
     }
+    const env = runner.env;
     const index = new TextIndex(text);
     let program;
     try {
@@ -156,7 +158,11 @@ export class Engine {
     }
     const ms = performance.now() - t0;
     try {
-      return { ok: true, json: jsonText(o.value), type: program.checkResult ? program.checkResult.type.toString() : null, usage: o.usage, ms };
+      // A value the run built for a few units can share its parts and have a
+      // text of any length, so the text has the run's allocation limit as its
+      // limit (03-host 3.2.4 item 3). A text past it fails as the run would,
+      // with allocation-exceeded, and no value is returned.
+      return { ok: true, json: jsonText(o.value, { limit: runner.allocation }), type: program.checkResult ? program.checkResult.type.toString() : null, usage: o.usage, ms };
     } catch (e) {
       return { ok: false, stage: "run", problems: diagnosticsOf(e).map((d) => toProblem(d, index)), usage: o.usage, ms };
     }

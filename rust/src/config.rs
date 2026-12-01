@@ -6,6 +6,12 @@
 //! is given. Only step 3 charges. The value is copied into [`Data`]: a load
 //! gives no value that borrows the variables (5.5 item 3).
 //!
+//! Every copy counts against the copy limit of 6.1 item 12, the default
+//! allocation limit of 1,000,000 units whatever the environment's limits
+//! are, before it copies. With a host type it is the decode of step 5. With
+//! none it is the copy into [`Data`], the decode into `Data`, and a load
+//! past the limit fails at step 5 too ([`STEP_DECODE`]).
+//!
 //! ```
 //! use risor::{load_value, Env, Expected, LoadOptions};
 //! let env = Env::builder().var("env", "map<string>").build().unwrap();
@@ -71,13 +77,6 @@ impl Default for LoadOptions {
     }
 }
 
-/// What a load gives on success: the value and the usage of its run.
-#[derive(Clone, Debug)]
-pub(crate) struct Loaded<T> {
-    pub value: T,
-    pub usage: Usage,
-}
-
 /// The failure of a load: the step that failed (0 to 5), its diagnostics,
 /// and the usage when the run was reached (5.2 item 4).
 #[derive(Clone, Debug)]
@@ -112,7 +111,10 @@ fn fail(step: u8, diagnostics: Vec<Diagnostic>, usage: Option<Usage>) -> LoadErr
 }
 
 /// Load a config file into a value (`f10-config.md` 5): steps 0 to 4. The
-/// value is copied.
+/// value is copied into [`Data`], an opaque value as its handle. The copy
+/// counts against the copy limit of 6.1 item 12, 1,000,000 units, before it
+/// copies: past it the load fails at [`STEP_DECODE`] with
+/// `allocation-exceeded`, of class `limit`, with no path and no span.
 pub fn load_value(
     env: &Env,
     text: &str,
@@ -145,10 +147,20 @@ pub fn load_value(
             ))
         }
     };
-    run_steps(env, text, parse, ty, vars, opts.max, opts.run).map(|l| l.value)
+    run_steps(env, text, parse, ty, vars, opts.max, opts.run, |v| {
+        crate::bounded::charge_copy(v, COPY_LIMIT).map_err(|d| vec![d])?;
+        Ok(v.copy())
+    })
 }
 
-fn run_steps(
+/// The copy limit of a load (`f10-config.md` 6.1 item 12): the default
+/// allocation limit, whatever the environment's limits are.
+const COPY_LIMIT: Option<u64> = Some(crate::bounded::DEFAULT_LIMIT);
+
+/// Steps 1 to 4, then `copy`, the step that makes the value a load gives
+/// from the run's value: step 5. Its failure is reported at step 5.
+#[allow(clippy::too_many_arguments)]
+fn run_steps<T>(
     env: &Env,
     text: &str,
     parse: ParseOptions,
@@ -156,7 +168,8 @@ fn run_steps(
     vars: &dyn Vars,
     max: usize,
     run: RunOptions,
-) -> Result<Loaded<Data>, LoadError> {
+    copy: impl FnOnce(&crate::value::Value<'_>) -> Result<T, Vec<Diagnostic>>,
+) -> Result<T, LoadError> {
     // Step 1.
     let parsed = crate::syntax::parse_with(text, parse)
         .map_err(|e| fail(STEP_PARSE, e.diagnostics, None))?;
@@ -191,14 +204,15 @@ fn run_steps(
             Some(usage),
         ));
     }
-    Ok(Loaded {
-        value: v.to_data(),
-        usage,
-    })
+    // Step 5: the copy reads the run's value; nothing is copied before it.
+    copy(&v).map_err(|d| fail(STEP_DECODE, d, Some(usage)))
 }
 
 /// Steps 0 to 5 with T = D(H), the type derived from `H` (F1 6): the value
-/// decoded into `H`.
+/// decoded into `H`. The decode of step 5 has the copy limit of 6.1 item 12,
+/// 1,000,000 units whatever the environment's limits are: past it the load
+/// fails at [`STEP_DECODE`] with `allocation-exceeded`, of class `limit`,
+/// with no path and no span, and copies nothing.
 pub fn load<H: Decode + HostType>(
     env: &Env,
     text: &str,
@@ -219,7 +233,7 @@ pub fn load<H: Decode + HostType>(
 /// [`load`] with [`LoadOptions`]: `max`, `source_limit` (step 1) and `run`
 /// (step 3 cancellation). `opts.expected` is ignored: the expected type is
 /// always derived from `H`. A `source_limit` out of range is `bad-limit`, at
-/// step 0.
+/// step 0. The copy limit of step 5 is the default, as for [`load`].
 pub fn load_with<H: Decode + HostType>(
     env: &Env,
     text: &str,
@@ -243,10 +257,10 @@ pub fn load_with<H: Decode + HostType>(
             None,
         )
     })?;
-    let got = run_steps(env, text, parse, ty.into_ty(), vars, opts.max, opts.run)?;
-    let v = crate::value::Value::from_data(&got.value);
-    // Step 5.
-    crate::decode::decode_max::<H>(&v, opts.max).map_err(|d| fail(STEP_DECODE, d, Some(got.usage)))
+    let max = opts.max;
+    run_steps(env, text, parse, ty.into_ty(), vars, max, opts.run, |v| {
+        crate::decode::decode_max::<H>(v, max, COPY_LIMIT)
+    })
 }
 
 #[cfg(test)]
@@ -370,6 +384,43 @@ mod tests {
         assert_eq!(got.get("b"), Some(&2));
         let err = load::<BTreeMap<String, u8>>(&e, "{a: 300}", &vars(""), 1).unwrap_err();
         assert_eq!(err.step, 5);
+    }
+
+    /// F10 6.1 item 12: 50 references to one string of weight 6,400,000
+    /// count 51 + 5,000,000, past the copy limit of a load, which is the
+    /// default whatever the environment's limits are. Both loads fail at
+    /// step 5 and copy nothing.
+    #[test]
+    fn a_load_has_the_copy_limit() {
+        let e = Env::builder()
+            .limits(crate::Limits {
+                allocation: None,
+                ..crate::Limits::default()
+            })
+            .build()
+            .unwrap();
+        let refs = ["s"; 50].join(", ");
+        let src = format!("const s = \"a\".repeat(6400000); [{refs}]");
+        let t = std::time::Instant::now();
+        let err = load::<Vec<String>>(&e, &src, &crate::NoVars, 1).unwrap_err();
+        assert_eq!(err.step, STEP_DECODE);
+        assert_eq!(err.diagnostics.len(), 1);
+        let d = &err.diagnostics[0];
+        assert_eq!((d.code, d.class), ("allocation-exceeded", Some("limit")));
+        assert!(d.path.is_none() && d.span.is_none());
+        assert!(err.usage.is_some());
+        let err = load_value(&e, &src, &crate::NoVars, LoadOptions::default()).unwrap_err();
+        assert_eq!(err.step, STEP_DECODE);
+        assert_eq!(err.diagnostics[0].code, "allocation-exceeded");
+        assert!(t.elapsed() < std::time::Duration::from_secs(5));
+        // Ten references count 11 + 1,000,000: refused. Nine pass.
+        let nine = format!("const s = \"a\".repeat(6400000); [{}]", ["s"; 9].join(", "));
+        assert_eq!(
+            load::<Vec<String>>(&e, &nine, &crate::NoVars, 1)
+                .unwrap()
+                .len(),
+            9
+        );
     }
 
     #[test]

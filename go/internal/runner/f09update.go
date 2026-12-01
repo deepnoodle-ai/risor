@@ -1,6 +1,8 @@
 package runner
 
 import (
+	"errors"
+
 	risor "github.com/deepnoodle-ai/risor/go/v3"
 	"github.com/deepnoodle-ai/risor/go/v3/internal/casefile"
 	"github.com/deepnoodle-ai/risor/go/v3/internal/diag"
@@ -36,7 +38,7 @@ func (cr *caseRun) update() Result {
 			out := cr.first
 			found := "nothing"
 			if out != nil {
-				found = jsonForm(out.whole())
+				found = out.form(c)
 			} else if cr.conf != nil {
 				found = jsonForm(cr.conf.whole())
 			}
@@ -168,22 +170,60 @@ func (cr *caseRun) update() Result {
 				}
 			}
 		}
-		if e.JSON != nil {
-			if t, err := risor.JSONText(o.v); err == nil {
+		if e.JSON != nil || e.JSONFails != nil {
+			// 4.4, json and jsonFails: the one the outcome has. The value
+			// goes to the JSON text function and to nothing else (F6 11.2
+			// item 8).
+			t, err := caseText(c, o.v)
+			var fe *risor.Error
+			switch {
+			case err == nil:
 				m["json"] = t
+			case errors.As(err, &fe) && len(fe.Diagnostics) > 0 && jsonFailCodes[fe.Diagnostics[0].Code]:
+				m["jsonFails"] = fe.Diagnostics[0].Code
+			default:
+				return notWritten()
 			}
 		}
 	default:
 		m = o.whole().(map[string]any)
 	}
-	if holdsOpaqueKey(m["value"]) || depthOf(m, 1) > casefile.MaxDepth-2 {
+	// A value too large to write is not written (4.3). The size is tested
+	// first, by a writer that stops at the case's text limit: the walks
+	// after it are then bounded by that size.
+	if holdsLarge(c, m) || holdsOpaqueKey(m["value"]) || depthOf(m, 1) > casefile.MaxDepth-2 {
 		return notWritten()
 	}
 	return written(r, m)
 }
 
+// holdsLarge reports whether a new expect would hold a value too large to
+// write (4.3, 6.2 item 4): its value, or the data of one of its
+// diagnostics, the values of a run it holds.
+func holdsLarge(c *casefile.Case, m map[string]any) bool {
+	if v, ok := m["value"]; ok && !fits(c, v) {
+		return true
+	}
+	ds, _ := m["diagnostics"].([]any)
+	for _, d := range ds {
+		if dm, ok := d.(map[string]any); ok {
+			if x, ok := dm["data"]; ok && !fits(c, x) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// jsonFailCodes are the codes a result's jsonFails may hold (F6 11.2 item 7).
+var jsonFailCodes = map[string]bool{"allocation-exceeded": true, "wrong-kind": true, "depth-exceeded": true, "number-range": true}
+
+// written is the result of a case updated with the new expect m. The values
+// of a run m holds are within the case's text limit (holdsLarge), so m is
+// written whole.
 func written(r Result, m map[string]any) Result {
-	return Result{Verdict: Pass, Updated: true, NewExpect: jsonForm(m), Case: r.Case}
+	text, _ := formWithin(m, -1)
+	return Result{Verdict: Pass, Updated: true, NewExpect: text, Case: r.Case}
 }
 
 func hasDiff(r Result, name string) bool {

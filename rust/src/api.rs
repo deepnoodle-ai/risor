@@ -528,16 +528,63 @@ pub fn truthy(v: &Value<'_>) -> bool {
     v.truthy()
 }
 
-/// The JSON text of a value (`03-host.md` 3.2.4): keys in code point order,
-/// numbers in the rendering of `01-language.md`. It fails with an error of
-/// phase `run` and one diagnostic: `wrong-kind` on an opaque value,
-/// `number-range` on a number that cannot enter, and `depth-exceeded` past
-/// depth 200.
+/// The options of [`json_text_with`] (`03-host.md` 3.2.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JsonTextOptions {
+    /// The text limit in units, or `None` to turn it off, as
+    /// [`Limits::allocation`](crate::Limits::allocation) is turned off. The
+    /// size of a text is its weight in UTF-16 code units divided by 64,
+    /// rounded down, so a limit of `L` admits a text of `64 * L + 63` code
+    /// units. The default is the default allocation limit, 1,000,000.
+    pub limit: Option<u64>,
+}
+
+impl Default for JsonTextOptions {
+    fn default() -> JsonTextOptions {
+        JsonTextOptions {
+            limit: Some(crate::bounded::DEFAULT_LIMIT),
+        }
+    }
+}
+
+/// The JSON text of a value (`03-host.md` 3.2.4), with the default text
+/// limit of 1,000,000 units: [`json_text_with`] and
+/// [`JsonTextOptions::default`].
 pub fn json_text(v: &Value<'_>) -> Result<String, Error> {
-    crate::eval::to_json(v).map_err(|code| {
+    json_text_with(v, &JsonTextOptions::default())
+}
+
+/// The JSON text of a value (`03-host.md` 3.2.4): keys in code point order,
+/// numbers in the rendering of `01-language.md`. It is not a run and charges
+/// nothing. It fails with an error of phase `run` and one diagnostic with no
+/// span: `wrong-kind` on an opaque value, `number-range` on a number that
+/// cannot enter, `depth-exceeded` past depth 200, and `allocation-exceeded`,
+/// of class `limit`, when the size of the text passes the text limit.
+///
+/// A run can build, for a few units, a value whose parts are shared, and
+/// whose text is larger than any memory. The writer counts as it writes and
+/// stops at the limit, so its time and memory are bounded by the limit and
+/// not by the value. A host that writes a result for another party gives the
+/// allocation limit it gave the run (3.2.4 item 3).
+///
+/// ```
+/// use risor::{json_text_with, parse, CompileOptions, Env, JsonTextOptions, NoVars};
+/// let env = Env::default();
+/// let p = env.compile(&parse(r#""a".repeat(200)"#).unwrap(), CompileOptions::default()).unwrap();
+/// let v = p.run(&NoVars).unwrap();
+/// let e = json_text_with(&v, &JsonTextOptions { limit: Some(2) }).unwrap_err();
+/// assert_eq!(e.first().code, "allocation-exceeded");
+/// assert!(json_text_with(&v, &JsonTextOptions { limit: Some(3) }).is_ok());
+/// ```
+pub fn json_text_with(v: &Value<'_>, opts: &JsonTextOptions) -> Result<String, Error> {
+    crate::bounded::write_json(v, crate::bounded::TextOptions::json(opts.limit)).map_err(|code| {
         let message = match code {
             "wrong-kind" => "an opaque value has no JSON form",
             "number-range" => "the number is out of range",
+            "allocation-exceeded" => {
+                let limit = opts.limit.unwrap_or(u64::MAX);
+                return Error::one(crate::bounded::limit_diagnostic(limit));
+            }
             _ => "the value is deeper than 200",
         };
         Error::one(Diagnostic::bare(Phase::Run, code, message))

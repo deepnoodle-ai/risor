@@ -37,6 +37,8 @@ A Rust host works in four stages ([`spec/core/03-host.md`](../../spec/core/03-ho
 
 Inspect results with `Value` accessors (`as_bool`, `as_i64`, `as_f64`, `as_str`, `field`, `elem`), `truthy(&v)`, and `json_text(&v)`. Render failures with `render_line`, `render_detail`, and `render_json`.
 
+A result can share parts: `const a = [b, b]` holds `b` twice and costs one list. Its JSON text, or a copy of it, can be far larger than the run's allocation. The functions that write or copy a whole result therefore have limits of their own, described in [section 4](#4-limits-usage-and-cancellation).
+
 <!-- risor-verify: {"mode": "rust"} -->
 ```rust
 use std::collections::HashMap;
@@ -240,6 +242,7 @@ Key rules ([`spec/core/03-host.md`](../../spec/core/03-host.md) 3.5):
 - Charge steps and allocation with `call.charge(steps)` and `call.allocate(units)`. Both return `Result<(), Stop>`; on `Err(Stop)`, return immediately so the run ends with the uncatchable limit code.
 - Check `call.cancelled()` before blocking or doing heavy work.
 - Return `Err(HostError::from("..."))` for a catchable `function-error` (or `?` a `risor::Error` directly—`HostError` implements `From<risor::Error>`). Panicking produces an uncatchable `function-panic`.
+- Arguments arrive as `&[Value<'_>]`, read in place: the crate copies nothing before your closure runs. If you copy an argument with `to_data()` or `decode`, that copy has the copy limit of [section 4](#4-limits-usage-and-cancellation), and `?` turns its `allocation-exceeded` into a `function-error`.
 
 ### Opaque values
 
@@ -347,6 +350,15 @@ Configure execution limits on `EnvBuilder::limits(Limits { ... })`:
 | `depth` | `200` | `1..=400` (cannot disable) | `depth-exceeded` |
 | `ParseOptions::source_limit` | `SOURCE_LIMIT` (1,048,576) | Option on `parse_with`, `parse_template_with`, `format_with`, `load_with`, `complete_with`, `hover_with` | `source-too-large` |
 
+Two more limits apply after a run, to a whole value that leaves it. Each is a number of allocation units: a text of UTF-16 weight `w` has size `w / 64`, rounded down, so a limit `L` admits a weight up to `64·L + 63`. Each fails with `allocation-exceeded`, class `limit`, no span and no path, and the catalog's message.
+
+| Limit | Default | Disable | Where |
+| --- | --- | --- | --- |
+| Text limit | `Some(1_000_000)` | `None` | `json_text` (default); `json_text_with(&v, &JsonTextOptions { limit })`. The writer counts as it writes and stops at the limit. |
+| Copy limit | `Some(1_000_000)` | `None` | `decode`, `Value::to_data` (default); `decode_with(&v, &DecodeOptions { limit })`, `Value::to_data_with`. `load`, `load_with` and `load_value` always use the default. |
+
+The copy limit counts a value before it is copied ([`spec/packages/f10-config.md`](../../spec/packages/f10-config.md) 6.1 item 12): a list of `n` counts `1 + n`, a map of `n` counts `1 + n` plus the size of each key, a string counts its size, and a number, bool or null counts 0. A part counts at each place it stands, so a string held 50 times counts 50 times. A hand-written `Decode` impl needs no change: `decode` counts the whole value before it calls `Decode::decode`.
+
 Pass `RunOptions { cancel: Some(Arc<AtomicBool>) }` to `prog.run_with` or `prog.measure_with` to cancel a run (`cancelled`). `prog.measure` / `prog.measure_with` return `(Result<Value<'_>, Error>, Usage)` so you always receive usage counts even on failure. Limit errors cannot be caught by `try { ... } catch`.
 
 <!-- risor-verify: {"mode": "rust"} -->
@@ -355,7 +367,8 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
 use risor::{
-    parse, parse_with, CompileOptions, Env, Limits, NoVars, ParseOptions, RunOptions,
+    decode_with, json_text, json_text_with, parse, parse_with, CompileOptions, DecodeOptions,
+    Env, JsonTextOptions, Limits, NoVars, ParseOptions, RunOptions,
 };
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -403,6 +416,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )
     .unwrap_err();
     assert_eq!(err.first().code, "source-too-large");
+
+    // A run that shares one list at 30 levels costs a few units, but its
+    // text would be about 8 GiB. The writer stops at the text limit.
+    let mut src = String::from("const a0 = [1, 2];");
+    for i in 1..=30 {
+        src.push_str(&format!(" const a{i} = [a{}, a{}];", i - 1, i - 1));
+    }
+    src.push_str(" a30");
+    let shared = Env::default().compile(&parse(&src)?, CompileOptions::default())?;
+    let big = shared.run(&NoVars)?;
+    let err = json_text(&big).unwrap_err();
+    assert_eq!(err.first().code, "allocation-exceeded");
+    assert_eq!(err.first().class, Some("limit"));
+
+    // A text of weight 259 has size 4: a limit of 4 takes it, 3 does not.
+    let pair = Env::default().compile(
+        &parse(r#"const s = "a".repeat(126); [s, s]"#)?,
+        CompileOptions::default(),
+    )?;
+    let v = pair.run(&NoVars)?;
+    assert!(json_text_with(&v, &JsonTextOptions { limit: Some(4) }).is_ok());
+    assert!(json_text_with(&v, &JsonTextOptions { limit: Some(3) }).is_err());
+
+    // The copy counts 1 + 2 for the list and 1 for each string: 5.
+    let copy = |limit| decode_with::<Vec<String>>(&v, &DecodeOptions { limit });
+    assert_eq!(copy(Some(5))?.len(), 2);
+    assert_eq!(copy(Some(4)).unwrap_err().first().code, "allocation-exceeded");
+    assert!(copy(None).is_ok());
     Ok(())
 }
 ```
@@ -478,6 +519,8 @@ Validate host values against any `Type` with `conform(&v, &t)` (or `conform_with
 
 With `#[derive(risor::Host)]`, `risor::load::<T>(&env, src, &vars, max)` runs all six config-loading steps in order—declare (`STEP_DECLARE = 0`), parse (`1`), check (`2`), run (`3`), conform (`4`), and decode into `T` (`5`)—returning `Result<T, LoadError>`. Use `load_with` to pass `LoadOptions` (such as `source_limit` or `RunOptions { cancel }`), `load_value` to get owned `Data` without decoding into a Rust struct, and `risor::decode::<T>(&val)` to decode any `Value`.
 
+Step 5 copies the run's value, so it has the copy limit of [section 4](#4-limits-usage-and-cancellation) at its default, 1,000,000 units, counted before the copy. A config whose value is too large to copy fails at `STEP_DECODE` with `allocation-exceeded`, class `limit`, no path and no span. `decode` has the same default; `decode_with(&val, &DecodeOptions { limit })` sets another or turns it off with `None`.
+
 <!-- risor-verify: {"mode": "rust"} -->
 ```rust
 use std::collections::BTreeMap;
@@ -525,6 +568,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Standalone decode into a Rust type.
     let list_data = Data::List(vec![Data::Int(1), Data::Int(2)]);
     assert_eq!(decode::<Vec<u8>>(&Value::from_data(&list_data))?, vec![1, 2]);
+
+    // A config that holds one long string 50 times costs one string, but a
+    // copy would hold 50: 51 + 50 * 20,312 units. It fails at step 5 before
+    // anything is copied.
+    let shared = format!(r#"const s = "a".repeat(1300000); [{}]"#, vec!["s"; 50].join(", "));
+    let err = load::<Vec<String>>(&env, &shared, &risor::NoVars, 5).unwrap_err();
+    assert_eq!(err.step, STEP_DECODE);
+    assert_eq!(err.diagnostics[0].code, "allocation-exceeded");
 
     // Port overflow fails at STEP_DECODE (step 5).
     let err = load::<ServerConfig>(
@@ -764,7 +815,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .build()?;
             let p = child.compile(&tool_expr, CompileOptions::default())?;
             let mut vars = BTreeMap::new();
-            vars.insert("xs".to_string(), args[0].to_data());
+            vars.insert("xs".to_string(), args[0].to_data()?);
             let (result, used) = p.measure_with(
                 &vars,
                 RunOptions {
@@ -774,7 +825,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             call.charge(used.steps).map_err(stop_err)?;
             call.allocate(used.allocated).map_err(stop_err)?;
             match result {
-                Ok(v) => Ok(v.to_data()),
+                Ok(v) => Ok(v.to_data()?),
                 Err(e) => match e.first().code {
                     "steps-exceeded" => Err(call.charge(u64::MAX).map_err(stop_err).unwrap_err()),
                     "allocation-exceeded" => {

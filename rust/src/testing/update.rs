@@ -134,8 +134,16 @@ fn new_expect(case: &Case, cap: &Captured) -> Option<Json> {
             if ran.as_ref().is_some_and(|r| r.opaque_key) {
                 return None;
             }
+            // 4.3: a new `expect` that would hold a value too large to
+            // write (6.2 item 4) is not written, and the case is `fail`. An
+            // `expect` of the same shape without `value` is written.
+            let large = ran.as_ref().is_some_and(|r| r.large);
+            let states_value = old.is_some_and(|o| keys(o).iter().any(|k| k == "value"));
+            if large && (states_value || !same(Shape::Result)) {
+                return None;
+            }
             if !same(Shape::Result) {
-                let r = ran.as_ref().map(|r| (r.value.clone(), r.steps, r.units));
+                let r = ran.as_ref().map(|r| (r.written(), r.steps, r.units));
                 return Some(result_json(ty.as_deref(), r));
             }
             // F16 11.8 item 2: a schema that fails the law is not written.
@@ -144,11 +152,11 @@ fn new_expect(case: &Case, cap: &Captured) -> Option<Json> {
             }
             let old = old?;
             let mut m = Vec::new();
-            for k in keys(old) {
+            for mut k in keys(old) {
                 let v = match k.as_str() {
                     "type" => ty.clone().map(Json::Str),
                     "sites" => sites.clone(),
-                    "value" => ran.as_ref().map(|r| r.value.clone()),
+                    "value" => ran.as_ref().and_then(|r| r.written()),
                     "truthy" => ran.as_ref().map(|r| Json::Bool(r.truthy)),
                     "steps" => ran.as_ref().map(|r| Json::Num(r.steps as f64)),
                     "allocated" => ran.as_ref().map(|r| Json::Num(r.units as f64)),
@@ -158,7 +166,25 @@ fn new_expect(case: &Case, cap: &Captured) -> Option<Json> {
                         let es = entries_expect(old.get("entries")?, entries.as_deref()?)?;
                         Some(es)
                     }
-                    "json" => ran.as_ref().and_then(|r| r.json.clone()).map(Json::Str),
+                    // `json` and `jsonFails` (4.4): the one the outcome has,
+                    // the text or the code, in the place of the old one.
+                    "json" | "jsonFails" => {
+                        if m.iter().any(|(k, _)| k == "json" || k == "jsonFails") {
+                            None
+                        } else {
+                            ran.as_ref().and_then(|r| match (&r.json, r.json_fails) {
+                                (Some(t), _) => {
+                                    k = "json".into();
+                                    Some(Json::Str(t.clone()))
+                                }
+                                (None, Some(c)) => {
+                                    k = "jsonFails".into();
+                                    Some(Json::Str(c.into()))
+                                }
+                                (None, None) => None,
+                            })
+                        }
+                    }
                     "analysis" => {
                         super::run::analysis_text(case).and_then(|t| crate::json::parse(&t).ok())
                     }
@@ -315,7 +341,7 @@ fn whole(cap: &Captured) -> Json {
         Captured::Failure { phase, diags, .. } => failure_json(*phase, diags, None),
         Captured::Result { ty, ran, .. } => result_json(
             ty.as_deref(),
-            ran.as_ref().map(|r| (r.value.clone(), r.steps, r.units)),
+            ran.as_ref().map(|r| (r.written(), r.steps, r.units)),
         ),
         Captured::Conform(c) => {
             Json::Obj(vec![("conforms".into(), Json::Bool(c.function.is_none()))])

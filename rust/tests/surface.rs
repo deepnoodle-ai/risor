@@ -380,6 +380,49 @@ fn json_text_fails_with_an_error() {
     assert_eq!(e.first().code, "wrong-kind");
 }
 
+/// `03-host.md` 3.2.4 and F10 6.1 item 12: the text limit and the copy
+/// limit, each a whole number of units or off (`None`), as the allocation
+/// limit is.
+#[test]
+fn the_text_and_copy_limits() {
+    use risor::{decode_with, json_text_with, DecodeOptions, JsonTextOptions};
+    let env = Env::default();
+    let p = env
+        .compile(
+            &parse(r#"const s = "a".repeat(126); [s, s]"#).unwrap(),
+            CompileOptions::default(),
+        )
+        .unwrap();
+    let v = p.run(&NoVars).unwrap();
+    // The text weighs 2 + 2 * 128 + 1 = 259: size 4.
+    let text = |limit| json_text_with(&v, &JsonTextOptions { limit });
+    assert!(text(Some(4)).is_ok());
+    let e = text(Some(3)).unwrap_err();
+    assert_eq!(e.phase, Phase::Run);
+    let d = e.first();
+    assert_eq!(
+        (d.code, d.class, d.span),
+        ("allocation-exceeded", Some("limit"), None)
+    );
+    assert_eq!(
+        d.message,
+        "the run needed more than its limit of 3 allocation units"
+    );
+    assert!(text(None).is_ok());
+    assert_eq!(JsonTextOptions::default().limit, Some(1_000_000));
+    // The copy counts 1 + 2 for the list and 1 for each string.
+    let copy = |limit| decode_with::<Vec<String>>(&v, &DecodeOptions { limit });
+    assert_eq!(copy(Some(5)).unwrap().len(), 2);
+    assert_eq!(
+        copy(Some(4)).unwrap_err().first().code,
+        "allocation-exceeded"
+    );
+    assert!(copy(None).is_ok());
+    assert!(v.to_data_with(&DecodeOptions { limit: Some(5) }).is_ok());
+    assert!(v.to_data_with(&DecodeOptions { limit: Some(4) }).is_err());
+    assert_eq!(DecodeOptions::default().limit, Some(1_000_000));
+}
+
 #[test]
 fn decode_takes_no_maximum() {
     let v = Value::from_data(&Data::List(vec![Data::Float(1.0), Data::Float(2.0)]));

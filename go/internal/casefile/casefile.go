@@ -40,6 +40,9 @@ type Case struct {
 	Removed []string
 	// Groups are the opt-in groups the case turns on (package F6 11.1).
 	Groups []string
+	// JSONLimit is the text limit the runner gives the JSON text function
+	// (package F6 11.2 item 6), or nil for none: the function's default.
+	JSONLimit *int64
 	// Facts are the host facts someNotNull of the case, each its members
 	// (package F14 10.1). Nil when absent; empty for "facts": [].
 	Facts [][]string
@@ -188,19 +191,19 @@ type Expect struct {
 	Phase       string // empty for a result
 	Diagnostics []*ExpDiag
 
-	Type     *string
-	Sites    []Site
+	Type  *string
+	Sites []Site
 	// Schema is the expected SchemaOf of the type (package F16 11.8): nil
 	// for a refusal. HasSchema says the field is present.
-	Schema     any
-	HasSchema  bool
+	Schema    any
+	HasSchema bool
 	// Entries is the expected Entries list (package F16 12.10).
 	Entries    []ExpEntry
 	HasEntries bool
 	HasSites   bool
-	Value    any
-	HasValue bool
-	Truthy   *bool
+	Value      any
+	HasValue   bool
+	Truthy     *bool
 	// Description is the expected description of the environment (F1 7.2).
 	Description    any
 	HasDescription bool
@@ -210,7 +213,11 @@ type Expect struct {
 	// Conform is a conform result (F4 9.2), or nil.
 	Conform *ConformResult
 	// JSON is the expected JSON text of the value (F6 11.2), or nil.
-	JSON      *string
+	JSON *string
+	// JSONFails is the code the JSON text function must fail with (F6 11.2
+	// item 7), or nil. The value of such a case may be too large to walk:
+	// it is given to the JSON text function and to nothing else (item 8).
+	JSONFails *string
 	Steps     *int64
 	Allocated *int64
 	// Rendered is the expected renderings of a failure (F8 7.3), or nil.
@@ -319,11 +326,11 @@ func (v *validator) invalid(format string, args ...any) error {
 
 var (
 	headerFields = set("cases", "source", "file", "version", "env", "opaque", "methods",
-		"functions", "reject", "returns", "vars", "limits", "precondition", "check", "schemas", "template", "removed", "types", "conform", "groups", "returnsSchema", "load", "facts", "docs", "entry", "args", "input", "entryReturns")
+		"functions", "reject", "returns", "vars", "limits", "precondition", "check", "schemas", "template", "removed", "types", "conform", "groups", "returnsSchema", "load", "facts", "docs", "entry", "args", "input", "entryReturns", "jsonLimit")
 	caseFields = set("name", "source", "file", "version", "env", "opaque", "methods",
-		"functions", "reject", "returns", "vars", "limits", "skip", "expect", "precondition", "check", "schemas", "template", "removed", "types", "conform", "groups", "render", "runner", "update", "program", "returnsSchema", "load", "facts", "docs", "entry", "args", "input", "entryReturns",
+		"functions", "reject", "returns", "vars", "limits", "skip", "expect", "precondition", "check", "schemas", "template", "removed", "types", "conform", "groups", "render", "runner", "update", "program", "returnsSchema", "load", "facts", "docs", "entry", "args", "input", "entryReturns", "jsonLimit",
 		"format", "formatTemplate", "complete", "hover") // the last four: package F12 7
-	resultFields = set("type", "sites", "value", "truthy", "steps", "allocated", "description", "analysis", "json", "schema", "entries")
+	resultFields = set("type", "sites", "value", "truthy", "steps", "allocated", "description", "analysis", "json", "jsonFails", "schema", "entries")
 	// F2 4.2, 4.3.
 	analysisFields = set("names", "refs", "calls", "literal", "segments")
 	analysisBanned = []string{"env", "opaque", "methods", "functions", "reject", "returns", "vars", "limits", "check", "precondition", "version", "entry", "args", "input", "entryReturns"}
@@ -342,6 +349,7 @@ var (
 	limitFields        = set("steps", "allocation", "depth", "source")
 	siteFields         = set("class", "span")
 	phases             = set("declare", "parse", "check", "run")
+	jsonFailCodes      = set("allocation-exceeded", "wrong-kind", "depth-exceeded", "number-range") // F6 11.2 item 7
 	siteClasses        = set("dynamic", "index", "divide", "value", "host")
 	diagClasses        = set("constant-condition", "dynamic", "index", "divide", "value", "host",
 		"environment", "range", "limit")
@@ -594,6 +602,11 @@ func (v *validator) fields(m map[string]any, where string) error {
 	if x, ok := m["facts"]; ok { // F14 10.1
 		if _, err := factsOf(x); err != nil {
 			return v.invalid("%s: %v", where, err)
+		}
+	}
+	if x, ok := m["jsonLimit"]; ok { // F6 11.2 item 7
+		if n, ok := isWhole(x); !ok || n < 0 {
+			return v.invalid("%s: jsonLimit is not a whole number of 0 or more", where)
 		}
 	}
 	if x, ok := m["groups"]; ok { // F6 11.1 item 4
@@ -885,6 +898,10 @@ func (v *validator) build(m map[string]any, where string) (*Case, error) {
 		if c.Groups == nil {
 			c.Groups = []string{}
 		}
+	}
+	if x, ok := m["jsonLimit"]; ok {
+		n, _ := isWhole(x)
+		c.JSONLimit = &n
 	}
 	if x, ok := m["types"]; ok {
 		c.Types = buildNamedTypes(x)
@@ -1257,6 +1274,16 @@ func (v *validator) expect(x any, where string) (*Expect, error) {
 				return nil, v.invalid("%s: json is not a string", where)
 			}
 			e.JSON = &s
+		}
+		if x, ok := m["jsonFails"]; ok { // F6 11.2 item 7
+			s, ok := x.(string)
+			if !ok || !jsonFailCodes[s] {
+				return nil, v.invalid("%s: jsonFails is not allocation-exceeded, wrong-kind, depth-exceeded or number-range", where)
+			}
+			if e.JSON != nil || e.HasValue {
+				return nil, v.invalid("%s: jsonFails with json or value", where)
+			}
+			e.JSONFails = &s
 		}
 		if _, ok := m["conforms"]; ok {
 			return nil, v.invalid("%s: a conform result in a case without conform", where)

@@ -1,6 +1,7 @@
 package risorcli
 
 import (
+	"strconv"
 	"testing"
 
 	risor "github.com/deepnoodle-ai/risor/go/v3"
@@ -70,4 +71,30 @@ func TestStandaloneParseErrorsDoNotUsePriorShadowMap(t *testing.T) {
 	assert.NoError(t, r.Err)
 	assert.True(t, len(r.Diagnostics) > 0 && r.Diagnostics[0].Span != nil)
 	assert.Equal(t, r.Diagnostics[0].Span.Start, risor.Pos{Line: 1, Column: 9})
+}
+
+// The REPL writes a value with the allocation limit of its environment as
+// the text limit (03-host.md 3.2.4 item 3): a value too large to write is
+// allocation-exceeded, with no value, and what it held stays held.
+func TestSessionTextLimit(t *testing.T) {
+	env, err := risor.NewEnv(risor.Limits{Allocation: 1000})
+	assert.NoError(t, err)
+	s := NewSession(env, risor.Map{})
+	src := "const a0 = [1, 2];\n"
+	for i := 1; i <= 30; i++ {
+		p := "a" + strconv.Itoa(i-1)
+		src += "const a" + strconv.Itoa(i) + " = [" + p + ", " + p + "];\n"
+	}
+	assert.Equal(t, s.Eval(src), EntryResult{})
+	r := s.Eval("a30")
+	assert.Equal(t, r.Value, "")
+	assert.Equal(t, len(r.Diagnostics), 1)
+	assert.Equal(t, r.Diagnostics[0].Code, "allocation-exceeded")
+	assert.Contains(t, r.Diagnostics[0].Message, "limit of 1000 allocation units")
+	assert.Equal(t, s.Eval("a2").Value, "[[[1,2],[1,2]],[[1,2],[1,2]]]\n")
+	// With the limit off, nothing limits the text.
+	off, err := risor.NewEnv(risor.Limits{Allocation: risor.NoLimit})
+	assert.NoError(t, err)
+	assert.Equal(t, NewSession(off, nil).textLimit, int64(risor.NoLimit))
+	assert.Equal(t, AllocationLimit(nil), int64(1_000_000))
 }

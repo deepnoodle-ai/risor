@@ -277,7 +277,7 @@ Update mode is never on by default, and never implied by a missing `expect`.
 | Passes | `pass` | No: an `expect` that passes is kept as it is spelled |
 | Fails on `functions` (`03-host.md` 3.10.4) | `fail` | No |
 | Its outcome is a `declare` failure, and its `expect` is absent or not a failure of phase `declare` | `fail` | No |
-| Its new `expect` would hold a map with the key `$opaque`, or would make the file nest deeper than `03-host.md` 3.10.1 item 4 allows, or would be a `declare` failure with more than one diagnostic | `fail` | No |
+| Its new `expect` would hold a map with the key `$opaque`, or would make the file nest deeper than `03-host.md` 3.10.1 item 4 allows, or would be a `declare` failure with more than one diagnostic, or would hold a value too large to write (6.2 item 4) | `fail` | No |
 | A conform case (F4 9.2) whose three ways disagree | `fail` | No |
 | A runner case, a render case (F8 7.4), or a case not selected (8.1) | As in an ordinary run, or not run | No |
 | Any other case | `updated` | Yes |
@@ -307,6 +307,11 @@ every stage: it is run when its program compiles, whether or not it has `vars`.
 | A failure, written whole | `phase`, and `diagnostics` with every column the phase may write |
 | A conform result, same shape | Each of `conforms`, `path`, `message`, `steps` and F8's `failures` the old `expect` had. `path` and `message` are left out when `conforms` is `true`; `failures` is left out when `conform` has no `max`. Each entry of `failures` has `path` and `message`, or for the limit diagnostic that ends the list, `code` and `message` (F8 7.5) |
 | A conform result, written whole | `conforms`; `path` and `message` when it is `false`; `steps` |
+
+**`json` and `jsonFails`** (F6 11.2). An old `expect` that has either gets
+the one the outcome has: `json` with the text when the JSON text function gives
+one, `jsonFails` with its code when the function fails. A case written whole
+has neither.
 
 **The columns of a diagnostic.** For a failure of the same phase, the columns
 are `code` and every field that some diagnostic of the old list has.
@@ -452,7 +457,27 @@ argument, as in a row (`03-host.md` 3.10.4 item 2).
    `2`.
 2. F comes from the first run that differs in that name: the checked run, then
    the run with the static rules alone.
-3. E and F are written whole, never cut.
+3. E and F are written whole, never cut, but for item 4.
+4. **A value too large to write.** A value is too large to write when the
+   size of its JSON form (`02-evaluation.md` 4 item 2) is greater than the
+   text limit of the case: its `jsonLimit` (F6 11.2 item 6), or the default
+   of the JSON text function. A runner stops at the limit: it does not walk
+   or write the rest of the value. For such a value:
+
+   | Difference | F |
+   | --- | --- |
+   | `value` | The words `a value too large to write`, with no quotation marks |
+   | `outcome` | The outcome with `"large":true` and no `value`, as the line of the `outcome` command has it (`suite/README.md`) |
+
+   Another value of a run that a report would write (the data of a
+   failure, the arguments of a stub's call) is bounded the same way; the
+   text written in its place is a binding rule.
+   In update mode the case is `fail` and is not written (4.3). A value that
+   is not too large is written as before (`15-build-rulings.md` R419).
+5. **`json` and `jsonFails`.** For the difference `json`, E is the JSON
+   form of the field the case states: the text of `json`, or the code of
+   `jsonFails`. F is the JSON form of the text the function gave, or of the
+   code it failed with.
 
 Example, for `{"name": "a", "source": "1 + 2", "expect": {"value": 4}}`:
 

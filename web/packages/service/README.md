@@ -73,7 +73,16 @@ type RunResult =
   | { ok: false; stage: "declare" | "compile" | "run" | "stopped"; problems: Problem[]; usage?: Usage; ms?: number };
 ```
 
-`json` is Risor's JSON text of the value. `parseJsonTree(json)` gives a tree
-for a view.
+`json` is Risor's JSON text of the value, made with the run's allocation limit
+as its text limit: a value whose text is larger fails the run with
+`allocation-exceeded`, and no `json` is returned. A server that answers a
+preview's `run` should do the same: `jsonText(value, { limit })` with the
+limit it gave the run.
+
+`parseJsonTree(json, limit?)` gives a tree for a view, and
+`prettyJSON(json, indent?, limit?)` an indented text. Each has a limit in
+units, as Risor's `decode` and `jsonText` have (default 1,000,000, `null` for
+none), and throws a `RangeError` past it: a tree of a text, or an indented
+copy, can be many times larger than the text.
 
 License: Apache-2.0

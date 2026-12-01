@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 
 	risor "github.com/deepnoodle-ai/risor/go/v3"
@@ -224,41 +225,110 @@ func outcome(c *casefile.Case) string {
 			return fail(err, &u)
 		}
 	}
-	b.WriteString(`,"phase":null,"value":`)
-	writeJSON(&b, v)
+	b.WriteString(`,"phase":null`)
+	// suite/README.md, item 4 of the lines: a value whose text passes the
+	// text limit is not written. The writer stops at the limit, so a value
+	// too large for memory is never walked whole.
+	limit := int64(1_000_000) // the default of 03-host.md 3.2.4 item 1
+	if c.JSONLimit != nil {
+		limit = *c.JSONLimit
+	}
+	var vb strings.Builder
+	if (&lineWriter{b: &vb, room: 64*limit + 63}).value(v) {
+		b.WriteString(`,"value":`)
+		b.WriteString(vb.String())
+	} else {
+		b.WriteString(`,"large":true`)
+	}
 	fmt.Fprintf(&b, `,"steps":%d,"units":%d}`, u.Steps, u.Allocated)
 	return b.String()
 }
 
 func writeJSON(b *strings.Builder, v any) {
+	(&lineWriter{b: b, room: -1}).value(v)
+}
+
+// lineWriter writes a value as a line writes it, and counts its weight as
+// the JSON text function does (03-host.md 3.2.4), an opaque value as the
+// text written for it. It stops when the weight passes room (-1 for none).
+type lineWriter struct {
+	b       *strings.Builder
+	w, room int64
+}
+
+// put writes s, whose weight is n, or reports that it does not fit.
+func (lw *lineWriter) put(s string, n int64) bool {
+	if lw.room >= 0 {
+		if n > lw.room-lw.w {
+			return false
+		}
+		lw.w += n
+	}
+	lw.b.WriteString(s)
+	return true
+}
+
+func (lw *lineWriter) ascii(s string) bool { return lw.put(s, int64(len(s))) }
+
+// quoted writes the JSON form of a string, weighed before it is made.
+func (lw *lineWriter) quoted(s string) bool {
+	if lw.room < 0 {
+		return lw.put(value.QuoteJSON(s), 0)
+	}
+	left := lw.room - lw.w - 2
+	if left < 0 {
+		return false
+	}
+	w, ok := value.WeightTo(s, left)
+	if !ok {
+		return false
+	}
+	return lw.put(value.QuoteJSON(s), 2+w+int64(value.EscapeExtra(s)))
+}
+
+func (lw *lineWriter) value(v any) bool {
 	v, _ = value.Read(v)
 	switch value.KindOf(v) {
 	case value.List:
-		b.WriteByte('[')
-		for i := 0; i < value.Len(v); i++ {
-			if i > 0 {
-				b.WriteByte(',')
-			}
-			writeJSON(b, value.At(v, i))
+		if !lw.ascii("[") {
+			return false
 		}
-		b.WriteByte(']')
+		for i, n := 0, value.Len(v); i < n; i++ {
+			if i > 0 && !lw.ascii(",") {
+				return false
+			}
+			if !lw.value(value.At(v, i)) {
+				return false
+			}
+		}
+		return lw.ascii("]")
 	case value.Map:
-		b.WriteByte('{')
+		if !lw.ascii("{") {
+			return false
+		}
+		// Each entry writes at least its quotes, a colon and one character:
+		// a map that cannot fit stops before its keys are sorted.
+		if lw.room >= 0 && int64(value.Len(v)) > (lw.room-lw.w)/4 {
+			return false
+		}
 		for i, k := range value.Keys(v) {
-			if i > 0 {
-				b.WriteByte(',')
+			if i > 0 && !lw.ascii(",") {
+				return false
 			}
 			x, _ := value.Get(v, k)
-			b.WriteString(value.QuoteJSON(k) + ":")
-			writeJSON(b, x)
+			if !lw.quoted(k) || !lw.ascii(":") || !lw.value(x) {
+				return false
+			}
 		}
-		b.WriteByte('}')
+		return lw.ascii("}")
 	case value.OpaqueKind:
 		o, _ := v.(casefile.OpaqueValue)
-		fmt.Fprintf(b, `{"$opaque":{"type":%s,"id":%d}}`, value.QuoteJSON(o.Type), o.ID)
-	default:
-		b.WriteString(value.Debug(v))
+		s := `{"$opaque":{"type":` + value.QuoteJSON(o.Type) + `,"id":` + strconv.FormatInt(o.ID, 10) + `}}`
+		return lw.put(s, value.Weight(s))
+	case value.String:
+		return lw.quoted(v.(string))
 	}
+	return lw.ascii(value.Debug(v))
 }
 
 // conformLine is the outcome line of a conform case (F4 9.5).

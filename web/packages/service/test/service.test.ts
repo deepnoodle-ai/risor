@@ -73,6 +73,31 @@ describe("the JSON tree", () => {
     assert.throws(() => parseJsonTree("{"), SyntaxError);
     assert.equal(prettyJSON(`{"a":[1.0,{}]}`), `{\n  "a": [\n    1.0,\n    {}\n  ]\n}`);
   });
+
+  test("the tree counts as Risor's decode does, and stops past its limit", () => {
+    // An array of n counts 1 + n: 99 elements count 100.
+    const list = (n: number) => `[${new Array(n).fill(0).join(",")}]`;
+    assert.equal((parseJsonTree(list(99), 100) as { items: unknown[] }).items.length, 99);
+    assert.throws(() => parseJsonTree(list(100), 100), RangeError);
+    // An object of n counts 1 + n and the size of each key; a string its size.
+    const key = "k".repeat(64);
+    assert.equal(parseJsonTree(`{"${key}":"${"v".repeat(128)}"}`, 5).kind, "object");
+    assert.throws(() => parseJsonTree(`{"${key}":"${"v".repeat(128)}"}`, 4), RangeError);
+    // The default is 1,000,000 units; null is none.
+    assert.throws(() => parseJsonTree(list(1_000_000)), RangeError);
+    assert.equal((parseJsonTree(list(1_000_000), null) as { items: unknown[] }).items.length, 1_000_000);
+  });
+
+  test("the indented text has a limit of size, as jsonText has", () => {
+    // `[\n  1,\n  2\n]` weighs 12: within a limit of 0 (63 code units), until the indent is long.
+    assert.equal(prettyJSON("[1,2]", "  ", 0), "[\n  1,\n  2\n]");
+    assert.throws(() => prettyJSON("[1,2]", " ".repeat(40), 0), RangeError);
+    assert.equal(prettyJSON("[1,2]", " ".repeat(40), null).length, 88);
+    // Each line gets the indent of its depth: a text of 107 code units (size 1) indents to some 2,700.
+    const deep = "[".repeat(50) + "1,2,3,4" + "]".repeat(50);
+    assert.throws(() => prettyJSON(deep, "  ", 10), RangeError);
+    assert.ok(prettyJSON(deep, "  ", 100).length > 64 * 10 + 63);
+  });
 });
 
 describe("localService", () => {
@@ -142,6 +167,28 @@ describe("localService", () => {
     const tight = service.environment({ ...describeSample({}), limits: { steps: 100, allocation: null, depth: 200 } });
     const l = await tight.run("range(1000).map(i => i)");
     assert.equal(!l.ok && l.problems[0].code, "steps-exceeded");
+  });
+
+  test("run: the JSON text has the run's allocation limit, and a text past it fails as a run does", async () => {
+    // A list shared at each of 30 levels costs under 100 units; its text would be 16 GB.
+    let src = "const a0 = [1, 2];";
+    for (let i = 1; i <= 30; i++) src += ` const a${i} = [a${i - 1}, a${i - 1}];`;
+    const t0 = Date.now();
+    const r = await env.run(`${src} a30`, { order: { total: 1, items: [] } });
+    assert.ok(Date.now() - t0 < 1_000);
+    assert.equal(r.ok, false);
+    if (r.ok) return;
+    assert.equal(r.stage, "run");
+    assert.deepEqual(r.problems, [{ phase: "run", code: "allocation-exceeded", class: "limit", message: "the run needed more than its limit of 1000000 allocation units" }]);
+    assert.ok(r.usage !== undefined && r.usage.allocated < 100);
+    // The description's allocation limit is the text's: 8 levels weigh 2,045 code units, size 31.
+    const lim = (allocation: number) => service.environment({ ...describeSample({}), limits: { steps: 1_000_000, allocation, depth: 200 } });
+    let eight = "const a0 = [1, 2];";
+    for (let i = 1; i <= 8; i++) eight += ` const a${i} = [a${i - 1}, a${i - 1}];`;
+    const over = await lim(30).run(`${eight} a8`);
+    assert.equal(!over.ok && over.problems[0].message, "the run needed more than its limit of 30 allocation units");
+    const fits = await lim(31).run(`${eight} a8`);
+    assert.equal(fits.ok && fits.json.length, 2045);
   });
 
   test("run: the deadline ends a long run", async () => {

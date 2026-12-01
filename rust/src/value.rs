@@ -263,8 +263,9 @@ impl<'h> MapVal<'h> {
 ///
 /// A `Value` borrows host data for the lifetime `'h` of the variables passed
 /// to [`Program::run`](crate::Program::run) or a host function call. Convert
-/// it to an owned [`Data`] tree with [`Value::to_data`], or inspect it in
-/// place with its accessors.
+/// it to an owned [`Data`] tree with [`Value::to_data`], which has a copy
+/// limit, or inspect it in place with its accessors. Its `Debug` form is cut
+/// short past about 64 MB of text.
 #[derive(Clone)]
 pub struct Value<'h>(pub(crate) ValueInner<'h>);
 
@@ -576,9 +577,32 @@ impl<'h> Value<'h> {
         }
     }
 
-    /// An owned copy. Nesting past 1,024 levels is cut off as null: no case
-    /// file can state deeper data.
-    pub fn to_data(&self) -> Data {
+    /// An owned copy, with the default copy limit of 1,000,000 units:
+    /// [`Value::to_data_with`] and [`DecodeOptions::default`](crate::DecodeOptions).
+    pub fn to_data(&self) -> Result<Data, crate::diag::Error> {
+        self.to_data_with(&crate::decode::DecodeOptions::default())
+    }
+
+    /// An owned copy, an opaque value as its handle. It is not a run and
+    /// charges nothing. It counts what it copies by the table of the decode
+    /// (`f10-config.md` 6.1 item 12) before it copies: 1 + `n` for a list of
+    /// `n` elements, 1 + `n` and the size of each key for a map of `n`
+    /// entries, the size of each string. Past `opts.limit` it fails with
+    /// `allocation-exceeded`, of class `limit`, with no path and no span, and
+    /// copies nothing: a run can build, for a few units, a value whose parts
+    /// are shared and whose copy is larger than any memory. Nesting past
+    /// 1,024 levels is cut off as null: no case file can state deeper data.
+    pub fn to_data_with(
+        &self,
+        opts: &crate::decode::DecodeOptions,
+    ) -> Result<Data, crate::diag::Error> {
+        crate::bounded::charge_copy(self, opts.limit).map_err(crate::diag::Error::one)?;
+        Ok(self.copy())
+    }
+
+    /// An owned copy with no limit, for a copy whose count was charged or
+    /// whose value is known to be small.
+    pub(crate) fn copy(&self) -> Data {
         self.to_data_at(0, None)
     }
 
@@ -708,24 +732,50 @@ pub fn eq_data(v: &Value<'_>, d: &Data) -> bool {
     }
 }
 
+thread_local! {
+    /// The levels of `Debug` in progress.
+    static DEBUG_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// What is left of the text one `Debug` may write, about one byte each.
+    static DEBUG_LEFT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// About the most text one `Debug` writes: the size of a JSON text at the
+/// default text limit (`03-host.md` 3.2.4).
+const DEBUG_TEXT: u64 = 64_000_000;
+
+/// What `Debug` writes in place of the rest of a value it cut short.
+struct Cut;
+
+impl fmt::Debug for Cut {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("...")
+    }
+}
+
 impl fmt::Debug for Value<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // Deep values are shown cut, so that showing one never overflows the
-        // stack.
-        thread_local!(static DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) });
-        let d = DEPTH.with(|c| c.get());
-        if d > 64 {
+        // stack; and a value whose parts are shared, which can hold more
+        // leaves than any memory, is cut once the text is about 64 MB.
+        let d = DEBUG_DEPTH.with(|c| c.get());
+        if d == 0 {
+            DEBUG_LEFT.with(|c| c.set(DEBUG_TEXT));
+        }
+        if d > 64 || DEBUG_LEFT.with(|c| c.get()) == 0 {
             return f.write_str("...");
         }
-        DEPTH.with(|c| c.set(d + 1));
+        let cost = 16 + self.as_str().map_or(0, |s| s.len() as u64);
+        DEBUG_LEFT.with(|c| c.set(c.get().saturating_sub(cost)));
+        DEBUG_DEPTH.with(|c| c.set(d + 1));
         let r = self.fmt_inner(f);
-        DEPTH.with(|c| c.set(d));
+        DEBUG_DEPTH.with(|c| c.set(d));
         r
     }
 }
 
 impl Value<'_> {
     fn fmt_inner(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let left = || DEBUG_LEFT.with(|c| c.get()) > 0;
         match &self.0 {
             ValueInner::Null => f.write_str("null"),
             ValueInner::Bool(b) => write!(f, "{b}"),
@@ -733,16 +783,26 @@ impl Value<'_> {
             ValueInner::BadNum => f.write_str("<host number out of range>"),
             ValueInner::Str(s) => write!(f, "{:?}", s.as_str()),
             ValueInner::List(_) | ValueInner::HList(_) => {
-                let n = self.len().unwrap_or(0);
-                f.debug_list()
-                    .entries((0..n).map(|i| self.elem(i)))
-                    .finish()
+                let mut l = f.debug_list();
+                for i in 0..self.len().unwrap_or(0) {
+                    if !left() {
+                        l.entry(&Cut);
+                        break;
+                    }
+                    l.entry(&self.elem(i));
+                }
+                l.finish()
             }
             ValueInner::Map(_) | ValueInner::HMap(_) => {
-                let es = self.entries();
-                f.debug_map()
-                    .entries(es.iter().map(|(k, v)| (k.as_str(), v)))
-                    .finish()
+                let mut m = f.debug_map();
+                for (k, v) in self.entries() {
+                    if !left() {
+                        m.entry(&Cut, &Cut);
+                        break;
+                    }
+                    m.entry(&k.as_str(), &v);
+                }
+                m.finish()
             }
             ValueInner::Opaque(o) => write!(f, "{o:?}"),
         }
@@ -797,6 +857,20 @@ mod tests {
         let unknown = Str::weighed(&big, None);
         assert_eq!((unknown.weight_upto(u64::MAX), unknown.size()), (200, 3));
         assert!(unknown.weight_upto(10) > 10);
+    }
+
+    /// `Debug` of a list shared at each of 30 levels, 2^31 numbers, is cut
+    /// short and ends.
+    #[test]
+    fn debug_of_a_shared_value_is_cut() {
+        let p = crate::bounded::tests::shared(30);
+        let v = p.run(&crate::host::NoVars).unwrap();
+        let t = format!("{v:?}");
+        assert!(t.len() < 100_000_000 && t.ends_with("]"), "{}", t.len());
+        assert!(t.contains("..."));
+        // A small value is shown whole, and a second `Debug` starts afresh.
+        let small = Value::from_data(&Data::List(vec![Data::Int(1), Data::Str("a".into())]));
+        assert_eq!(format!("{small:?}"), "[1, \"a\"]");
     }
 
     #[test]

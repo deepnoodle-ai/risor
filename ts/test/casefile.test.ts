@@ -39,3 +39,17 @@ test('"limits.source" is a whole number from 0 to 1,048,576, in a program case a
   assert.equal(read([{ name: "a", format: "1", limits: { source: -1 }, expect: { formatted: "1\n" } }]).ok, false);
   assert.equal(read([{ name: "a", format: "1", limits: { nope: 1 }, expect: { formatted: "1\n" } }]).ok, false);
 });
+
+test('"jsonLimit" and "jsonFails" (f06 11.2 items 6 and 7)', () => {
+  const ok = (c: unknown) => read(c).ok;
+  assert.ok(ok([{ name: "a", source: "1", jsonLimit: 0, expect: { jsonFails: "allocation-exceeded" } }]));
+  assert.ok(ok({ jsonLimit: 10, cases: [{ name: "a", source: "1", expect: { json: "1" } }] }));
+  for (const code of ["allocation-exceeded", "wrong-kind", "depth-exceeded", "number-range"]) assert.ok(ok([{ name: "a", source: "1", expect: { jsonFails: code } }]));
+  // A limit that is not a whole number of 0 or more; a code that is not one of the four.
+  for (const jsonLimit of [-1, 1.5, "1", null]) assert.equal(ok([{ name: "a", source: "1", jsonLimit, expect: {} }]), false);
+  assert.equal(ok([{ name: "a", source: "1", expect: { jsonFails: "steps-exceeded" } }]), false);
+  // jsonFails beside json or value, or in an expected failure.
+  assert.equal(ok([{ name: "a", source: "1", expect: { jsonFails: "wrong-kind", json: "1" } }]), false);
+  assert.equal(ok([{ name: "a", source: "1", expect: { jsonFails: "wrong-kind", value: 1 } }]), false);
+  assert.equal(ok([{ name: "a", source: "1", expect: { phase: "run", diagnostics: [{ code: "failed" }], jsonFails: "wrong-kind" } }]), false);
+});

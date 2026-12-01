@@ -108,6 +108,9 @@ test, and does not write its own list of falsy values.
    2) is greater than the limit. With the default, a text may weigh 64,000,063
    at most. The function stops when the text written so far passes the limit,
    so its work and its memory are bounded by the limit, and not by the value.
+   The diagnostic is the one of a run that passes its allocation limit
+   (`02-evaluation.md` 8.2): phase `run`, class `limit`, and the message of
+   `allocation-exceeded` with the text limit as its `limit`.
 3. A host that writes a result for another party, as a command line and a
    service do, gives the function the allocation limit it gave the run.
    `spec/packages/f10-config.md` 9.2 says so for `eval`.

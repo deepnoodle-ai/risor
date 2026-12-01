@@ -85,7 +85,37 @@ fn form_into(j: &Json, out: &mut String) {
     }
 }
 
+/// The text limit of a case (`f06-groups.md` 11.2 item 6): its `jsonLimit`,
+/// or the default of the JSON text function.
+fn json_limit(case: &Case) -> Option<u64> {
+    Some(case.json_limit.unwrap_or(crate::bounded::DEFAULT_LIMIT))
+}
+
+/// A value as JSON data for a report, or `None` when it is too large to
+/// write: the size of its JSON form passes `limit` (`f09-testing.md` 6.2
+/// item 4). A report does not walk a value past the limit.
+fn report_value(v: &Value<'_>, limit: Option<u64>) -> Option<Json> {
+    if crate::bounded::too_large(v, limit) {
+        return None;
+    }
+    Some(value_to_json(v))
+}
+
+/// F of a value in a report (`f09-testing.md` 6.2 item 4): its JSON form, or
+/// the words `a value too large to write`, with no quotation marks.
+fn value_text(v: &Value<'_>, limit: Option<u64>) -> String {
+    match report_value(v, limit) {
+        Some(j) => form(&j),
+        None => TOO_LARGE.into(),
+    }
+}
+
+/// F of a value too large to write (`f09-testing.md` 6.2 item 4).
+const TOO_LARGE: &str = "a value too large to write";
+
 /// A value of a run as JSON data, an opaque value as a case file writes it.
+/// It walks the whole value: a caller first tests it with
+/// [`crate::bounded::too_large`], or knows it is small.
 pub fn value_to_json(v: &Value<'_>) -> Json {
     match v {
         Value(ValueInner::Null) | Value(ValueInner::BadNum) => Json::Null,
@@ -250,14 +280,19 @@ fn expected_text(case: &Case) -> String {
 }
 
 /// A result as an `expect` written whole (`f09-testing.md` 4.4): `type` when
-/// checked; `value`, `steps` and `allocated` when it ran.
-pub(super) fn result_json(ty: Option<&str>, ran: Option<(Json, u64, u64)>) -> Json {
+/// checked; `value`, `steps` and `allocated` when it ran. A value of `None`
+/// is too large to write (6.2 item 4): `"large": true` stands in its place,
+/// as on the line of the `outcome` command.
+pub(super) fn result_json(ty: Option<&str>, ran: Option<(Option<Json>, u64, u64)>) -> Json {
     let mut m = Vec::new();
     if let Some(t) = ty {
         m.push(("type".to_string(), Json::Str(t.to_string())));
     }
     if let Some((v, steps, units)) = ran {
-        m.push(("value".into(), v));
+        match v {
+            Some(v) => m.push(("value".into(), v)),
+            None => m.push(("large".into(), Json::Bool(true))),
+        }
         m.push(("steps".into(), Json::Num(steps as f64)));
         m.push(("allocated".into(), Json::Num(units as f64)));
     }
@@ -703,11 +738,13 @@ fn stub_impl(
                 return r.answer.clone();
             }
         }
-        let args: Vec<Json> = args.iter().map(value_to_json).collect();
-        unmatched.store(format!(
-            "no row of {name} matches {}",
-            form(&Json::Arr(args))
-        ));
+        // An argument too large to write is written as 6.2 item 4 writes
+        // a value.
+        let args: Vec<String> = args
+            .iter()
+            .map(|a| value_text(a, Some(crate::bounded::DEFAULT_LIMIT)))
+            .collect();
+        unmatched.store(format!("no row of {name} matches [{}]", args.join(",")));
         Err(HostError::from(format!(
             "no row of the stub {name} matches the call"
         )))
@@ -1597,13 +1634,20 @@ fn run_case_with(case: &Case, checked: bool, all_class: bool, ctx: Ctx<'_>) -> V
                 all_class,
             ),
             Ok(v) => {
+                // F6 11.2 item 8: the value is walked only to compare a field
+                // the case states, and a report never writes it past the
+                // case's text limit.
                 match &case.expect {
                     Expect::Failure(_) => diffs.push(Difference {
                         name: "outcome",
                         expected: expected_text(case),
                         found: form(&result_json(
                             found_ty.as_deref(),
-                            Some((value_to_json(&v), usage.steps, usage.allocated)),
+                            Some((
+                                report_value(&v, json_limit(case)),
+                                usage.steps,
+                                usage.allocated,
+                            )),
                         )),
                     }),
                     Expect::Result(r) => {
@@ -1613,20 +1657,38 @@ fn run_case_with(case: &Case, checked: bool, all_class: bool, ctx: Ctx<'_>) -> V
                                 diffs.push(Difference {
                                     name: "value",
                                     expected: form(r.value.as_ref().unwrap_or(&Json::Null)),
-                                    found: form(&value_to_json(&v)),
+                                    found: value_text(&v, json_limit(case)),
                                 });
                             }
                         }
-                        // F6 11.2: the binding's JSON text of the value.
+                        // F6 11.2: the binding's JSON text of the value, with
+                        // the case's text limit (item 6). F9 6.2 item 5: F is
+                        // the JSON form of the text, or of the code.
+                        let opts = crate::bounded::TextOptions::json(json_limit(case));
                         if let Some(want) = &r.json {
-                            let got = crate::eval::to_json(&v);
+                            let got = crate::bounded::write_json(&v, opts);
                             if got.as_deref() != Ok(want.as_str()) {
                                 diffs.push(Difference {
                                     name: "json",
                                     expected: json_text(want),
                                     found: match &got {
                                         Ok(t) => json_text(t),
-                                        Err(e) => json_text(&format!("{e:?}")),
+                                        Err(e) => json_text(e),
+                                    },
+                                });
+                            }
+                        }
+                        // F6 11.2 item 7: the function fails with the code. A
+                        // failure is found without keeping the text.
+                        if let Some(want) = &r.json_fails {
+                            let got = crate::bounded::json_or_code(&v, opts);
+                            if got.as_ref().err() != Some(&want.as_str()) {
+                                diffs.push(Difference {
+                                    name: "json",
+                                    expected: json_text(want),
+                                    found: match &got {
+                                        Ok(t) => json_text(t),
+                                        Err(e) => json_text(e),
                                     },
                                 });
                             }
@@ -2749,16 +2811,23 @@ fn outcome_core(case: &Case) -> String {
         .flatten()
         .map(|(k, v)| (k.clone(), interner.data(v)))
         .collect();
-    let finish_outcome = |res: Result<Value<'_>, Error>| -> Result<String, Error> {
+    // The value's text, or `None` for a value too large to write
+    // (`suite/README.md`, item 4 of the lines): counted as it is written, and
+    // stopped at the case's text limit.
+    let finish_outcome = |res: Result<Value<'_>, Error>| -> Result<Option<String>, Error> {
         res.and_then(|v| {
             // F10 10.4: a load that fails at step 5a.
             if let Some(d) = load_step(case, &env, &v) {
                 return Err(Error::one(d));
             }
-            let mut t = String::new();
-            value_json(&v, &mut t, 0)
-                .map(|()| t)
-                .map_err(|c| Error::one(value_json_diag(c)))
+            match crate::bounded::write_json(
+                &v,
+                crate::bounded::TextOptions::case_file(json_limit(case)),
+            ) {
+                Ok(t) => Ok(Some(t)),
+                Err("allocation-exceeded") => Ok(None),
+                Err(c) => Err(Error::one(value_json_diag(c))),
+            }
         })
     };
     let (mut result, usage) = if let Some(entry_name) = &case.entry {
@@ -2786,9 +2855,13 @@ fn outcome_core(case: &Case) -> String {
     };
     // `suite/README.md` item 2: a failure of class `limit` has no span and no usage.
     let no_usage = match &mut result {
-        Ok(text) => {
+        Ok(Some(text)) => {
             out.push_str(",\"phase\":null,\"value\":");
             out.push_str(text);
+            false
+        }
+        Ok(None) => {
+            out.push_str(",\"phase\":null,\"large\":true");
             false
         }
         Err(e) if e.phase == Phase::Declare => {
@@ -2836,67 +2909,6 @@ pub(super) fn json_text(s: &str) -> String {
     }
     out.push('"');
     out
-}
-
-/// A result as JSON, with an opaque value written as a case file writes it.
-/// This conversion is the binding's, outside the run (`02-evaluation.md` 8.4:
-/// handing a result over is not a read): it walks with an explicit stack, so data of any depth
-/// neither fails nor overflows the host stack. Only a host number that cannot
-/// enter fails it, with `number-range`.
-fn value_json(v: &Value<'_>, out: &mut String, _depth: u32) -> Result<(), &'static str> {
-    enum Item<'v> {
-        Val(Value<'v>),
-        Text(&'static str),
-        Key(String),
-    }
-    let mut stack = vec![Item::Val(v.clone())];
-    while let Some(item) = stack.pop() {
-        match item {
-            Item::Text(t) => out.push_str(t),
-            Item::Key(k) => {
-                out.push_str(&json_text(&k));
-                out.push(':');
-            }
-            Item::Val(v) => match &v {
-                Value(ValueInner::Null) => out.push_str("null"),
-                Value(ValueInner::Bool(b)) => out.push_str(if *b { "true" } else { "false" }),
-                Value(ValueInner::Num(n)) => out.push_str(&crate::number::to_text(*n)),
-                Value(ValueInner::BadNum) => return Err("number-range"),
-                Value(ValueInner::Str(s)) => out.push_str(&json_text(s.as_str())),
-                Value(ValueInner::Opaque(o)) => {
-                    let id = o.value.downcast_ref::<u64>().copied().unwrap_or(0);
-                    out.push_str(&format!(
-                        "{{\"$opaque\":{{\"type\":{},\"id\":{id}}}}}",
-                        json_text(&o.type_name)
-                    ));
-                }
-                Value(ValueInner::List(_)) | Value(ValueInner::HList(_)) => {
-                    out.push('[');
-                    stack.push(Item::Text("]"));
-                    let n = v.len().unwrap_or(0);
-                    for i in (0..n).rev() {
-                        stack.push(Item::Val(v.elem(i)));
-                        if i > 0 {
-                            stack.push(Item::Text(","));
-                        }
-                    }
-                }
-                Value(ValueInner::Map(_)) | Value(ValueInner::HMap(_)) => {
-                    out.push('{');
-                    stack.push(Item::Text("}"));
-                    let es = v.entries();
-                    for (i, (k, x)) in es.into_iter().enumerate().rev() {
-                        stack.push(Item::Val(x));
-                        stack.push(Item::Key(k.as_str().to_string()));
-                        if i > 0 {
-                            stack.push(Item::Text(","));
-                        }
-                    }
-                }
-            },
-        }
-    }
-    Ok(())
 }
 
 /// The lines of a case in the report (`f09-testing.md` 6.1, 6.2).
@@ -3104,13 +3116,28 @@ pub(super) enum Captured {
 
 /// A result of a run.
 pub(super) struct Ran {
+    /// The value as JSON data, `null` when it is `large`.
     pub(super) value: Json,
+    /// The value is too large to write at the case's text limit
+    /// (`suite/README.md`, item 4 of the lines): it was not walked.
+    pub(super) large: bool,
     /// The value holds a map of the language with the key `$opaque`.
     pub(super) opaque_key: bool,
     pub(super) truthy: bool,
+    /// The JSON text at the case's text limit, or the code the function
+    /// failed with (`f06-groups.md` 11.2 items 6 and 7).
     pub(super) json: Option<String>,
+    pub(super) json_fails: Option<&'static str>,
     pub(super) steps: u64,
     pub(super) units: u64,
+}
+
+impl Ran {
+    /// The value as an `expect` writes it, or `None` when it is too large to
+    /// write (`f09-testing.md` 6.2 item 4).
+    pub(super) fn written(&self) -> Option<Json> {
+        (!self.large).then(|| self.value.clone())
+    }
 }
 
 fn has_opaque_key(v: &Value<'_>) -> bool {
@@ -3228,7 +3255,7 @@ pub(super) fn capture(case: &Case, force_run: bool) -> Captured {
                 if let Some(d) = load_step(case, &env, &v) {
                     Err(Error::one(d))
                 } else {
-                    Ok(value_to_ran(&v, (u.steps, u.allocated)))
+                    Ok(value_to_ran(&v, (u.steps, u.allocated), json_limit(case)))
                 }
             }
             Err(e) => Err(e),
@@ -3275,12 +3302,17 @@ pub(super) fn capture(case: &Case, force_run: bool) -> Captured {
     }
 }
 
-fn value_to_ran(v: &Value<'_>, usage: (u64, u64)) -> Ran {
+fn value_to_ran(v: &Value<'_>, usage: (u64, u64), limit: Option<u64>) -> Ran {
+    // F6 11.2 item 8: a value too large to write is not walked.
+    let json = crate::bounded::json_or_code(v, crate::bounded::TextOptions::json(limit));
+    let large = crate::bounded::too_large_after(v, limit, &json);
     Ran {
-        value: value_to_json(v),
-        opaque_key: has_opaque_key(v),
+        value: if large { Json::Null } else { value_to_json(v) },
+        large,
+        opaque_key: !large && has_opaque_key(v),
         truthy: v.truthy(),
-        json: crate::eval::to_json(v).ok(),
+        json_fails: json.as_ref().err().copied(),
+        json: json.ok(),
         steps: usage.0,
         units: usage.1,
     }

@@ -1,8 +1,9 @@
 // The outcome of a case as one line of JSON (suite/README.md): what the
 // differential fuzzer compares between the three implementations.
 
-import { numberToText } from "../value/number.ts";
-import { jsonString, mapGet, mapKeys, plainEqual, readHost, sortKeys, BAD_NUMBER } from "../value/value.ts";
+import { boundedJson, DEFAULT_SIZE_LIMIT, maxWeight } from "../value/bounded.ts";
+import type { JsonHooks } from "../value/bounded.ts";
+import { jsonString, plainEqual } from "../value/value.ts";
 import type { Case } from "./casefile.ts";
 import { CLASSIFIER, OpaqueRef, analysisOf, assistOutcome, executeCase, renderCaseDiagnostics, runConform, runnerResult } from "./runner.ts";
 import { formatProgram, formatTemplate } from "../tools/format.ts";
@@ -10,28 +11,22 @@ import { Source, SOURCE_LIMIT } from "../syntax/source.ts";
 import { renderDetail, renderJSON, renderLine } from "../host/render.ts";
 import { descriptionText } from "../host/api.ts";
 
-/** A result as JSON (03 3.2.4), an opaque value as a case file writes it. */
-export function valueJSON(v: unknown, depth = 0): string {
-  if (depth > 1100) return "null";
-  v = readHost(v);
-  if (v === BAD_NUMBER) return "null";
-  if (v instanceof OpaqueRef) return `{"$opaque":{"type":${jsonString(v.type)},"id":${v.id}}}`;
-  switch (CLASSIFIER.kind(v)) {
-    case "null":
-      return "null";
-    case "bool":
-      return String(v);
-    case "number":
-      return numberToText(Number(v));
-    case "string":
-      return jsonString(v as string);
-    case "list":
-      return "[" + (v as unknown[]).map((x) => valueJSON(x, depth + 1)).join(",") + "]";
-    case "map":
-      return "{" + sortKeys(mapKeys(v as object)).map((k) => jsonString(k) + ":" + valueJSON(mapGet(v as object, k), depth + 1)).join(",") + "}";
-    default:
-      return '{"$opaque":null}';
-  }
+/** How the line writes a value: an opaque value as a case file writes it; null for what cannot be written. */
+const VALUE_HOOKS: JsonHooks = {
+  kind: (v) => (v instanceof OpaqueRef ? "opaque" : CLASSIFIER.kind(v)),
+  opaque: (v) => (v instanceof OpaqueRef ? `{"$opaque":{"type":${jsonString(v.type)},"id":${v.id}}}` : '{"$opaque":null}'),
+  badNumber: () => "null",
+  maxDepth: 1101,
+  deep: () => "null",
+};
+
+/**
+ * A result as JSON (03 3.2.4), an opaque value as a case file writes it. Null
+ * when its text passes the text limit, in units (suite/README.md, item 4 of the
+ * lines): the writer stops there.
+ */
+export function valueJSON(v: unknown, limit: number = Infinity): string | null {
+  return boundedJson(v, VALUE_HOOKS, maxWeight(limit));
 }
 
 /** The line of suite/README.md for one case. Every `expect` is ignored. */
@@ -105,7 +100,11 @@ export function outcomeLine(c: Case): string {
   }
   if (o.kind === "result") {
     parts.push(`"phase":null`);
-    if (o.ran) parts.push(`"value":${valueJSON(o.value)}`);
+    if (o.ran) {
+      // suite/README.md item 4: a value whose text passes the case's text limit, or the default, is written as `large`.
+      const v = valueJSON(o.value, c.jsonLimit ?? DEFAULT_SIZE_LIMIT);
+      parts.push(v === null ? `"large":true` : `"value":${v}`);
+    }
   } else {
     parts.push(`"phase":${jsonString(o.phase)}`);
     const span = (d: { span?: { start: number; end: number } }) => (d.span !== undefined && o.source !== undefined ? JSON.stringify(o.source.lineSpan(d.span)) : "null");

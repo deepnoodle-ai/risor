@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -223,61 +224,217 @@ func sameSites(want []casefile.Site, got []risor.Site) bool {
 // jsonForm writes a value in its JSON form (F9 1.1): a value of the
 // language, or of a case file. An opaque value is written as a case file
 // writes one.
+//
+// A run can build, for a few units, a value whose parts are shared and
+// whose form is larger than any memory, and the runner writes values a run
+// gave into its reports. So the form is written up to the size of the
+// default text limit (03-host.md 3.2.4 item 1) and no further: a larger
+// one is the words of 6.2 item 4. A value of a case is written by
+// valueForm, under the case's own limit.
 func jsonForm(v any) string {
-	var b strings.Builder
-	writeForm(&b, v)
-	return b.String()
+	s, ok := formWithin(v, defaultRoom)
+	if !ok {
+		return tooLarge
+	}
+	return s
 }
 
-func writeForm(b *strings.Builder, v any) {
+// tooLarge stands, in a report, for a value too large to write (6.2 item
+// 4): the words, with no quotation marks.
+const tooLarge = "a value too large to write"
+
+// defaultRoom is the most weight the form of a value may have under the
+// default text limit, 1,000,000.
+const defaultRoom = 64*1_000_000 + 63
+
+// caseRoom is the most weight the form of a value of the case may have: the
+// room of its text limit, its jsonLimit or the default (6.2 item 4). It is
+// -1 for a limit so large that no form in memory reaches it.
+func caseRoom(c *casefile.Case) int64 {
+	if c == nil || c.JSONLimit == nil {
+		return defaultRoom
+	}
+	if l := *c.JSONLimit; l <= (math.MaxInt64-63)/64 {
+		return 64*l + 63
+	}
+	return -1
+}
+
+// valueForm writes a value of the case's run for a report: its JSON form,
+// or the words of 6.2 item 4 when the size of the form passes the case's
+// text limit. The writer stops at the limit.
+func valueForm(c *casefile.Case, v any) string {
+	s, ok := formWithin(v, caseRoom(c))
+	if !ok {
+		return tooLarge
+	}
+	return s
+}
+
+// fits reports whether the form of v is within the case's text limit. It
+// weighs the form and does not make it.
+func fits(c *casefile.Case, v any) bool {
+	f := formWriter{room: caseRoom(c)}
+	return f.write(v)
+}
+
+// formWithin is the JSON form of v, or false when its weight (02-evaluation.md
+// 4) passes room, -1 for none. The writer stops there.
+func formWithin(v any, room int64) (string, bool) {
+	var b strings.Builder
+	f := formWriter{b: &b, room: room}
+	if !f.write(v) {
+		return "", false
+	}
+	return b.String(), true
+}
+
+// formWriter writes a form, or with no builder only weighs it. w is the
+// weight written; room the most it may reach, or -1.
+type formWriter struct {
+	b       *strings.Builder
+	w, room int64
+}
+
+// fit reports whether n more units of weight fit, and counts them.
+func (f *formWriter) fit(n int64) bool {
+	if f.room >= 0 {
+		if n > f.room-f.w {
+			return false
+		}
+		f.w += n
+	}
+	return true
+}
+
+// put writes s, whose weight is n, or reports that it does not fit.
+func (f *formWriter) put(s string, n int64) bool {
+	if !f.fit(n) {
+		return false
+	}
+	if f.b != nil {
+		f.b.WriteString(s)
+	}
+	return true
+}
+
+func (f *formWriter) ascii(s string) bool { return f.put(s, int64(len(s))) }
+
+// quoted writes the JSON form of a string, weighed before it is made by a
+// pass that stops at the room left.
+func (f *formWriter) quoted(s string) bool {
+	if f.room >= 0 {
+		left := f.room - f.w - 2
+		if left < 0 {
+			return false
+		}
+		w, ok := value.WeightTo(s, left)
+		if !ok || !f.fit(2+w+int64(value.EscapeExtra(s))) {
+			return false
+		}
+	}
+	if f.b != nil {
+		f.b.WriteByte('"')
+		value.WriteEscaped(f.b, s)
+		f.b.WriteByte('"')
+	}
+	return true
+}
+
+// number writes a number. A whole number of fewer than 16 digits is
+// written as its digits, which is its form, without a string made for it.
+func (f *formWriter) number(x float64) bool {
+	if x == math.Trunc(x) && math.Abs(x) < 1e15 {
+		var buf [24]byte
+		d := strconv.AppendInt(buf[:0], int64(x), 10)
+		if !f.fit(int64(len(d))) {
+			return false
+		}
+		if f.b != nil {
+			f.b.Write(d)
+		}
+		return true
+	}
+	return f.ascii(value.FormatNumber(x))
+}
+
+func (f *formWriter) write(v any) bool {
 	if o, ok := v.(casefile.OpaqueValue); ok {
-		fmt.Fprintf(b, `{"$opaque":{"id":%d,"type":%s}}`, o.ID, value.QuoteJSON(o.Type))
-		return
+		s := fmt.Sprintf(`{"$opaque":{"id":%d,"type":%s}}`, o.ID, value.QuoteJSON(o.Type))
+		return f.put(s, value.Weight(s))
 	}
 	switch x := v.(type) {
 	case int:
-		b.WriteString(strconv.Itoa(x))
-		return
+		return f.ascii(strconv.Itoa(x))
 	case int64:
-		b.WriteString(strconv.FormatInt(x, 10))
-		return
+		return f.ascii(strconv.FormatInt(x, 10))
 	}
 	v, _ = value.Read(v)
 	switch value.KindOf(v) {
 	case value.Null:
-		b.WriteString("null")
+		return f.ascii("null")
 	case value.Bool:
-		b.WriteString(strconv.FormatBool(v.(bool)))
+		return f.ascii(strconv.FormatBool(v.(bool)))
 	case value.Number:
-		b.WriteString(value.FormatNumber(v.(float64)))
+		return f.number(v.(float64))
 	case value.String:
-		b.WriteString(value.QuoteJSON(v.(string)))
+		return f.quoted(v.(string))
 	case value.List:
-		b.WriteByte('[')
-		for i, n := 0, value.Len(v); i < n; i++ {
-			if i > 0 {
-				b.WriteByte(',')
-			}
-			writeForm(b, value.At(v, i))
+		if !f.ascii("[") {
+			return false
 		}
-		b.WriteByte(']')
+		for i, n := 0, value.Len(v); i < n; i++ {
+			if i > 0 && !f.ascii(",") {
+				return false
+			}
+			if !f.write(value.At(v, i)) {
+				return false
+			}
+		}
+		return f.ascii("]")
 	case value.Map:
-		b.WriteByte('{')
+		// Each entry is at least four characters: a map that cannot fit
+		// stops before its keys are sorted.
+		if !f.ascii("{") || (f.room >= 0 && int64(value.Len(v)) > (f.room-f.w)/4) {
+			return false
+		}
 		for i, k := range value.Keys(v) {
-			if i > 0 {
-				b.WriteByte(',')
+			if i > 0 && !f.ascii(",") {
+				return false
 			}
 			x, _ := value.Get(v, k)
-			b.WriteString(value.QuoteJSON(k))
-			b.WriteByte(':')
-			writeForm(b, x)
+			if !f.quoted(k) || !f.ascii(":") || !f.write(x) {
+				return false
+			}
 		}
-		b.WriteByte('}')
+		return f.ascii("}")
 	case value.OpaqueKind:
-		fmt.Fprintf(b, `{"$opaque":{"id":0,"type":%s}}`, value.QuoteJSON(value.OpaqueTypeName(v)))
-	default:
-		b.WriteString("null")
+		s := fmt.Sprintf(`{"$opaque":{"id":0,"type":%s}}`, value.QuoteJSON(value.OpaqueTypeName(v)))
+		return f.put(s, value.Weight(s))
 	}
+	return f.ascii("null")
+}
+
+// form is the JSON form of the outcome for a report. A value too large to
+// write is left out, and the outcome has "large": true instead, as the line
+// of the outcome command has it (6.2 item 4, suite/README.md).
+func (o *runOutcome) form(c *casefile.Case) string {
+	w := o.whole()
+	m, ok := w.(map[string]any)
+	if !ok {
+		return jsonForm(w)
+	}
+	if v, has := m["value"]; has {
+		if !fits(c, v) {
+			delete(m, "value")
+			m["large"] = true
+		}
+		// The value fits the case's limit, and the rest of the outcome is
+		// small: it is written whole.
+		s, _ := formWithin(m, -1)
+		return s
+	}
+	return jsonForm(m)
 }
 
 // stubType is a stub's signature text: its own, or the base's (03-host.md

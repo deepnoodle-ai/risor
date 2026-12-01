@@ -564,13 +564,16 @@ func TestFuncCalls(t *testing.T) {
 		`inf32()`:                            `number-range environment: a number from the host is out of range {1 0}`,
 		`try { inf() } catch (e) { e.code }`: `"number-range" {3 10}`,
 		`try { boom() } catch { 1 }`:         `function-panic host: host function boom crashed {1 0}`,
-		`total([{qty: 2}, {qty: 3}])`:        `5 {1 9}`,
-		`total([{qty: 2}, {qty: blob}])`:     `function-error environment: argument 1 of total, at [1].qty: expected int, found "x" {1 9}`,
+		// The copy of a list or a map into the Go type charges the run
+		// first (03-host.md 3.5.2 item 8): 1 + 2 for the list, 1 + 1 for
+		// each struct filled from a map, 7 units on the 9 of the literal.
+		`total([{qty: 2}, {qty: 3}])`:    `5 {1 16}`,
+		`total([{qty: 2}, {qty: blob}])`: `function-error environment: argument 1 of total, at [1].qty: expected int, found "x" {1 16}`,
 	}, func(src string) string { return bindOutcome(t, env, src, vars, false) })
 	// A program not checked reaches the adapter with any argument.
 	expectAll(t, map[string]string{
 		`upper(1)`:                       `function-error host: argument 1 of upper: expected string, found 1 {1 0}`,
-		`total([{qty: 1, extra: true}])`: `function-error host: argument 1 of total, at [0].extra: the type does not allow key "extra" {1 7}`,
+		`total([{qty: 1, extra: true}])`: `function-error host: argument 1 of total, at [0].extra: the type does not allow key "extra" {1 12}`,
 	}, func(src string) string { return bindOutcome(t, env, src, nil, true) })
 }
 

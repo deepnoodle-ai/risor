@@ -72,6 +72,9 @@ pub struct ExpectResult {
     pub conform: Option<ConformExpect>,
     /// F6: the JSON text of the run's value (`f06-groups.md` 11.2).
     pub json: Option<String>,
+    /// F6: the code the JSON text function fails with on the run's value
+    /// (`f06-groups.md` 11.2 item 7).
+    pub json_fails: Option<String>,
     /// F16 11.8: SchemaOf of the checked type, `null` when it is refused.
     pub schema: Option<Json>,
     /// F16 12.10: expected entry point metadata from `Entries`.
@@ -205,6 +208,7 @@ impl ExpectResult {
     /// Whether the result names something only a run gives (3.10.5 step 5).
     pub fn needs_run(&self) -> bool {
         self.json.is_some()
+            || self.json_fails.is_some()
             || self.value.is_some()
             || self.truthy.is_some()
             || self.steps.is_some()
@@ -300,6 +304,9 @@ pub struct Case {
     pub(crate) has_types: bool,
     /// F6: the opt-in groups the case turns on (`f06-groups.md` 11.1).
     pub(crate) groups: Vec<String>,
+    /// F6: the text limit the runner gives the JSON text function, or
+    /// `None` for its default (`f06-groups.md` 11.2 item 6).
+    pub(crate) json_limit: Option<u64>,
     /// F4: a case of the second kind: a type text and a host value (9.2).
     pub(crate) conform: Option<(String, Json)>,
     /// F8: the maximum of `ConformAll` in a conform case (`f08-errors.md` 7.5).
@@ -399,7 +406,8 @@ impl std::fmt::Display for FileError {
 
 impl std::error::Error for FileError {}
 
-const HEADER_FIELDS: [&str; 28] = [
+const HEADER_FIELDS: [&str; 29] = [
+    "jsonLimit",
     "entry",
     "args",
     "input",
@@ -430,7 +438,8 @@ const HEADER_FIELDS: [&str; 28] = [
     "precondition",
 ];
 
-const CASE_FIELDS: [&str; 38] = [
+const CASE_FIELDS: [&str; 39] = [
+    "jsonLimit",
     "entry",
     "args",
     "input",
@@ -469,6 +478,14 @@ const CASE_FIELDS: [&str; 38] = [
     "skip",
     "expect",
     "precondition",
+];
+
+/// The codes of the result field `jsonFails` (`f06-groups.md` 11.2 item 7).
+const JSON_FAILS: [&str; 4] = [
+    "allocation-exceeded",
+    "wrong-kind",
+    "depth-exceeded",
+    "number-range",
 ];
 
 const SITE_CLASSES: [&str; 5] = ["dynamic", "index", "divide", "value", "host"];
@@ -1050,6 +1067,9 @@ fn merge(header: &[(String, Json)], case: &[(String, Json)], dir: &Path, lax: bo
         has_types: get("types").is_some(),
         types,
         groups: strings(get("groups")),
+        json_limit: get("jsonLimit")
+            .and_then(|v| v.as_integer())
+            .map(|v| v as u64),
         conform,
         conform_max,
         conform_limit,
@@ -1378,6 +1398,18 @@ fn read_expect(v: &Json) -> V<Expect> {
             "json" => {
                 x.as_str().ok_or("expect.json is not a string")?;
             }
+            // F6 11.2 item 7: one of four codes, with neither `json` nor
+            // `value` beside it.
+            "jsonFails" => {
+                if !x.as_str().is_some_and(|c| JSON_FAILS.contains(&c)) {
+                    return Err(
+                        "expect.jsonFails is not a code the JSON text function fails with".into(),
+                    );
+                }
+                if has("json") || has("value") {
+                    return Err("expect has jsonFails beside json or value".into());
+                }
+            }
             // F16 11.8: any JSON value, `null` for a refusal.
             "schema" => {}
             // F16 12.10: expected entry point metadata.
@@ -1422,6 +1454,10 @@ fn read_expect(v: &Json) -> V<Expect> {
         analysis: v.get("analysis").cloned(),
         conform: None,
         json: v.get("json").and_then(|j| j.as_str()).map(String::from),
+        json_fails: v
+            .get("jsonFails")
+            .and_then(|j| j.as_str())
+            .map(String::from),
         schema: v.get("schema").cloned(),
         entries,
     }))
@@ -1982,6 +2018,7 @@ fn render_case(
         types: Vec::new(),
         has_types: false,
         groups: Vec::new(),
+        json_limit: None,
         conform: None,
         conform_max: None,
         conform_limit: None,
@@ -2102,6 +2139,8 @@ fn check_field(k: &str, v: &Json) -> V<()> {
     };
     match k {
         "name" | "source" | "env" | "returns" | "skip" | "entry" => string(k),
+        // F6 11.2 item 6.
+        "jsonLimit" => check_count(v).map_err(|e| format!("jsonLimit: {e}")),
         "args" => v
             .as_arr()
             .map(|_| ())
@@ -2477,6 +2516,7 @@ fn runner_case(
         types: Vec::new(),
         has_types: false,
         groups: Vec::new(),
+        json_limit: None,
         conform: None,
         conform_max: None,
         conform_limit: None,

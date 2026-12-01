@@ -2,6 +2,8 @@
 // order, numbers in the rendering of 01 6.3, an opaque value written as a case
 // file writes it. Used by the report (f09 6) and by update mode (f09 4.5).
 
+import { boundedJson, jsonFits, maxWeight } from "../value/bounded.ts";
+import type { JsonHooks } from "../value/bounded.ts";
 import { numberToText } from "../value/number.ts";
 import { BAD_NUMBER, Classifier, compareText, jsonString, mapGet, mapKeys, readHost } from "../value/value.ts";
 import type { Json } from "./json.ts";
@@ -47,6 +49,43 @@ export function valueForm(v: unknown, cls: Classifier, opaqueOf: (x: unknown) =>
     default:
       return "null";
   }
+}
+
+/** The words a report writes for a value too large to write (f09 6.2 item 4). */
+export const TOO_LARGE = "a value too large to write";
+
+/**
+ * Lists and maps nested this deep in a value are written `null` by the bounded
+ * forms, as the line of the `outcome` command writes them: their writer's
+ * recursion stays within the host stack.
+ */
+const FORM_DEPTH = 1101;
+
+function formHooks(cls: Classifier, opaqueOf: (x: unknown) => OpaqueLike | null): JsonHooks {
+  return {
+    kind: (x) => (opaqueOf(x) !== null ? "opaque" : cls.kind(x)),
+    opaque: (x) => {
+      const o = opaqueOf(x);
+      return o === null ? "null" : `{"$opaque":{"id":${numberToText(o.id)},"type":${jsonString(o.type)}}}`;
+    },
+    badNumber: () => "null",
+    maxDepth: FORM_DEPTH,
+    deep: () => "null",
+  };
+}
+
+/**
+ * The JSON form of a value of the language, or null when its size passes
+ * `limit` units (f09 6.2 item 4). The writer stops at the limit: it does not
+ * walk the rest of the value.
+ */
+export function boundedValueForm(v: unknown, cls: Classifier, opaqueOf: (x: unknown) => OpaqueLike | null, limit: number): string | null {
+  return boundedJson(v, formHooks(cls, opaqueOf), maxWeight(limit));
+}
+
+/** Whether the size of a value's JSON form is at most `limit` units (f09 6.2 item 4). It makes no text. */
+export function valueFormFits(v: unknown, cls: Classifier, opaqueOf: (x: unknown) => OpaqueLike | null, limit: number): boolean {
+  return jsonFits(v, formHooks(cls, opaqueOf), maxWeight(limit));
 }
 
 /** A value of the language as case-file data, or null when it holds a map keyed `$opaque` (f09 4.3). */

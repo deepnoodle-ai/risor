@@ -67,15 +67,57 @@ func (e *Env) groupList() []string {
 }
 
 // JSONText is the JSON text of a value a run returned (03-host.md 3.2.4):
-// the JSON form of 01-language.md 12, keys in code point order. It fails
-// with an *Error of phase run, wrong-kind on an opaque value, number-range
-// on a host number that cannot enter the language, or depth-exceeded past
-// the default depth limit, with no span. For the same value it gives the
-// text json.stringify gives.
-func JSONText(v any) (string, error) {
-	text, d := eval.JSONText(v)
+// the JSON form of 01-language.md 12, keys in code point order. For the
+// same value it gives the text json.stringify gives. It is not a run and
+// charges nothing to one.
+//
+// It has a text limit in units, 1,000,000 unless TextLimit gives another:
+// a value that a run built for a few units can share its parts, and have a
+// text of any length. The size of the text is its weight divided by 64,
+// rounded down (02-evaluation.md 4), so under a limit of n a text may weigh
+// 64*n + 63. The writer stops as soon as the text passes the limit: its
+// work and memory are bounded by the limit, not by the value. A host that
+// writes a result for another party gives the allocation limit it gave the
+// run: JSONText(v, risor.TextLimit(units)).
+//
+// It fails with an *Error of phase run, with no span: wrong-kind on an
+// opaque value, number-range on a host number that cannot enter the
+// language, depth-exceeded past the default depth limit, and
+// allocation-exceeded, of class limit with the text limit in its message,
+// when the text passes the text limit.
+func JSONText(v any, opts ...TextOption) (string, error) {
+	text, d := eval.JSONText(v, textLimitOf(opts))
 	if d != nil {
 		return "", &Error{Diagnostics: []Diagnostic{*d}}
 	}
 	return text, nil
+}
+
+// TextOption is an option of JSONText. TextLimit is the one option.
+type TextOption interface{ textOption() }
+
+type textLimit int64
+
+func (textLimit) textOption() {}
+
+// TextLimit sets the text limit of JSONText (03-host.md 3.2.4 item 1): n
+// units, or NoLimit for none. 0 is a limit of 0, a text of weight 63 at
+// most; any other number below 0 is read as 0. Without it the limit is the
+// default allocation limit, 1,000,000 units, whatever the limits of the
+// environment that ran the value.
+func TextLimit(n int64) TextOption { return textLimit(n) }
+
+// textLimitOf is the text limit the last TextLimit of opts gives, or the
+// default.
+func textLimitOf(opts []TextOption) int64 {
+	n := eval.DefaultLimits.Alloc
+	for _, o := range opts {
+		if l, ok := o.(textLimit); ok {
+			n = int64(l)
+		}
+	}
+	if n < 0 && n != NoLimit {
+		n = 0
+	}
+	return n
 }

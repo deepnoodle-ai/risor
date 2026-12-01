@@ -97,6 +97,8 @@ export type Expect =
       description?: { value: Json };
       /** Package F6: the JSON text of the run's value (f06 11.2). */
       json?: string;
+      /** Package F6: the code the JSON text function fails with on the run's value (f06 11.2 item 7). */
+      jsonFails?: string;
       /** Package F2: the expected report of the analysis (f02 4.2). */
       analysis?: JsonObject;
       sites?: { class: string; span: LineSpan }[];
@@ -181,6 +183,8 @@ export interface Case {
   removed?: string[];
   /** Package F6: the groups the case's environment turns on (f06 11.1). */
   groups?: string[];
+  /** Package F6: the text limit the runner gives the JSON text function, in units (f06 11.2 item 6). */
+  jsonLimit?: number;
   /** Package F4: named types, in order (f04 9.1). */
   types?: ({ name: string; type: string } | { name: string; schema: Json; options?: string[] })[];
   /** Package F4: a case of the second kind (f04 9.2); `max` of package F8 (f08 7.5). */
@@ -246,7 +250,10 @@ export function staticCodesOf(dirName: string): ReadonlySet<string> | undefined 
 const LIMIT_CODES = new Set(["steps-exceeded", "allocation-exceeded", "deadline-exceeded", "depth-exceeded", "cancelled"]);
 
 /** The fields a header and a case share (03 3.10.3; f16 12.10). `precondition` is 3.10.3 too. */
-const SHARED = ["source", "file", "version", "env", "opaque", "methods", "functions", "reject", "returns", "returnsSchema", "entry", "args", "input", "entryReturns", "load", "facts", "vars", "limits", "precondition", "check", "schemas", "template", "removed", "types", "conform", "groups"];
+const SHARED = ["source", "file", "version", "env", "opaque", "methods", "functions", "reject", "returns", "returnsSchema", "entry", "args", "input", "entryReturns", "load", "facts", "vars", "limits", "precondition", "check", "schemas", "template", "removed", "types", "conform", "groups", "jsonLimit"];
+
+/** The codes `jsonFails` may hold (f06 11.2 item 7). */
+const JSON_FAILS = new Set(["allocation-exceeded", "wrong-kind", "depth-exceeded", "number-range"]);
 const HEADER_FIELDS = new Set(["cases", ...SHARED, "docs"]);
 const CASE_FIELDS = new Set(["name", ...SHARED, "docs", "skip", "expect", "render", "runner", "update", "program", "format", "formatTemplate", "complete", "hover"]);
 
@@ -447,6 +454,8 @@ function checkShared(o: JsonObject, where: string): void {
     const g = o.groups;
     if (!Array.isArray(g) || !g.every((x) => typeof x === "string") || new Set(g).size !== g.length) fail(`${where}: groups is not a list of strings, each once`);
   }
+  // f06 11.2 item 7.
+  if ("jsonLimit" in o && !isInt(o.jsonLimit, 0)) fail(`${where}: jsonLimit is not a whole number of 0 or more`);
   if ("conform" in o) {
     const cf = o.conform;
     if (!isObject(cf) || typeof cf.type !== "string" || !("value" in cf) || !Object.keys(cf).every((k) => k === "type" || k === "value" || k === "max" || k === "limit")) fail(`${where}: conform is not an object of type and value`);
@@ -662,6 +671,7 @@ function buildCase(header: JsonObject, raw: JsonObject, dir: string, opts: ReadO
   if ("template" in merged) c.template = merged.template as "string" | "value";
   if ("types" in merged) c.types = merged.types as Case["types"];
   if ("groups" in merged) c.groups = merged.groups as string[];
+  if ("jsonLimit" in merged) c.jsonLimit = merged.jsonLimit as number;
   if (hasConform) c.conform = merged.conform as { type: string; value: Json; max?: number; limit?: number };
   if (hasRender) c.render = merged.render as { diagnostics: JsonObject[]; source?: string };
   if (c.expect.kind === "render" && !hasRender) fail(`${where}: a render result in a case without render`);
@@ -1068,6 +1078,12 @@ function buildExpect(v: Json, where: string, render = false): Expect {
       case "json":
         if (typeof val !== "string") fail(`${where}: json is not a string`);
         out.json = val;
+        break;
+      case "jsonFails":
+        // f06 11.2 item 7: one of four codes, and never beside json or value.
+        if (typeof val !== "string" || !JSON_FAILS.has(val)) fail(`${where}: jsonFails is not allocation-exceeded, wrong-kind, depth-exceeded or number-range`);
+        if ("json" in v || "value" in v) fail(`${where}: jsonFails beside json or value`);
+        out.jsonFails = val;
         break;
       case "truthy":
         if (typeof val !== "boolean") fail(`${where}: truthy is not a boolean`);

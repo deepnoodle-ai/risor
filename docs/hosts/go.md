@@ -260,6 +260,7 @@ Key rules for host functions ([`spec/core/03-host.md`](../../spec/core/03-host.m
 - Mark fallible functions with `!` at the end of their signature: `(key: string) => string !`. If a function without `!` returns an error in a checked program, the run fails with `function-error` of class `environment`.
 - Always charge proportional work with `c.Charge(steps)` and result memory with `c.Allocate(units)`. If either returns a non-nil error, return it immediately so the run ends with an uncatchable limit failure (`steps-exceeded` / `allocation-exceeded`).
 - Respect `c.Context()` for long or cancellable operations.
+- A derived function (`risor.Func`, `risor.Methods`) copies each list or map argument into its Go parameter type, and charges the copy to the run before it makes it: 1 + n units for a list of n elements, and 1 + n plus the size of each key for a map of n entries or a struct filled from one. It tests the run's deadline and cancellation as it copies. Past a limit, the call fails with `allocation-exceeded`, `deadline-exceeded` or `cancelled`, and the Go function is not called. Scalar and string arguments, and parameters of type `any` or `risor.Map` that take the run's value as it is, are not copied and charge nothing. A `risor.Function` receives the run's values without a copy.
 - Returning an `error` produces `function-error` (catchable with `try { ... } catch`). Panicking produces `function-panic` (not catchable).
 - Namespaces use one dot prefix (`"store.get"`). Library namespaces (`json`, `time`, `math`, `base64`, `regexp`) are reserved.
 
@@ -459,6 +460,81 @@ All five runtime limit codes (`steps-exceeded`, `allocation-exceeded`, `deadline
 
 Use `prog.Measure(ctx, vars)` to inspect `risor.Usage{Steps, Allocated}` whether the run succeeds or fails.
 
+### Values that leave a run
+
+A run can build, for a few units, a value whose parts are shared: `const b = [a, a]` costs 3 units however large `a` is, and twenty such lines describe a million leaves. Each function that writes or copies a whole value has its own limit of size, so that such a value cannot take the host's memory when it leaves the run ([`spec/core/03-host.md`](../../spec/core/03-host.md) 3.2.4):
+
+| Function | Limit | Default | Option |
+| --- | --- | --- | --- |
+| `risor.JSONText(v, opts...)` | text limit | `1_000_000` | `risor.TextLimit(n)` |
+| `risor.Decode(v, &dst, opts...)` | copy limit | `1_000_000` | `risor.CopyLimit(n)` |
+| `risor.Load` step 5 | copy limit | `1_000_000` | none: use `LoadValue` and `Decode` |
+| `risor.Func`, `risor.Methods` arguments | the run's allocation limit | the run's | `risor.Limits{Allocation}` |
+
+A text of size `n` weighs `64*n` to `64*n+63` UTF-16 code units, so under a text limit of `n` a JSON text may hold `64*n+63` of them. The writer stops when it passes the limit, before it builds the rest. A copy counts 1 + n for a list of n elements, 1 + n plus the size of each key for a map, and the size of each string, at each place a value stands. Past either limit the function fails with `allocation-exceeded`, class `limit`, with no span and no path, and the limit in its message. `risor.NoLimit` turns a limit off; `0` is a limit of 0.
+
+To write a run's result under the run's own budget, pass the allocation limit as the text limit:
+
+<!-- risor-verify: {"mode": "go", "expectStdout": "units=63 text=allocation-exceeded\ncopy=allocation-exceeded\nsmall=[[1,2],[1,2]]\n"} -->
+```go
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+
+	risor "github.com/deepnoodle-ai/risor/go/v3"
+)
+
+func code(err error) string {
+	var re *risor.Error
+	if errors.As(err, &re) && len(re.Diagnostics) > 0 {
+		return re.Diagnostics[0].Code
+	}
+	return "ok"
+}
+
+func main() {
+	env, err := risor.NewEnv(risor.Limits{Allocation: 1_000})
+	if err != nil {
+		log.Fatal(err)
+	}
+	// Twenty levels of a shared list: 2^21 leaves for 63 units.
+	src := "const a0 = [1, 2];\n"
+	for i := 1; i <= 20; i++ {
+		src += fmt.Sprintf("const a%d = [a%d, a%d];\n", i, i-1, i-1)
+	}
+	expr, err := risor.Parse(src + "a20")
+	if err != nil {
+		log.Fatal(err)
+	}
+	prog, err := env.Compile(expr)
+	if err != nil {
+		log.Fatal(err)
+	}
+	v, usage, err := prog.Measure(context.Background(), nil)
+	if err != nil {
+		log.Fatal(err)
+	}
+	// Written under the run's allocation limit, the text is refused.
+	_, err = risor.JSONText(v, risor.TextLimit(1_000))
+	fmt.Printf("units=%d text=%s\n", usage.Allocated, code(err))
+	// A copy into Go is counted at each place a value stands.
+	var out any
+	err = risor.Decode(v, &out, risor.CopyLimit(1_000))
+	fmt.Printf("copy=%s\n", code(err))
+	text, err := risor.JSONText([]any{[]any{1, 2}, []any{1, 2}}, risor.TextLimit(1))
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Printf("small=%s\n", text)
+}
+```
+
+The `risor` command line does this for `eval`, in each output form, and for the REPL: a value too large to write is the run's `allocation-exceeded` on standard error, and nothing is written to standard output.
+
 <!-- risor-verify: {"mode": "go", "expectStdout": "sum=45 steps>0=true\nlimitCode=steps-exceeded\ncancelCode=cancelled\nsourceCode=source-too-large\n"} -->
 ```go
 package main
@@ -645,9 +721,11 @@ Declared types are a promise that the evaluator does not blindly trust ([`spec/c
 | 2 | `StepCheck` | Type-check and compile against `T` (always checked) |
 | 3 | `StepRun` | Evaluate with `ctx` and `vars` |
 | 4 | `StepConform` | Run `ConformAll` up to `MaxFailures(n)` |
-| 5 | `StepDecode` | Decode into `dst` (copied; shares no memory with inputs) |
+| 5 | `StepDecode` | Decode into `dst` (copied; shares no memory with inputs), under the default copy limit |
 
 Failures return `*risor.LoadError`, which records `Step`, `Diagnostics`, and `Usage` (when step 3 ran), and unwraps to `*risor.Error`. Use `risor.LoadValue` when you want the dynamic value without decoding into a Go struct, or `risor.Decode(v, &dst)` directly on any Risor result.
+
+Step 5 counts its copy against a copy limit of 1,000,000 units, whatever the environment's limits: a result whose copy counts more fails at `StepDecode` with `allocation-exceeded` (see [Values that leave a run](#values-that-leave-a-run)). For another limit, call `LoadValue` and then `risor.Decode(v, &dst, risor.CopyLimit(n))`, or `risor.CopyLimit(risor.NoLimit)` to turn it off.
 
 <!-- risor-verify: {"mode": "go", "expectStdout": "conformErrs=2 paths=[[port] [tls]]\nloaded=0.0.0.0:8443 retries=3\nloadFailStep=5\n"} -->
 ```go

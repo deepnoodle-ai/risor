@@ -486,7 +486,9 @@ value of H. Let D(H) be the type the binding derives from H (F1 6).
     shares with v counts as one it copies, so the count of a value is the
     same in every binding. When the count passes the limit the decode fails
     with `allocation-exceeded`, with no path and no span, and stops: it
-    charges before it copies. The limit is one a host gives as it gives the
+    charges before it copies. Whether it also reports other failures of
+    the value is a binding rule. The diagnostic is the one of the text limit
+    (`03-host.md` 3.2.4 item 2), with the copy limit as its `limit`. The limit is one a host gives as it gives the
     allocation limit (`03-host.md` 3.6.1), a whole number or off. Given none,
     and in a load (5.2) whatever the environment's limits are, it is the
     default allocation limit, 1,000,000 units. A list of 50 references to

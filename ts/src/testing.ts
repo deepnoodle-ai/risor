@@ -37,7 +37,12 @@ export interface Difference {
   readonly name: string;
   /** The expected value in canonical JSON form. */
   readonly expected: string;
-  /** The actual value in canonical JSON form. */
+  /**
+   * The actual value in canonical JSON form. A value whose JSON text passes the
+   * case's `jsonLimit`, or 1,000,000 units, is the words `a value too large to
+   * write`, and a whole outcome has `"large":true` in place of its `value`
+   * (f09 6.2 item 4).
+   */
   readonly found: string;
 }
 

@@ -50,14 +50,27 @@ interface Issue {
   path?: (string | number)[];
 }
 
+/** The copy limit of the plain form: the decode's default, in units (03-host 3.2.4 item 4, f10 6.1 item 12). */
+const COPY_LIMIT = 1_000_000;
+
 /**
  * A value that conforms, in its plain form: maps as plain objects, lists as
  * Arrays. Below `any` the conformance walk does not look, so a number that
  * cannot enter the language (NaN, an infinity, an unsafe bigint) and a list or
- * map that holds itself are found here, each an issue at its path.
+ * map that holds itself are found here, each an issue at its path. The copy
+ * counts as the decode's does, 1 + n for a list or map of n and the size of
+ * each key and string, at each place a value stands: past the decode's default
+ * limit it stops, with one issue and no path, since a value whose parts are
+ * shared is copied at the size of its tree.
  */
-function plainOf(v: unknown, cls: Classifier, path: (string | number)[], issues: Issue[], open: Set<object>): unknown {
-  if (issues.length >= MAX_ISSUES) return undefined;
+function plainOf(v: unknown, cls: Classifier, path: (string | number)[], issues: Issue[], open: Set<object>, copied: { units: number } = { units: 0 }): unknown {
+  if (issues.length >= MAX_ISSUES || copied.units > COPY_LIMIT) return undefined;
+  const charge = (n: number): boolean => {
+    copied.units += n;
+    if (copied.units <= COPY_LIMIT) return true;
+    issues.push({ message: messageOf(new RunFailure("allocation-exceeded", undefined, "default", { limit: COPY_LIMIT }), cls) });
+    return false;
+  };
   const x = readHost(v);
   if (x === BAD_NUMBER) {
     const f = new RunFailure("not-conforming", undefined, "wrong", { expected: "any", found: CANNOT_ENTER } as never);
@@ -65,6 +78,7 @@ function plainOf(v: unknown, cls: Classifier, path: (string | number)[], issues:
     return undefined;
   }
   const k = cls.kind(x);
+  if (k === "string") return charge(Math.floor((x as string).length / 64)) ? x : undefined;
   if (k !== "list" && k !== "map") return x;
   if (open.has(x as object)) {
     issues.push({ message: "a list or map that holds itself has no plain form", path: [...path] });
@@ -73,14 +87,17 @@ function plainOf(v: unknown, cls: Classifier, path: (string | number)[], issues:
   open.add(x as object);
   let out: unknown;
   if (k === "list") {
-    out = (x as unknown[]).map((e, i) => plainOf(e, cls, [...path, i], issues, open));
+    if (!charge(1 + (x as unknown[]).length)) return undefined;
+    out = (x as unknown[]).map((e, i) => plainOf(e, cls, [...path, i], issues, open, copied));
   } else {
+    const keys = mapKeys(x as object);
+    if (!charge(keys.reduce((n, key) => n + Math.floor(key.length / 64), 1 + keys.length))) return undefined;
     const o: Record<string, unknown> = {};
-    for (const key of mapKeys(x as object)) {
+    for (const key of keys) {
       const e = mapGet(x as object, key);
       // defineProperty keeps a "__proto__" key as an own property.
       if (e !== ABSENT) {
-        Object.defineProperty(o, key, { value: plainOf(e, cls, [...path, key], issues, open), enumerable: true, writable: true, configurable: true });
+        Object.defineProperty(o, key, { value: plainOf(e, cls, [...path, key], issues, open, copied), enumerable: true, writable: true, configurable: true });
       }
     }
     out = o;

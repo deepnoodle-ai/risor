@@ -1,12 +1,17 @@
 //! Package F10: the decode of a result into a host type (`f10-config.md` 6.1
 //! and 6.5).
 //!
-//! A decode first walks every failure of the value against D(H), the type
-//! derived from the host type (F8 6.2). A value that conforms is then copied
-//! into the host type, which fails only where the host type is narrower than
-//! D(H): an integer out of range, an `f32` out of range, a list of the wrong
-//! length for an array, an opaque value. The decode is not a run: it charges
-//! nothing and copies.
+//! A decode first counts what it would copy against its copy limit (6.1 item
+//! 12), before it copies anything. It then walks every failure of the value
+//! against D(H), the type derived from the host type (F8 6.2). A value that
+//! conforms is then copied into the host type, which fails only where the
+//! host type is narrower than D(H): an integer out of range, an `f32` out of
+//! range, a list of the wrong length for an array, an opaque value. The
+//! decode is not a run: it charges nothing to a run, and copies.
+//!
+//! The count is of the value alone, by the table of 6.1 item 12, so it is
+//! the same whatever implements [`Decode`]: a derived impl and one written
+//! by hand need not count.
 
 use crate::diag::{Diagnostic, Error, PathStep, Phase};
 use crate::host::Data;
@@ -66,32 +71,88 @@ impl DecodeCx {
 /// A host type a result decodes into (`f10-config.md` 6.5). The derive of
 /// F1 6.3 implements it for a struct whose fields do; a borrowed type does
 /// not implement it.
+///
+/// An impl does not count what it copies: [`decode`], [`decode_with`],
+/// [`load`](crate::load) and [`load_with`](crate::load_with) count the whole
+/// value against the copy limit before they call any impl (6.1 item 12).
 pub trait Decode: Sized {
     /// The value of the type that holds `v`, or `None` after a failure.
     fn decode(v: &Value<'_>, cx: &mut DecodeCx) -> Option<Self>;
 }
 
+/// The options of [`decode_with`] and [`Value::to_data_with`]
+/// (`f10-config.md` 6.1 item 12).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DecodeOptions {
+    /// The copy limit in units, or `None` to turn it off, as
+    /// [`Limits::allocation`](crate::Limits::allocation) is turned off. A
+    /// copy counts 1 + `n` for a list of `n` elements, 1 + `n` and the size
+    /// of each key for a map (or a struct) of `n` entries, and the size of
+    /// each string, at each place a value stands. The size of a string is its
+    /// weight in UTF-16 code units divided by 64, rounded down. The default
+    /// is the default allocation limit, 1,000,000.
+    pub limit: Option<u64>,
+}
+
+impl Default for DecodeOptions {
+    fn default() -> DecodeOptions {
+        DecodeOptions {
+            limit: Some(crate::bounded::DEFAULT_LIMIT),
+        }
+    }
+}
+
+/// Decode a value into `T` (`f10-config.md` 6.1), with the default copy
+/// limit of 1,000,000 units: [`decode_with`] and [`DecodeOptions::default`].
+pub fn decode<T: Decode + HostType>(v: &Value<'_>) -> Result<T, Error> {
+    decode_with(v, &DecodeOptions::default())
+}
+
 /// Decode a value into `T` (`f10-config.md` 6.1): the value, or an error
 /// of phase `run` that holds the first failure, and any failure the decode
 /// of the fields found beside it. The value is copied.
-pub fn decode<T: Decode + HostType>(v: &Value<'_>) -> Result<T, Error> {
-    decode_max(v, 1).map_err(|diagnostics| Error {
+///
+/// It is not a run and charges nothing to one. Before anything else it
+/// counts what it would copy (6.1 item 12): past the copy limit it fails
+/// with `allocation-exceeded`, of class `limit`, with no path and no span,
+/// and copies nothing. A run can build, for a few units, a value whose parts
+/// are shared and whose copy is larger than any memory.
+///
+/// ```
+/// use risor::{decode_with, parse, CompileOptions, DecodeOptions, Env, NoVars};
+/// let env = Env::default();
+/// let src = r#"const s = "a".repeat(640); [s, s, s]"#;
+/// let p = env.compile(&parse(src).unwrap(), CompileOptions::default()).unwrap();
+/// let v = p.run(&NoVars).unwrap();
+/// // 1 + 3 for the list and 10 for each string.
+/// let e = decode_with::<Vec<String>>(&v, &DecodeOptions { limit: Some(33) }).unwrap_err();
+/// assert_eq!(e.first().code, "allocation-exceeded");
+/// assert!(decode_with::<Vec<String>>(&v, &DecodeOptions { limit: Some(34) }).is_ok());
+/// assert!(decode_with::<Vec<String>>(&v, &DecodeOptions { limit: None }).is_ok());
+/// ```
+pub fn decode_with<T: Decode + HostType>(v: &Value<'_>, opts: &DecodeOptions) -> Result<T, Error> {
+    decode_max(v, 1, opts.limit).map_err(|diagnostics| Error {
         phase: Phase::Run,
         diagnostics,
     })
 }
 
 /// Decode with the failures of the walk of every failure against D(T), up
-/// to `max`: a load reports them all (F10 5.2).
+/// to `max`: a load reports them all (F10 5.2). The copy is counted first,
+/// against `limit`.
 pub(crate) fn decode_max<T: Decode + HostType>(
     v: &Value<'_>,
     max: usize,
+    limit: Option<u64>,
 ) -> Result<T, Vec<Diagnostic>> {
     let ty = crate::hosttype::type_of::<T>().map_err(|e| {
         let mut d = Diagnostic::bare(Phase::Run, "not-conforming", e.0);
         d.class = Some("value");
         vec![d]
     })?;
+    // 6.1 item 12: the count of the copy, before any walk whose work grows
+    // with the tree of the value.
+    crate::bounded::charge_copy(v, limit).map_err(|d| vec![d])?;
     let ty = ty.into_ty();
     // The decode counts no steps (R324).
     let all = crate::conform::all(v, &ty, max.max(1), None);
@@ -320,7 +381,8 @@ impl Decode for Data {
             cx.fail("an opaque value is not decoded");
             return None;
         }
-        Some(v.to_data())
+        // The decode counted the copy before it called this.
+        Some(v.copy())
     }
 }
 
@@ -338,6 +400,88 @@ mod tests {
 
     fn v(d: Data) -> Value<'static> {
         Value::from_data(&d)
+    }
+
+    /// The decode with no copy limit, for the tests of what it gives.
+    fn decode_max<T: Decode + HostType>(v: &Value<'_>, max: usize) -> Result<T, Vec<Diagnostic>> {
+        super::decode_max(v, max, None)
+    }
+
+    fn strings(n: usize, weight: usize) -> Data {
+        Data::List(vec![Data::Str("a".repeat(weight)); n])
+    }
+
+    /// 6.1 item 12: the largest value that decodes and one unit more. 50
+    /// references to one string of weight 64,000 count 51 + 50,000.
+    #[test]
+    fn the_copy_limit_is_a_boundary() {
+        let list = v(strings(50, 64_000));
+        let at =
+            |limit: u64| decode_with::<Vec<String>>(&list, &DecodeOptions { limit: Some(limit) });
+        assert_eq!(at(50_051).unwrap().len(), 50);
+        let e = at(50_050).unwrap_err();
+        assert_eq!(e.phase, Phase::Run);
+        assert_eq!(e.diagnostics.len(), 1);
+        let d = &e.diagnostics[0];
+        assert_eq!((d.code, d.class), ("allocation-exceeded", Some("limit")));
+        assert!(d.path.is_none() && d.span.is_none());
+        assert_eq!(
+            d.message,
+            "the run needed more than its limit of 50050 allocation units"
+        );
+        assert!(decode::<Vec<String>>(&list).is_ok());
+        assert!(decode_with::<Vec<String>>(&list, &DecodeOptions { limit: None }).is_ok());
+        // The default, 1,000,000, refuses 50 references to one string of
+        // weight 6,400,000 (51 + 5,000,000), which a run shares, at once,
+        // and copies nothing.
+        let src = format!(
+            "const s = \"a\".repeat(6400000); [{}]",
+            ["s"; 50].join(", ")
+        );
+        let p = crate::env::Env::default()
+            .compile(
+                &crate::syntax::parse(&src).unwrap(),
+                crate::api::CompileOptions::default(),
+            )
+            .unwrap();
+        let big = p.run(&crate::host::NoVars).unwrap();
+        assert_eq!(
+            decode::<Vec<String>>(&big).unwrap_err().first().code,
+            "allocation-exceeded"
+        );
+        // A map, a struct's source, counts its keys: 1 + 2 + 1 for the key of
+        // weight 64. Into `Data` and through `to_data` the count is the same.
+        let m = v(map(&[
+            ("k".repeat(64).as_str(), Data::Int(1)),
+            ("j", Data::Int(2)),
+        ]));
+        let lim = |l: u64| DecodeOptions { limit: Some(l) };
+        assert!(decode_with::<BTreeMap<String, i64>>(&m, &lim(4)).is_ok());
+        assert!(decode_with::<BTreeMap<String, i64>>(&m, &lim(3)).is_err());
+        assert!(decode_with::<Data>(&m, &lim(4)).is_ok());
+        assert!(decode_with::<Data>(&m, &lim(3)).is_err());
+        assert!(m.to_data_with(&lim(4)).is_ok());
+        assert_eq!(
+            m.to_data_with(&lim(3)).unwrap_err().first().code,
+            "allocation-exceeded"
+        );
+        // A scalar counts nothing, so a limit of 0 decodes it.
+        assert_eq!(decode_with::<i64>(&v(Data::Int(7)), &lim(0)).unwrap(), 7);
+    }
+
+    /// A list shared at each of 30 levels, which a run builds for a few
+    /// units, is refused at once and copies nothing.
+    #[test]
+    fn a_shared_value_is_refused_at_once() {
+        let p = crate::bounded::tests::shared(30);
+        let x = p.run(&crate::host::NoVars).unwrap();
+        let t = std::time::Instant::now();
+        assert_eq!(
+            decode::<Vec<Vec<Data>>>(&x).unwrap_err().first().code,
+            "allocation-exceeded"
+        );
+        assert_eq!(x.to_data().unwrap_err().first().code, "allocation-exceeded");
+        assert!(t.elapsed() < std::time::Duration::from_secs(5));
     }
 
     fn map(entries: &[(&str, Data)]) -> Data {

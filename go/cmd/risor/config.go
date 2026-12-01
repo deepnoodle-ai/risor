@@ -1,9 +1,7 @@
 package main
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -158,18 +156,15 @@ func configCommand(ctx *cli.Context, isEval bool) int {
 	if err != nil {
 		return fail(err)
 	}
+	// Each form is written with the allocation limit of the run as its text
+	// limit (F10 9.2 item 7, F12 4.4 item 5): a value whose text passes it
+	// fails with allocation-exceeded, and nothing reaches standard output.
 	var text string
 	switch {
 	case f.pretty:
-		text, err = risor.JSONText(v)
-		if err == nil {
-			var b bytes.Buffer
-			if json.Indent(&b, []byte(text), "", "  ") == nil {
-				text = b.String()
-			}
-		}
+		text, err = risorcli.PrettyText(env, v)
 	case f.format == "json":
-		text, err = risor.JSONText(v)
+		text, err = risor.JSONText(v, risor.TextLimit(risorcli.AllocationLimit(env)))
 	default:
 		text, err = risorcli.RenderText(env, v)
 	}

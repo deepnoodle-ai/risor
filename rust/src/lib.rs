@@ -67,6 +67,7 @@ pub(crate) const PACKAGES: [u32; 17] = [3, 1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 13, 1
 mod analysis;
 mod api;
 mod assist;
+mod bounded;
 mod casemap;
 mod check;
 mod compile;
@@ -116,7 +117,7 @@ pub use format::{format_template, format_template_with};
 pub use template::{parse_template, parse_template_with, Segment, Template, TemplateMode};
 
 // E.6: host functions and values.
-pub use api::{json_text, truthy};
+pub use api::{json_text, json_text_with, truthy, JsonTextOptions};
 pub use eval::{Call, Remaining, Stop};
 pub use host::{Data, HostError, OpaqueRef};
 pub use value::Value;
@@ -126,7 +127,7 @@ pub use config::{
     load, load_value, load_with, LoadError, LoadOptions, STEP_CHECK, STEP_CONFORM, STEP_DECLARE,
     STEP_DECODE, STEP_PARSE, STEP_RUN,
 };
-pub use decode::{decode, Decode, DecodeCx};
+pub use decode::{decode, decode_with, Decode, DecodeCx, DecodeOptions};
 pub use schema::SchemaOptions;
 pub use typ::{
     conform, conform_all, conform_all_with, conform_with, exact_record_type, join, list_type,
