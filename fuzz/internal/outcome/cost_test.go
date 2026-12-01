@@ -128,3 +128,50 @@ func TestParseSitesNotAList(t *testing.T) {
 		t.Error("a sites field that is not an array parsed")
 	}
 }
+
+// Two types too large to decode compare by their digests.
+func TestDiffBigType(t *testing.T) {
+	line := func(ty string) *Line {
+		return mustParse(t, `{"name":"a","type":"`+ty+`","sites":[],"phase":null,"value":1,"steps":0,"units":0}`)
+	}
+	x := strings.Repeat("x", BigField+10)
+	if d := Diff(line(x+"a"), line(x+"b")); d != "type" {
+		t.Errorf("two big types that differ compared as %q", d)
+	}
+	if d := Diff(line(x), line(x)); d != "" {
+		t.Errorf("two equal big types differ in %s", d)
+	}
+}
+
+// A big field is checked for its kind before it is kept as a digest; text
+// JSON rejects (01, a raw control character) is rejected with the line.
+func TestBigFieldChecks(t *testing.T) {
+	big := strings.Repeat("x", BigField+10)
+	bad := []string{
+		`{"name":"a","type":"t","sites":"` + big + `","phase":null,"value":1}`,
+		`{"name":"a","type":["` + big + `"],"sites":[],"phase":null,"value":1}`,
+		`{"name":"a","phase":null,"value":[` + strings.Repeat("01,", BigField/3) + `1]}`,
+		`{"name":"a","phase":null,"value":["` + big + "\x01" + `"]}`,
+	}
+	for i, l := range bad {
+		if _, err := Parse(l); err == nil {
+			t.Errorf("line %d was read", i)
+		}
+	}
+	if l := mustParse(t, `{"name":"a","type":"t","sites":null,"phase":null,"value":"`+big+`"}`); !l.IsBig("value") {
+		t.Error("a big string value is not big")
+	}
+}
+
+// Declare diagnostics of one code count once, whatever their messages.
+func TestDiffDeclareMessages(t *testing.T) {
+	one := `{"name":"a","phase":"declare","diagnostics":[{"code":"bad-type","message":"x"}]}`
+	two := `{"name":"a","phase":"declare","diagnostics":[{"code":"bad-type","message":"y"},{"code":"bad-type","message":"z"}]}`
+	other := `{"name":"a","phase":"declare","diagnostics":[{"code":"bad-type","message":"y"},{"code":"name-clash","message":"z"}]}`
+	if d := Diff(mustParse(t, one), mustParse(t, two)); d != "" {
+		t.Errorf("one and two bad-type with other messages differ in %s", d)
+	}
+	if d := Diff(mustParse(t, one), mustParse(t, other)); d != "diagnostics.count" {
+		t.Errorf("another code compared as %q", d)
+	}
+}

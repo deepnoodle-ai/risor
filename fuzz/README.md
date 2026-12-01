@@ -41,17 +41,19 @@ none on any implementation. It is not in `go.work`. Run Go here with
    doubles, so `2` and `2.0` agree. For a run failure of class `limit`, only the
    fixed fields (`code`, `class`, `message`) are compared: `span`, `trace`,
    `steps` and `units` are not fixed (`03-host.md` 3.6.1, 3.6.3;
-   `f08-errors.md` 8). A `declare` failure is compared by its codes, not by
-   their count: for an environment with several bad types, `03-host.md`
-   3.3.4 lets an implementation report one `bad-type` for each component or
-   one for each named type. A line with `"large": true` (a value too large to
+   `f08-errors.md` 8). A `declare` failure is compared by the set of its
+   codes, not by their count or messages: for an environment with several
+   bad types, `03-host.md` 3.3.4 lets an implementation report one
+   `bad-type` for each component or one for each named type. A line with `"large": true` (a value too large to
    write, `suite/README.md`) agrees only with another such line. A field
    whose value is longer than 64 KB written in a canonical form (a large
    value, or the sites and the analysis of a large program) is not decoded
    but kept as a digest of that form: numbers as the doubles they read as,
    strings as their decoded text, objects as sets of keys. So every spelling
    of one value (`2` and `2.0`, `a` and `\u0061`, keys in any order) falls on
-   the same side of 64 KB and has the same digest. The soundness judge
+   the same side of 64 KB and has the same digest. A long `type` is
+   first checked as a string and long `sites` as an array, so a digest hides
+   no field of the wrong kind, and two long types compare by their digests. The soundness judge
    cannot read a digest, and is undecided on a value, a type or sites kept
    so. A crash, a timeout, a run past the memory guard or the output guard,
    a status other than 0 and a missing line are differences too.
@@ -339,8 +341,8 @@ A case is a finding when, after it is measured again (below):
 
 | Rule | When | Default |
 | --- | --- | --- |
-| `budget:time`, `budget:memory` | An implementation passes the budget, or the guard stopped it | 1 s and 300 MB (`-budget`, `-budgetmem`) |
-| `ratio:time`, `ratio:memory` | An implementation spends far more than the cheapest on the same case, above a floor that keeps noise out | 20 times (`-ratio`), above 500 ms and 200 MB (`-floor`, `-floormem`) |
+| `budget:time`, `budget:memory` | An implementation passes the budget | 1 s and 300 MB (`-budget`, `-budgetmem`) |
+| `ratio:time`, `ratio:memory` | An implementation spends far more than the cheapest that completed on the same case, above a floor that keeps noise out | 20 times (`-ratio`), above 500 ms and 200 MB (`-floor`, `-floormem`) |
 | `charge:time`, `charge:memory` | The cost is far out of line with the work the case asks for: its code points, the bytes of its host values, and the steps and units of its run. Seconds of time for a few thousand steps and a small source | 5 µs and 4 KB a unit of work (`-rate`, `-memrate`), above the floors |
 | `budget:output` | An implementation wrote more than the output cap, and was stopped | 256 MB |
 
@@ -371,8 +373,15 @@ every 100 ms (`/proc` on Linux, `ps` on macOS) and stops it when it passes.
 A run alone in the cost mode is stopped after `-costkill` (5 s); a batch, as
 soon as it passes the screen. No guard of the cost mode is looser than
 `-maxrss` or `-costkill`: the screen and every probe of shrinking are held
-under both. A run stopped by a guard is over budget, for the resource of
-that guard. A run's standard output is capped at 256 MB.
+under both. A rule is judged on the numbers a run reached, and a run a
+guard stopped reached at least them: so a stop breaks a rule only when its
+numbers are past the rule's threshold, and a stop by a guard set below the
+threshold (by `-costkill` or `-maxrss`) decides nothing. A stopped run is
+charged the most work its case could do (its step and allocation limits),
+since its own steps are unknown. A run a guard stopped, or one that crashed,
+is not the reference of a ratio rule; with no other implementation that
+completed, the ratio rule is undecided. A run's standard output is capped at
+256 MB.
 
 The guards watch the process the fuzzer starts, so the cost mode needs an
 `outcome` command that is the program itself. It builds the Go program even
@@ -383,9 +392,10 @@ with `-nobuild`, and refuses a command run through a launcher (`go run`,
 implementation. A scaled case is shrunk by its sizes: each part it can do
 without is left out, and each size is searched on a log scale to within a
 fifth, in at most 24 tests, each stopped as soon as it is surely over (at the
-budget plus the start, for `budget:time`). A probe of a ratio rule is over
-only when it passes the ratio, or the guard of the rule's own resource
-stopped it: a time probe stopped by the memory guard is not over. Each size
+budget plus the start, for `budget:time`). A probe is over only on the
+numbers it reached, as above: a probe stopped by a guard that `-costkill` or
+`-maxrss` held under the rule's threshold is not over, nor is a probe of a
+ratio rule with no reference. Each size
 is then kept a fourth above the least size that was over, so that the case
 is still over when it is measured again. A part's choices hang on its own
 seed, so a case without one of its parts is the same program with less in

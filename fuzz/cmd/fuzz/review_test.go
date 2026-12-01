@@ -16,11 +16,15 @@ import (
 
 // The test binary is also a fake outcome command: with FUZZ_HELPER set to a
 // value it reads the case file named last and writes, for each case, a line
-// whose value is that value; with FUZZ_HELPER=crash it fails.
+// whose value is that value; with FUZZ_HELPER=crash it fails, and with
+// FUZZ_HELPER=sleep it sleeps a minute, for a guard to stop it.
 func TestMain(m *testing.M) {
 	if v := os.Getenv("FUZZ_HELPER"); v != "" {
 		if v == "crash" {
 			os.Exit(3)
+		}
+		if v == "sleep" {
+			time.Sleep(time.Minute)
 		}
 		data, err := os.ReadFile(os.Args[len(os.Args)-1])
 		if err != nil {
@@ -148,23 +152,103 @@ func TestGuardClamps(t *testing.T) {
 	}
 }
 
-// A ratio rule is over only when the guard stopped the run for the
-// resource the rule measures.
+// A rule is judged on the numbers a run reached: a stop by a guard set
+// under the rule's threshold decides nothing.
 func TestRatioStops(t *testing.T) {
 	cs := testState()
-	c := &gen.Case{Name: "x", Source: "1"}
+	stop := func(killed string, wall time.Duration, rss int64) meas {
+		return meas{killed: killed, wall: wall, rss: rss, r: res{fail: killed}}
+	}
 	for _, tc := range []struct {
-		rule, killed string
-		over         bool
+		name   string
+		isTime bool
+		m      meas
+		least  int64
+		over   bool
 	}{
-		{"ratio:time", "timeout", true}, {"ratio:time", "memory", false}, {"ratio:time", "output", false},
-		{"ratio:memory", "memory", true}, {"ratio:memory", "timeout", false},
-		{"budget:output", "output", true}, {"budget:output", "memory", false},
+		{"time stop past the threshold", true, stop("timeout", 2*time.Second+slack, 0), int64(100 * time.Millisecond), true},
+		{"time stop under it", true, stop("timeout", 1500*time.Millisecond, 0), int64(100 * time.Millisecond), false},
+		{"memory stop by a guard -maxrss lowered", false, stop("memory", 0, 984*mb), 100 * mb, false},
+		{"memory stop past the threshold", false, stop("memory", 0, 2100*mb), 100 * mb, true},
+		{"time past it on a memory stop", true, stop("memory", 2*time.Second+slack, 0), int64(100 * time.Millisecond), true},
 	} {
-		m := meas{killed: tc.killed, r: res{fail: tc.killed}}
-		if got := cs.over(violation{rule: tc.rule, impl: 1}, c, m); got != tc.over {
-			t.Errorf("%s stopped by %s: over %v", tc.rule, tc.killed, got)
+		if got := cs.ratioOver(tc.isTime, tc.m, tc.least); got != tc.over {
+			t.Errorf("%s: over %v", tc.name, got)
 		}
+	}
+	c := &gen.Case{Name: "x", Source: "1"}
+	if !cs.over(violation{rule: "budget:output", impl: 1}, c, stop("output", 0, 0)) || cs.over(violation{rule: "budget:output", impl: 1}, c, stop("memory", 0, 2000*mb)) {
+		t.Error("budget:output")
+	}
+	// budget:memory under a guard -maxrss set below the budget.
+	if cs.over(violation{rule: "budget:memory", impl: 1}, c, stop("memory", 0, 250*mb)) {
+		t.Error("a memory stop under the budget is over")
+	}
+}
+
+// A run a guard stopped and a run that crashed are not references of the
+// ratio rule, and a stopped run is charged the most work it could do.
+func TestJudgeStoppedReference(t *testing.T) {
+	cs := testState()
+	c := &gen.Case{Name: "x", Source: strings.Repeat("1+", 500) + "1"}
+	// A million steps: no charge for 800 ms.
+	done := func(wall time.Duration) meas {
+		return meas{r: lineWith(t, 1_000_000), wall: wall, rss: mb, alone: true}
+	}
+	ms := []meas{
+		{killed: "memory", r: res{fail: "memory"}, wall: 30 * time.Millisecond, rss: 2100 * mb, alone: true},
+		done(800 * time.Millisecond),
+		{r: res{fail: "status 134: abort"}, wall: 10 * time.Millisecond, rss: mb, alone: true},
+	}
+	var got []string
+	for _, v := range cs.judge(c, ms) {
+		got = append(got, v.rule+" "+cs.cfg.impls[v.impl].Name)
+	}
+	if strings.Join(got, "; ") != "budget:memory go" {
+		t.Errorf("got %q, want only budget:memory go", got)
+	}
+	// With a reference that completed, the ratio rule applies.
+	ms[2] = done(30 * time.Millisecond)
+	got = nil
+	for _, v := range cs.judge(c, ms) {
+		got = append(got, v.rule+" "+cs.cfg.impls[v.impl].Name)
+	}
+	if strings.Join(got, "; ") != "budget:memory go; ratio:time ts" {
+		t.Errorf("got %q", got)
+	}
+	// A stopped run 600 ms in is not charged by the work its source shows.
+	stopped := meas{killed: "memory", r: res{fail: "memory"}, wall: 600 * time.Millisecond, rss: 250 * mb, alone: true}
+	if cs.over(violation{rule: "charge:time", impl: 0}, c, stopped) {
+		t.Error("a stopped run was charged for its source alone")
+	}
+}
+
+// With no implementation but the target that completes, the ratio rule is
+// undecided: least says so, over and still say no.
+func TestRatioNoReference(t *testing.T) {
+	cs := testState()
+	cs.cfg.impls = []*impl.Impl{fake("go", "1"), fake("ts", "sleep"), fake("rust", "crash")}
+	cs.cfg.tmp = t.TempDir()
+	cs.cc.kill = 300 * time.Millisecond
+	cs.base = make([]baseline, 3)
+	cs.nAlone, cs.top = make([]int, 3), make([][]topCase, 3)
+	c := &gen.Case{Name: "x", Source: "1"}
+	v := violation{rule: "ratio:time", impl: 0}
+	if _, ok := cs.least(v, c); ok {
+		t.Error("a stopped run or a crash gave a reference")
+	}
+	if cs.over(v, c, meas{wall: 10 * time.Minute, r: lineWith(t, 1)}) {
+		t.Error("over with no reference")
+	}
+	if cs.still(v, c) {
+		t.Error("still with no reference")
+	}
+	cs.cfg.impls[2] = fake("rust", "1")
+	if _, ok := cs.least(v, c); !ok {
+		t.Error("a run that completed is not a reference")
+	}
+	if !cs.over(v, c, meas{wall: 10 * time.Minute, r: lineWith(t, 1)}) {
+		t.Error("ten minutes is not over twenty times a trivial run")
 	}
 }
 

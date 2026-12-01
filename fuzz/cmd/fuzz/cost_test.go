@@ -89,8 +89,11 @@ func TestOverEarlyGuard(t *testing.T) {
 	cs := testState()
 	c := &gen.Case{Name: "x", Source: "1"}
 	v := violation{rule: "budget:time", impl: 1}
-	if !cs.over(v, c, meas{killed: "timeout", r: res{fail: "timeout"}}) {
+	if !cs.over(v, c, meas{killed: "timeout", wall: time.Second + slack, r: res{fail: "timeout"}}) {
 		t.Error("a run stopped at the budget is not over")
+	}
+	if cs.over(v, c, meas{killed: "timeout", wall: 800 * time.Millisecond, r: res{fail: "timeout"}}) {
+		t.Error("a run stopped by a guard under the budget is over")
 	}
 	if cs.over(v, c, meas{wall: 900 * time.Millisecond, r: lineWith(t, 1)}) {
 		t.Error("a run under the budget is over")

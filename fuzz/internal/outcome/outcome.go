@@ -84,6 +84,11 @@ func Parse(raw string) (*Line, error) {
 		// 100000; a byte that is not UTF-8 is U+FFFD), so a text up to a
 		// fourth of BigField is surely small.
 		if len(v) > BigField/4 && k != "diagnostics" {
+			// The decoder of the line has checked v is JSON. Its kind is
+			// checked here: a digest would hide it.
+			if err := fieldKind(k, v); err != nil {
+				return nil, err
+			}
 			size, d, err := digest(v)
 			if err != nil {
 				return nil, fmt.Errorf("%s: %w", k, err)
@@ -179,6 +184,23 @@ func Parse(raw string) (*Line, error) {
 		return nil, err
 	}
 	return l, nil
+}
+
+// fieldKind checks the JSON kind of a field whose kind is fixed, from its
+// text: type is a string, sites an array or null. A field decoded is checked
+// as it is read.
+func fieldKind(k string, v []byte) error {
+	t := bytes.TrimLeft(v, " \t\r\n")
+	if len(t) == 0 {
+		return fmt.Errorf("%s: empty", k)
+	}
+	switch {
+	case k == "type" && t[0] != '"':
+		return fmt.Errorf("type: not a string")
+	case k == "sites" && t[0] != '[' && t[0] != 'n':
+		return fmt.Errorf("sites: not an array")
+	}
+	return nil
 }
 
 // IsBig says whether field k of the line was too large to decode: it is kept
@@ -279,7 +301,9 @@ func Diff(a, b *Line) string {
 	if a.HasDescription != b.HasDescription || (a.HasDescription && !Equal(a.Description, b.Description)) {
 		return "description"
 	}
-	if a.HasType != b.HasType || a.Type != b.Type {
+	// The field, not Line.Type, which is empty for a type too large to
+	// decode: two such types compare by their digests.
+	if a.HasType != b.HasType || !sameField(a.Fields, b.Fields, "type") {
 		return "type"
 	}
 	if a.HasSites != b.HasSites || !sameField(a.Fields, b.Fields, "sites") {
@@ -298,7 +322,7 @@ func Diff(a, b *Line) string {
 	diagB, hasDiagsB := b.Fields["diagnostics"]
 	da, db := a.Diags, b.Diags
 	if a.Phase == "declare" && b.Phase == "declare" {
-		da, db = distinct(da), distinct(db)
+		da, db = declareCodes(da), declareCodes(db)
 	}
 	if hasDiagsA != hasDiagsB || (diagA == nil) != (diagB == nil) || len(da) != len(db) {
 		return "diagnostics.count"
@@ -353,24 +377,26 @@ func Diff(a, b *Line) string {
 	return ""
 }
 
-// distinct gives the diagnostics of a declare failure with each repeat of
-// an equal diagnostic left out. For an environment with several bad types,
-// 03-host.md 3.3.4 allows one bad-type for each component or one for each
-// named type ("one or more"), so the count of one code is not compared.
-// The diagnostics are sorted by code, so the order of the rest is fixed.
-func distinct(ds []map[string]any) []map[string]any {
-	var out []map[string]any
+// declareCodes gives the diagnostics of a declare failure as their codes
+// alone, each code once, sorted. A declare failure is compared by its codes:
+// for an environment with several bad types, 03-host.md 3.3.4 allows one
+// bad-type for each component or one for each named type ("one or more"),
+// with no rule on their messages; and suite/README.md writes a declare
+// diagnostic with its code only.
+func declareCodes(ds []map[string]any) []map[string]any {
+	seen := map[string]bool{}
+	var codes []string
 	for _, d := range ds {
-		dup := false
-		for _, e := range out {
-			if Equal(d, e) {
-				dup = true
-				break
-			}
+		c, _ := d["code"].(string)
+		if !seen[c] {
+			seen[c] = true
+			codes = append(codes, c)
 		}
-		if !dup {
-			out = append(out, d)
-		}
+	}
+	sort.Strings(codes)
+	out := make([]map[string]any, len(codes))
+	for i, c := range codes {
+		out[i] = map[string]any{"code": c}
 	}
 	return out
 }

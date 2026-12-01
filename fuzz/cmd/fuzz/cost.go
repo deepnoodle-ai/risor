@@ -322,17 +322,14 @@ func workMax(c *gen.Case) float64 {
 
 // judge applies the rules to one case's measurements. Every implementation
 // over the screen has been measured alone.
+//
+// A rule is judged on the numbers a run reached. A run a guard stopped
+// reached at least them, so a stop breaks a rule only when its numbers are
+// over the rule's threshold: a stop by a guard set below the threshold, by
+// -costkill or -maxrss, decides nothing.
 func (cs *costState) judge(c *gen.Case, ms []meas) []violation {
 	cc := cs.cc
 	var out []violation
-	fastest, smallest := time.Duration(1<<62), int64(1<<62)
-	for _, m := range ms {
-		if m.r.fail != "" && m.killed == "" {
-			continue
-		}
-		fastest, smallest = min(fastest, m.wall), min(smallest, m.rss)
-	}
-	fastest, smallest = max(fastest, time.Millisecond), max(smallest, mb)
 	for k, m := range ms {
 		if m.r.fail != "" && m.killed == "" {
 			continue // a crash is an outcome, compared below
@@ -340,32 +337,70 @@ func (cs *costState) judge(c *gen.Case, ms []meas) []violation {
 		add := func(rule string, value, limit float64) {
 			out = append(out, violation{rule: rule, impl: k, value: value, limit: limit})
 		}
+		fastest, smallest, ok := reference(ms, k)
+		w := workOf(c, m)
 		switch {
-		case m.killed == "timeout" || m.wall > cc.budget:
+		case m.wall > cc.budget:
 			add("budget:time", m.wall.Seconds(), cc.budget.Seconds())
-		case m.wall > cc.floor && float64(m.wall) > cc.ratio*float64(fastest) && len(ms) > 1:
-			add("ratio:time", m.wall.Seconds(), max(cc.floor.Seconds(), cc.ratio*fastest.Seconds()))
-		case m.wall > cc.charge && m.wall > time.Duration(float64(cc.rate)*work(c, m)):
-			add("charge:time", m.wall.Seconds(), max(cc.charge.Seconds(), cc.rate.Seconds()*work(c, m)))
+		case ok && cs.ratioOver(true, m, int64(fastest)):
+			add("ratio:time", m.wall.Seconds(), max(cc.floor.Seconds(), cc.ratio*max(fastest, time.Millisecond).Seconds()))
+		case m.wall > cc.charge && m.wall > time.Duration(float64(cc.rate)*w):
+			add("charge:time", m.wall.Seconds(), max(cc.charge.Seconds(), cc.rate.Seconds()*w))
 		}
 		if m.killed == "output" {
 			add("budget:output", float64(impl.MaxOutput), float64(impl.MaxOutput))
 		}
 		switch {
-		case m.killed == "memory" || m.rss > cc.budgetMem:
+		case m.rss > cc.budgetMem:
 			add("budget:memory", float64(m.rss), float64(cc.budgetMem))
-		case m.rss > cc.floorMem && float64(m.rss) > cc.ratio*float64(smallest) && len(ms) > 1:
-			add("ratio:memory", float64(m.rss), max(float64(cc.floorMem), cc.ratio*float64(smallest)))
-		case m.rss > cc.floorMem && float64(m.rss) > float64(cc.memRate)*work(c, m):
-			add("charge:memory", float64(m.rss), max(float64(cc.floorMem), float64(cc.memRate)*work(c, m)))
+		case ok && cs.ratioOver(false, m, smallest):
+			add("ratio:memory", float64(m.rss), max(float64(cc.floorMem), cc.ratio*float64(max(smallest, mb))))
+		case m.rss > cc.floorMem && float64(m.rss) > float64(cc.memRate)*w:
+			add("charge:memory", float64(m.rss), max(float64(cc.floorMem), float64(cc.memRate)*w))
 		}
 	}
 	return out
 }
 
+// reference gives the least time and the least memory among the runs other
+// than k that completed. A run a guard stopped has only a lower bound of its
+// numbers, and a run that crashed may have stopped early: neither is a
+// reference. With none, ok is false and the ratio rule is undecided.
+func reference(ms []meas, k int) (fastest time.Duration, smallest int64, ok bool) {
+	fastest, smallest = time.Duration(1<<62), int64(1<<62)
+	for j, m := range ms {
+		if j == k || m.r.fail != "" {
+			continue
+		}
+		fastest, smallest, ok = min(fastest, m.wall), min(smallest, m.rss), true
+	}
+	return fastest, smallest, ok
+}
+
+// workOf is the work a run is charged for: work, from the steps and units
+// its line reports. A run with no line, one a guard stopped, did an unknown
+// amount, so it is charged the most it could have done, workMax.
+func workOf(c *gen.Case, m meas) float64 {
+	if m.r.line == nil {
+		return workMax(c)
+	}
+	return work(c, m)
+}
+
+// ratioOver says whether run m is over the ratio rule of time (isTime) or
+// memory, against least, the reference: past the floor and past ratio times
+// least.
+func (cs *costState) ratioOver(isTime bool, m meas, least int64) bool {
+	cc := cs.cc
+	if isTime {
+		return m.wall > cc.floor && float64(m.wall) > cc.ratio*float64(max(time.Duration(least), time.Millisecond))
+	}
+	return m.rss > cc.floorMem && float64(m.rss) > cc.ratio*float64(max(least, mb))
+}
+
 // over says whether measurement m of implementation v.impl on case c still
-// breaks the rule of v. A run the guard stopped is over. For a ratio rule
-// it measures the other implementations alone.
+// breaks the rule of v, on the numbers it reached (see judge). For a ratio
+// rule it measures the other implementations alone.
 func (cs *costState) over(v violation, c *gen.Case, m meas) bool {
 	cc := cs.cc
 	if m.r.fail != "" && m.killed == "" {
@@ -373,45 +408,35 @@ func (cs *costState) over(v violation, c *gen.Case, m meas) bool {
 	}
 	switch v.rule {
 	case "budget:time":
-		return m.killed == "timeout" || m.wall > cc.budget
+		return m.wall > cc.budget
 	case "budget:memory":
-		return m.killed == "memory" || m.rss > cc.budgetMem
+		return m.rss > cc.budgetMem
 	case "budget:output":
 		return m.killed == "output"
 	case "charge:time":
-		return m.killed == "timeout" || m.wall > cc.charge && m.wall > time.Duration(float64(cc.rate)*work(c, m))
+		return m.wall > cc.charge && m.wall > time.Duration(float64(cc.rate)*workOf(c, m))
 	case "charge:memory":
-		return m.killed == "memory" || m.rss > cc.floorMem && float64(m.rss) > float64(cc.memRate)*work(c, m)
+		return m.rss > cc.floorMem && float64(m.rss) > float64(cc.memRate)*workOf(c, m)
 	}
-	if m.killed != "" {
-		return stopMatches(v.rule, m.killed)
-	}
-	least := cs.least(v, c)
-	if v.isTime() {
-		return m.wall > cc.floor && float64(m.wall) > cc.ratio*float64(max(time.Duration(least), time.Millisecond))
-	}
-	return m.rss > cc.floorMem && float64(m.rss) > cc.ratio*float64(max(least, mb))
+	least, ok := cs.least(v, c)
+	return ok && cs.ratioOver(v.isTime(), m, least)
 }
 
 // least measures the implementations other than v.impl alone, and gives the
-// least time or memory among them.
-func (cs *costState) least(v violation, c *gen.Case) int64 {
-	least := int64(1 << 62)
+// least time or memory among the runs that completed (see reference). With
+// none, ok is false.
+func (cs *costState) least(v violation, c *gen.Case) (least int64, ok bool) {
+	ms := make([]meas, len(cs.cfg.impls))
 	for k := range cs.cfg.impls {
-		if k == v.impl {
-			continue
-		}
-		m := cs.alone(k, c)
-		if m.r.fail != "" && m.killed == "" {
-			continue
-		}
-		if v.isTime() {
-			least = min(least, int64(m.wall))
-		} else {
-			least = min(least, m.rss)
+		if k != v.impl {
+			ms[k] = cs.alone(k, c)
 		}
 	}
-	return least
+	fastest, smallest, ok := reference(ms, v.impl)
+	if v.isTime() {
+		return int64(fastest), ok
+	}
+	return smallest, ok
 }
 
 // capRSS gives a memory limit no higher than the guard of -maxrss, when
@@ -423,23 +448,10 @@ func capRSS(limit, cap int64) int64 {
 	return limit
 }
 
-// stopMatches says whether a run a guard stopped with killed ("timeout",
-// "memory" or "output") is over for rule: only a stop of the resource the
-// rule measures.
-func stopMatches(rule, killed string) bool {
-	switch {
-	case rule == "budget:output":
-		return killed == "output"
-	case strings.HasSuffix(rule, ":time"):
-		return killed == "timeout"
-	case strings.HasSuffix(rule, ":memory"):
-		return killed == "memory"
-	}
-	return false
-}
-
 // guardFor gives the guard of a test of rule v on case c: the run is
 // stopped as soon as it is surely over, which bounds the cost of shrinking.
+// -costkill and -maxrss clamp it; a run stopped by a clamped guard is not
+// over (see judge).
 func (cs *costState) guardFor(v violation, c *gen.Case) impl.Guard {
 	cc := cs.cc
 	b := cs.base[v.impl]
@@ -457,32 +469,29 @@ func (cs *costState) guardFor(v violation, c *gen.Case) impl.Guard {
 	return g
 }
 
-// still says whether case c still breaks the rule of v.
+// still says whether case c still breaks the rule of v. With no reference,
+// a ratio rule is undecided, and the case is not kept.
 func (cs *costState) still(v violation, c *gen.Case) bool {
-	if strings.HasPrefix(v.rule, "ratio:") {
-		least := cs.least(v, c)
-		g := impl.Guard{Timeout: cs.cc.kill}
-		b := cs.base[v.impl]
-		if v.isTime() {
-			g.Timeout = min(cs.cc.kill, b.wall+max(cs.cc.floor, time.Duration(cs.cc.ratio*float64(max(time.Duration(least), time.Millisecond))))+slack)
-		} else {
-			g.MaxRSS = capRSS(b.rss+max(cs.cc.floorMem, int64(cs.cc.ratio*float64(max(least, mb)))), cs.cc.maxRSS)
-		}
-		m := cs.aloneGuarded(v.impl, c, g)
-		if m.killed != "" {
-			// Only a stop of the rule's own resource is over: a time-ratio
-			// probe stopped by the memory guard says nothing of its time.
-			return stopMatches(v.rule, m.killed)
-		}
-		if m.r.fail != "" {
-			return false
-		}
-		if v.isTime() {
-			return m.wall > cs.cc.floor && float64(m.wall) > cs.cc.ratio*float64(max(time.Duration(least), time.Millisecond))
-		}
-		return m.rss > cs.cc.floorMem && float64(m.rss) > cs.cc.ratio*float64(max(least, mb))
+	if !strings.HasPrefix(v.rule, "ratio:") {
+		return cs.over(v, c, cs.aloneGuarded(v.impl, c, cs.guardFor(v, c)))
 	}
-	return cs.over(v, c, cs.aloneGuarded(v.impl, c, cs.guardFor(v, c)))
+	least, ok := cs.least(v, c)
+	if !ok {
+		return false
+	}
+	cc := cs.cc
+	g := impl.Guard{Timeout: cc.kill}
+	b := cs.base[v.impl]
+	if v.isTime() {
+		g.Timeout = min(cc.kill, b.wall+max(cc.floor, time.Duration(cc.ratio*float64(max(time.Duration(least), time.Millisecond))))+slack)
+	} else {
+		g.MaxRSS = capRSS(b.rss+max(cc.floorMem, int64(cc.ratio*float64(max(least, mb)))), cc.maxRSS)
+	}
+	m := cs.aloneGuarded(v.impl, c, g)
+	if m.r.fail != "" && m.killed == "" {
+		return false
+	}
+	return cs.ratioOver(v.isTime(), m, least)
 }
 
 // confirm measures again, twice and alone, an implementation whose number
