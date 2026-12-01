@@ -15,6 +15,7 @@ import type * as A from "../syntax/ast.ts";
 import type { Diagnostic } from "../syntax/diagnostic.ts";
 import type { Source, Span } from "../syntax/source.ts";
 import { catalogMessage } from "./failure.ts";
+import { PARAM_LIMIT } from "../value/value.ts";
 import { functionHint, nameHint } from "../library/feedback.ts";
 import type { Offered } from "../library/feedback.ts";
 
@@ -257,7 +258,8 @@ class Walker {
   /** A diagnostic with its message from the catalog (f08 3.5); `text` is the source text at the span. */
   private diag(code: string, span: Span, template = "default", params: Record<string, unknown> = {}): void {
     const ps = { ...params };
-    if (ps.text === true) ps.text = this.source === undefined ? "" : this.source.slice(span.start, span.end);
+    // f08 3.2: a text is cut to 64 code points after it is made visible; its first 65 are all the message shows.
+    if (ps.text === true) ps.text = this.source === undefined ? "" : this.source.slice(span.start, Math.min(span.end, span.start + PARAM_LIMIT + 1));
     this.diags.push({ phase: "check", code, span: { start: span.start, end: span.end }, message: catalogMessage(code, template, ps) });
   }
 

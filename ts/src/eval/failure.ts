@@ -10,7 +10,7 @@ import type { CatalogEntry } from "../generated/messages.ts";
 import type { Span } from "../syntax/source.ts";
 import { numberToText } from "../value/number.ts";
 import { CANNOT_ENTER } from "./conform.ts";
-import { Classifier, cpLength, jsonString } from "../value/value.ts";
+import { Classifier, cutText, jsonString } from "../value/value.ts";
 
 const BY_CODE = new Map<string, CatalogEntry>(CATALOG.map((e) => [e.code, e]));
 
@@ -53,11 +53,7 @@ export class RunFailure extends Error {
   }
 }
 
-function cut(s: string): string {
-  if (s.length <= 64 || cpLength(s) <= 64) return s;
-  const cps = Array.from(s);
-  return cps.slice(0, 61).join("") + "...";
-}
+const cut = cutText;
 
 /** Visible text (f08 1.1): each control character of C0 and C1 written as an escape. */
 export function visible(s: string): string {

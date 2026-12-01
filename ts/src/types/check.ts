@@ -11,7 +11,7 @@ import type { Source } from "../syntax/source.ts";
 import { catalogMessage } from "../eval/failure.ts";
 import { fieldReadHint, methodHint } from "../library/feedback.ts";
 import type { HintKind, Offered } from "../library/feedback.ts";
-import { compareText } from "../value/value.ts";
+import { compareText, PARAM_LIMIT } from "../value/value.ts";
 import type { Diagnostic } from "../syntax/diagnostic.ts";
 import type { Span } from "../syntax/source.ts";
 import type { Resolution } from "../eval/static.ts";
@@ -19,9 +19,9 @@ import { higherOrder, typedLambda } from "../eval/static.ts";
 import type { SigNode, TypeNode } from "./typetext.ts";
 import {
   ANY, BOOL, FLOAT, INT, NEVER, NULL, STRING, alternatives, depth, falsyPart, finiteValues, fits, fromNode, hasNull,
-  hasOpaque, isAny, isNever, join, joinAll, kindCount, lit, listOf, merge, nonnull, overlap, record, recordValues,
+  hasOpaque, isAny, isNever, join, joinAll, kindCount, lit, listOf, merge, mergeInto, nonnull, overlap, record, recordValues,
   truthyPart, withNull, mapOf, opaque, hasAny, typeSize, SIZE_LIMIT, TypeAcc, surelyFits, disjoint, without, printType, unite, hitVariants, allVariants, variantsType, tagSetOf,
-  unfold, PairLimit, refType, pastBound,
+  unfold, PairLimit, refType, pastBound, printCut, PrintKeys,
 } from "./type.ts";
 import type { Alts, Field, Fit, Rec, Type, Union } from "./type.ts";
 import { CATALOG } from "../generated/messages.ts";
@@ -97,8 +97,104 @@ const TYPE_FACT = "\u0001";
 const TYPE_SEP = "\u0002";
 /** Package F14: the fact null(p) about a member path p is NULL_FACT and p's key (f14 4.1). */
 const NULL_FACT = "\u0003";
-type Facts = ReadonlySet<string>;
-const NO_FACTS: Facts = new Set();
+
+/** A part of a KeySet: keys in the order they were added. It never changes once made. */
+interface Layer {
+  readonly keys: readonly string[];
+  /** For a layer of SMALL keys or more; a smaller one is searched in order. */
+  readonly set: ReadonlySet<string> | null;
+  /** The facts of `is` among the keys, by path, in order; made when first read. */
+  byPath?: Map<string, string[]>;
+  /** For applyTypeFacts: by path, a type before this layer's facts about the path and after them. */
+  memo?: Map<string, WeakMap<object, Type>>;
+  memoEpoch?: number;
+}
+
+/**
+ * A set of keys in the order they were added, which never changes: adding
+ * keys makes a new set that shares the parts of the old one. It is held as a
+ * few layers whose sizes at least halve from the oldest to the newest, merged
+ * as a binary counter is, so a set extended one key at a time along a chain
+ * of n tests costs n log n in all, where a copy at each test costs n².
+ * `base` and `delta`: the set this one was made from and the keys it added.
+ */
+class KeySet implements Iterable<string> {
+  static readonly EMPTY = new KeySet([], 0, null, []);
+  readonly layers: readonly Layer[];
+  readonly size: number;
+  readonly base: KeySet | null;
+  readonly delta: readonly string[];
+
+  private constructor(layers: readonly Layer[], size: number, base: KeySet | null, delta: readonly string[]) {
+    this.layers = layers;
+    this.size = size;
+    this.base = base;
+    this.delta = delta;
+  }
+
+  static of(keys: Iterable<string>): KeySet {
+    return KeySet.EMPTY.add(keys);
+  }
+
+  has(k: string): boolean {
+    for (let i = this.layers.length - 1; i >= 0; i--) {
+      const l = this.layers[i];
+      if (l.set !== null ? l.set.has(k) : l.keys.includes(k)) return true;
+    }
+    return false;
+  }
+
+  /** The KeySet that withFacts made from facts `withOf` and this set: one kept, the last. */
+  withOf: KeySet | undefined = undefined;
+  withOut: KeySet | undefined = undefined;
+
+  *[Symbol.iterator](): Iterator<string> {
+    for (const l of this.layers) yield* l.keys;
+  }
+
+  /** This set with the keys not in it added, in their order: this set itself when none is new. */
+  add(keys: Iterable<string>): KeySet {
+    const list: readonly string[] = Array.isArray(keys) ? keys : [...keys];
+    let fresh: string[] | null = null;
+    let set: Set<string> | null = null;
+    for (const k of list) {
+      if ((set !== null ? set.has(k) : fresh !== null && fresh.includes(k)) || this.has(k)) continue;
+      if (fresh === null) fresh = [];
+      fresh.push(k);
+      // A long list of new keys is searched by a set from here on.
+      if (set !== null) set.add(k);
+      else if (fresh.length === SMALL) set = new Set(fresh);
+    }
+    if (fresh === null) return this;
+    // The layers' sizes keep falling by powers of two from the oldest: at most log2(n) + 1 of them, each key
+    // copied at most once for each power of two it climbs.
+    const layers: Layer[] = [...this.layers, { keys: fresh, set }];
+    while (layers.length >= 2 && Math.clz32(layers[layers.length - 1].keys.length) <= Math.clz32(layers[layers.length - 2].keys.length)) {
+      const b = layers.pop()!;
+      const a = layers.pop()!;
+      const ks = [...a.keys, ...b.keys];
+      layers.push({ keys: ks, set: ks.length < SMALL ? null : new Set(ks) });
+    }
+    return new KeySet(layers, this.size + fresh.length, this, fresh);
+  }
+
+  /** The keys of this set that are in b, in this set's order: this set itself when all are. */
+  intersect(b: KeySet): KeySet {
+    if (this.size === 0 || b.size === 0) return KeySet.EMPTY;
+    const kept: string[] = [];
+    for (const k of this) if (b.has(k)) kept.push(k);
+    return kept.length === this.size ? this : KeySet.of(kept);
+  }
+}
+
+/** A layer of fewer keys than this has no set of its own. */
+const SMALL = 8;
+
+type Facts = KeySet;
+const NO_FACTS: Facts = KeySet.EMPTY;
+/** T(c) and F(c) (10.5): each a KeySet of fact keys. */
+type TF = { t: KeySet; f: KeySet };
+const NO_TF: TF = { t: KeySet.EMPTY, f: KeySet.EMPTY };
 
 export function spanKey(s: Span): string {
   return `${s.start}:${s.end}`;
@@ -320,7 +416,7 @@ class Checker {
 
   private readonly firstSlotTypes: (Type | undefined)[] = [];
   private readonly types = new Map<object, Type>();
-  private readonly factsMemo = new Map<object, { t: string[]; f: string[] }>();
+  private readonly factsMemo = new Map<object, TF>();
   /** Sites are dropped while this is above 0 (14.1, 13.9). */
   private drop = 0;
   /** The facts in force where each const-bound lambda was written. */
@@ -389,13 +485,13 @@ class Checker {
 
   /** `maybe-null` at a span, with the type there (f08 3.5 item 3). */
   private maybeNull(span: Span, t: Type): void {
-    this.say("maybe-null", span, "default", { text: new TextAt(span), type: printType(t) });
+    this.say("maybe-null", span, "default", { text: new TextAt(span), type: printCut(t) });
   }
 
   /** `kind`, by its template (f08 3.5 item 4). */
   private kind(span: Span, template: string, params: Record<string, unknown> = {}): void {
     const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(params)) out[k] = isTypeLike(v) ? printType(v as Type) : v;
+    for (const [k, v] of Object.entries(params)) out[k] = isTypeLike(v) ? printCut(v as Type) : v;
     this.say("kind", span, template, out);
   }
 
@@ -431,9 +527,10 @@ class Checker {
   private tested(t: Type, span: Span): void {
     if (!this.env.reject.has("constant-condition")) return;
     if (isAny(t) || isNever(t)) return;
-    const params = { text: new TextAt(span), type: printType(t) };
-    if (isNever(falsyPart(t))) this.diag("always-truthy", span, "constant-condition", "default", params);
-    else if (isNever(truthyPart(t))) this.diag("always-falsy", span, "constant-condition", "default", params);
+    // The type is printed only for a diagnostic.
+    const params = () => ({ text: new TextAt(span), type: printCut(t) });
+    if (isNever(falsyPart(t))) this.diag("always-truthy", span, "constant-condition", "default", params());
+    else if (isNever(truthyPart(t))) this.diag("always-falsy", span, "constant-condition", "default", params());
   }
 
   // ---- paths and facts (10.3 to 10.5) ---------------------------------------
@@ -459,28 +556,46 @@ class Checker {
     return [root, ...steps].join(SEP);
   }
 
-  private withFacts(f: Facts, keys: string[]): Facts {
-    if (keys.length === 0) return f;
-    const out = new Set(f);
-    for (const k of keys) {
-      if (k.startsWith(TYPE_FACT) || k.startsWith(NULL_FACT)) {
-        out.add(k);
-        continue;
+  /**
+   * f with the facts of `keys` added: a path with each of its prefixes. For
+   * a KeySet made by adding keys to another, the set is f with the other's
+   * facts, then the keys added, in that order, as a Set made from f and then
+   * `keys` is; that set is kept, so the facts of a long chain of `&&` or `||`
+   * are added one operand at a time, not again at each operand.
+   */
+  private withFacts(f: Facts, keys: KeySet | readonly string[]): Facts {
+    if (Array.isArray(keys)) return keys.length === 0 ? f : f.add(expandFacts(keys));
+    const ks = keys as KeySet;
+    if (ks.size === 0) return f;
+    const chain: KeySet[] = [];
+    let l: KeySet | null = ks;
+    let out: Facts | undefined;
+    while (l !== null && l.size > 0) {
+      if (l.withOf === f) {
+        out = l.withOut;
+        break;
       }
-      const parts = k.split(SEP);
-      for (let i = 1; i <= parts.length; i++) out.add(parts.slice(0, i).join(SEP));
+      chain.push(l);
+      l = l.base;
     }
-    return out;
+    let cur = out ?? f;
+    for (let i = chain.length - 1; i >= 0; i--) {
+      const c = chain[i];
+      cur = cur.add(expandFacts(c.base === null ? [...c] : c.delta));
+      c.withOf = f;
+      c.withOut = cur;
+    }
+    return cur;
   }
 
   /** T(c) and F(c) (10.5), as path keys. */
-  private facts(e: A.Expr): { t: string[]; f: string[] } {
+  private facts(e: A.Expr): TF {
     const memo = this.factsMemo.get(e);
     if (memo !== undefined) return memo;
     const vol = this.volatile;
-    let out: { t: string[]; f: string[] } = { t: [], f: [] };
+    let out: TF = NO_TF;
     const p = this.pathOf(e);
-    if (p !== null) out = { t: [p], f: [] };
+    if (p !== null) out = { t: KeySet.of([p]), f: KeySet.EMPTY };
     else if (e.kind === "As") {
       // f04 6.4: the facts of `p is T`.
       const q = this.pathOf(e.x);
@@ -488,13 +603,12 @@ class Checker {
       if (e.form === "is" && q !== null && t !== undefined && t !== null) {
         const nullable = hasNull(t);
         // A reference whose definition is `any` is read through its unfolding (f17 12.5), as `any` is: no fact on null.
-        out = {
-          t: [this.typeFact("=", q, t), ...(!nullable && !isAny(unfold(t)) ? [q] : [])],
-          f: [this.typeFact("!", q, t), ...(nullable ? [q] : [])],
-        };
+        const tt = [this.typeFact("=", q, t), ...(!nullable && !isAny(unfold(t)) ? [q] : [])];
+        const ff = [this.typeFact("!", q, t), ...(nullable ? [q] : [])];
         // f14 4.2: `p is T`, T exactly null, gives null(p) beside them.
         const n = this.nullFact(e.x);
-        if (n !== null && isExactlyNull(t)) out.t.push(n);
+        if (n !== null && isExactlyNull(t)) tt.push(n);
+        out = { t: KeySet.of(tt), f: KeySet.of(ff) };
       }
     } else if (e.kind === "Unary" && e.op === "!") {
       const d = this.facts(e.x);
@@ -505,8 +619,9 @@ class Checker {
         if (q !== null) {
           // f14 4.2: a member path also gives null(p) on the other side.
           const n = this.nullFact(e.y.kind === "Null" ? e.x : e.y);
-          const nul = n === null ? [] : [n];
-          out = e.op === "!=" ? { t: [q], f: nul } : { t: nul, f: [q] };
+          const nul = n === null ? KeySet.EMPTY : KeySet.of([n]);
+          const qs = KeySet.of([q]);
+          out = e.op === "!=" ? { t: qs, f: nul } : { t: nul, f: qs };
         }
         // f05 5.2: a test of a field against a string literal.
         else if (e.y.kind === "String") out = this.fieldTest(e.x, new Set([e.y.value]), e.op === "!=");
@@ -525,10 +640,11 @@ class Checker {
         for (let i = spine.length - 1; i >= 0; i--) {
           const n = spine[i];
           const d = this.facts(n.y);
+          // A union adds the keys of the right to those of the left: the left's set is shared, not copied.
           acc =
             n.op === "&&"
-              ? { t: union(acc.t, d.t), f: intersect(acc.f, d.f) }
-              : { t: this.orFacts(acc.t, d.t), f: union(acc.f, d.f) };
+              ? { t: acc.t.add(d.t), f: acc.f.intersect(d.f) }
+              : { t: this.orFacts(acc.t, d.t), f: acc.f.add(d.f) };
           this.factsMemo.set(n, acc);
         }
         out = acc;
@@ -569,39 +685,47 @@ class Checker {
   private readonly narrowedByField = new WeakSet<object>();
 
   /** T and F of `q == L`, `q in [...]` (f05 5.2); `negated` swaps them. */
-  private fieldTest(q: A.Expr, strs: ReadonlySet<string>, negated: boolean): { t: string[]; f: string[] } {
+  private fieldTest(q: A.Expr, strs: ReadonlySet<string>, negated: boolean): TF {
     const fp = this.fieldPath(q);
-    if (fp === null) return { t: [], f: [] };
+    if (fp === null) return NO_TF;
     const pt = this.types.get(fp.pNode);
-    if (pt === undefined || !this.fieldFactsHold(pt, fp.p)) return { t: [], f: [] };
+    if (pt === undefined || !this.fieldFactsHold(pt, fp.p)) return NO_TF;
     this.volatile++;
     const m = pt as Alts;
     // f17 12.5 item 10: a rule of facts never ends the check. A computation of the test past the bound of pairs
     // (hit, all, the type of the variants) gives the test no fact.
-    return pastBound(() => {
+    return pastBound<TF>(() => {
       const hit = hitVariants(m, fp.key, strs);
       const all = allVariants(m, fp.key, strs);
-      const yes: string[] = hit.length > 0 ? [this.typeFact("=", fp.p, variantsType(hit), true), fp.p] : [];
-      const no: string[] = all.length > 0 ? [this.typeFact("!", fp.p, variantsType(all), true)] : [];
+      const yes = hit.length > 0 ? KeySet.of([this.typeFact("=", fp.p, variantsType(hit), true), fp.p]) : KeySet.EMPTY;
+      const no = all.length > 0 ? KeySet.of([this.typeFact("!", fp.p, variantsType(all), true)]) : KeySet.EMPTY;
       return negated ? { t: no, f: yes } : { t: yes, f: no };
-    }, () => ({ t: [], f: [] }));
+    }, () => NO_TF);
   }
 
   // ---- the facts of `is` (package F4, f04 6.4) ------------------------------
 
   private readonly factTypes = new Map<string, { kind: "=" | "!"; path: string; type: Type; field: boolean }>();
+  /** The printed text of a fact's type, as a number: two facts about one type by structure are one key. */
+  private readonly printKeys = new PrintKeys();
+  /** Bumped when a fact becomes a fact of a test of a field: what applyTypeFacts kept is then stale. */
+  private factEpoch = 0;
 
   private typeFact(kind: "=" | "!", path: string, type: Type, field = false): string {
-    const key = `${TYPE_FACT}${kind}${path}${TYPE_SEP}${printType(type)}`;
+    const key = `${TYPE_FACT}${kind}${path}${TYPE_SEP}${this.printKeys.of(type)}`;
     const known = this.factTypes.get(key);
     if (known === undefined) this.factTypes.set(key, { kind, path, type, field });
-    else if (field) known.field = true;
+    else if (field && !known.field) {
+      known.field = true;
+      this.factEpoch++;
+      this.stepMemo = new WeakMap();
+    }
     return key;
   }
 
   /** T(d || e): ∩, except that one conforms fact about p on each side joins (f04 6.4 item 4). */
-  private orFacts(a: string[], b: string[]): string[] {
-    const conforms = (xs: string[]) => {
+  private orFacts(a: KeySet, b: KeySet): KeySet {
+    const conforms = (xs: KeySet) => {
       const by = new Map<string, string[]>();
       for (const x of xs) {
         const tf = this.factTypes.get(x);
@@ -613,7 +737,6 @@ class Checker {
     };
     const ca = conforms(a);
     const cb = conforms(b);
-    const bs = new Set(b);
     const out: string[] = [];
     for (const x of a) {
       const tf = this.factTypes.get(x);
@@ -629,29 +752,79 @@ class Checker {
         }
         continue;
       }
-      if (bs.has(x)) out.push(x);
+      if (b.has(x)) out.push(x);
     }
-    return [...new Set(out)];
+    return KeySet.of(out);
   }
 
-  /** The facts of `is` about one path, applied in order (f04 6.4). */
+  /**
+   * The facts of `is` about one path, applied in order (f04 6.4). The facts
+   * of a path are found by the index of each layer, and what each layer's
+   * facts make of a type is kept: a read under facts that grew by one fact
+   * since the last read applies that fact, not every fact again.
+   */
   private applyTypeFacts(t: Type, path: string, f: Facts): Type {
     if (this.factTypes.size === 0) return t;
-    for (const k of f) {
-      if (!k.startsWith(TYPE_FACT)) continue;
-      const tf = this.factTypes.get(k);
-      if (tf === undefined || tf.path !== path) continue;
-      const before = t;
-      // f17 12.5 item 10: past the bound of pairs, p does not surely fit T and has the type T; in without, a test
-      // that passes it does not hold, and the alternative or variant stays.
-      if (tf.kind === "=") t = pastBound(() => surelyFits(t, tf.type), () => false) ? t : tf.type;
-      else t = without(t, tf.type, true);
-      if (tf.field) {
-        // A type a fact of a test of a field gave: such a fact is in force at p (f05 5.2 item 3).
-        if (t === before || this.narrowedByField.has(t) === false) t = { ...t };
-        this.narrowedByField.add(t);
+    for (const layer of f.layers) {
+      const ks = this.layerFacts(layer).get(path);
+      if (ks === undefined) continue;
+      if (layer.memoEpoch !== this.factEpoch) {
+        layer.memo = undefined;
+        layer.memoEpoch = this.factEpoch;
       }
+      let m = layer.memo?.get(path);
+      const hit = m?.get(t);
+      if (hit !== undefined) {
+        t = hit;
+        continue;
+      }
+      const t0 = t;
+      for (const k of ks) t = this.applyFact(t, k);
+      if (layer.memo === undefined) layer.memo = new Map();
+      if (m === undefined) layer.memo.set(path, (m = new WeakMap()));
+      m.set(t0, t);
     }
+    return t;
+  }
+
+  /** The facts of `is` among a layer's keys, by path, in order. */
+  private layerFacts(layer: Layer): Map<string, string[]> {
+    let by = layer.byPath;
+    if (by === undefined) {
+      by = new Map();
+      for (const k of layer.keys) {
+        if (!k.startsWith(TYPE_FACT)) continue;
+        const tf = this.factTypes.get(k);
+        if (tf === undefined) continue;
+        const xs = by.get(tf.path);
+        if (xs === undefined) by.set(tf.path, [k]);
+        else xs.push(k);
+      }
+      layer.byPath = by;
+    }
+    return by;
+  }
+
+  /** What one fact of `is` makes of a type, kept by the type and the fact. */
+  private stepMemo = new WeakMap<object, Map<string, Type>>();
+
+  private applyFact(t0: Type, k: string): Type {
+    let m = this.stepMemo.get(t0);
+    const hit = m?.get(k);
+    if (hit !== undefined) return hit;
+    const tf = this.factTypes.get(k)!;
+    let t = t0;
+    // f17 12.5 item 10: past the bound of pairs, p does not surely fit T and has the type T; in without, a test
+    // that passes it does not hold, and the alternative or variant stays.
+    if (tf.kind === "=") t = pastBound(() => surelyFits(t0, tf.type), () => false) ? t0 : tf.type;
+    else t = without(t0, tf.type, true);
+    if (tf.field) {
+      // A type a fact of a test of a field gave: such a fact is in force at p (f05 5.2 item 3).
+      if (t === t0 || this.narrowedByField.has(t) === false) t = { ...t };
+      this.narrowedByField.add(t);
+    }
+    if (m === undefined) this.stepMemo.set(t0, (m = new Map()));
+    m.set(k, t);
     return t;
   }
 
@@ -662,12 +835,12 @@ class Checker {
     if (t === undefined || t === null) return isForm ? BOOL : NEVER;
     if (isNever(s)) return isForm ? BOOL : t;
     if (surelyFits(s, t)) {
-      if (isForm && this.env.reject.has("constant-condition")) this.diag("always-truthy", e.span, "constant-condition", "test", { text: new TextAt(e.span), type: printType(s) });
+      if (isForm && this.env.reject.has("constant-condition")) this.diag("always-truthy", e.span, "constant-condition", "test", { text: new TextAt(e.span), type: printCut(s) });
       return isForm ? BOOL : t;
     }
     if (disjoint(s, t)) {
-      if (!isForm) this.say("never-conforms", e.span, "default", { found: printType(s), expected: printType(t) });
-      else if (this.env.reject.has("constant-condition")) this.diag("always-falsy", e.span, "constant-condition", "test", { text: new TextAt(e.span), type: printType(s) });
+      if (!isForm) this.say("never-conforms", e.span, "default", { found: printCut(s), expected: printCut(t) });
+      else if (this.env.reject.has("constant-condition")) this.diag("always-falsy", e.span, "constant-condition", "test", { text: new TextAt(e.span), type: printCut(s) });
       return isForm ? BOOL : t;
     }
     if (!isForm) {
@@ -949,7 +1122,7 @@ class Checker {
   }
 
   /** N(a): the null facts where the left operand a of `??` gave null (f14 4.4). */
-  private nullFacts(a: A.Expr): string[] {
+  private nullFacts(a: A.Expr): KeySet {
     const memo = this.nMemo.get(a);
     if (memo !== undefined) return memo;
     // The left spine of `??`, walked by a loop.
@@ -959,16 +1132,16 @@ class Checker {
       spine.push(x);
       x = x.x;
     }
-    let acc: string[] = this.nMemo.get(x) ?? (x.kind === "Binary" && x.op === "??" ? [] : this.nullFact(x) === null ? [] : [this.nullFact(x)!]);
+    let acc: KeySet = this.nMemo.get(x) ?? (x.kind === "Binary" && x.op === "??" ? KeySet.EMPTY : this.nullFact(x) === null ? KeySet.EMPTY : KeySet.of([this.nullFact(x)!]));
     for (let i = spine.length - 1; i >= 0; i--) {
-      acc = union(acc, this.nullFacts(spine[i].y));
+      acc = acc.add(this.nullFacts(spine[i].y));
       this.nMemo.set(spine[i], acc);
     }
     if (spine.length === 0) this.nMemo.set(a, acc);
     return acc;
   }
 
-  private readonly nMemo = new Map<A.Expr, string[]>();
+  private readonly nMemo = new Map<A.Expr, KeySet>();
 
   /** A rendered expression (05 7.3): opaque is `kind`, any is a `dynamic` site. */
   private rendered(e: A.Expr, t: Type, owners: Span[]): void {
@@ -1024,10 +1197,10 @@ class Checker {
     let r: Rec = { fields: new Map(), rest: NEVER };
     // The fields of *r* are a map made here, which no other type holds: an entry is written into
     // it. Without this each entry copies the fields before it, and the work is the square of the count.
-    let own: Map<string, Field> | null = r.fields as Map<string, Field>;
+    // Merge gives a map of its own, which takes the place of `own`.
+    let own: Map<string, Field> = r.fields as Map<string, Field>;
     for (const en of e.entries) {
       if (en.kind === "Spread") {
-        own = null;
         let t = this.synth(en.value, f);
         if (hasNull(t)) {
           this.maybeNull(en.value.span, t);
@@ -1035,11 +1208,19 @@ class Checker {
         }
         const u = unfold(t);
         if (isAny(u)) {
-          if (!this.site("dynamic", en.value.span, en.span)) r = merge(r, ANY);
+          if (!this.site("dynamic", en.value.span, en.span)) {
+            r = merge(r, ANY);
+            own = r.fields as Map<string, Field>;
+          }
         } else if (isNever(u)) {
           // nothing
-        } else if (kindCount(u) === 1 && u.map) r = merge(r, u.map);
-        else this.kind(en.value.span, "spread-map", { type: t });
+        } else if (kindCount(u) === 1 && u.map) {
+          if (isNever(u.map.rest)) r = { fields: own, rest: mergeInto(own, r.rest, u.map) };
+          else {
+            r = merge(r, u.map);
+            own = r.fields as Map<string, Field>;
+          }
+        } else this.kind(en.value.span, "spread-map", { type: t });
         continue;
       }
       if (en.key.kind === "expr") {
@@ -1053,15 +1234,11 @@ class Checker {
         if (fit === 0) this.kind(en.key.expr.span, "key", { type: k });
         else if (fit === 2) this.site("dynamic", en.key.expr.span, en.span);
         r = merge(r, { fields: new Map(), rest: v });
-        own = null;
+        own = r.fields as Map<string, Field>;
         continue;
       }
       const key = en.key.kind === "word" ? en.key.text : en.key.value;
       const v = this.synth(en.value, f);
-      if (own === null) {
-        own = new Map(r.fields);
-        r = { fields: own, rest: r.rest };
-      }
       own.set(key, { type: v, optional: false });
     }
     return this.sizeLimit(this.depthLimit({ map: r }, e.span), e.span);
@@ -1128,7 +1305,7 @@ class Checker {
       case "==":
       case "!=": {
         const b = this.synth(n.y, f);
-        if (!overlap(a, b) && !isNever(a) && !isNever(b) && !isExactlyNull(a) && !isExactlyNull(b)) this.say("never-equal", n.span, "equality", { left: printType(a), right: printType(b) });
+        if (!overlap(a, b) && !isNever(a) && !isNever(b) && !isExactlyNull(a) && !isExactlyNull(b)) this.say("never-equal", n.span, "equality", { left: printCut(a), right: printCut(b) });
         return BOOL;
       }
       case "in":
@@ -1233,7 +1410,7 @@ class Checker {
     }
     if (isNever(ub)) return BOOL;
     if (kindCount(ub) === 1 && ub.list) {
-      if (!overlap(a, ub.list) && !isNever(a) && !isNever(ub.list) && !isExactlyNull(a) && !isExactlyNull(ub.list)) this.say("never-equal", n.span, "in", { left: printType(a), right: printType(b) });
+      if (!overlap(a, ub.list) && !isNever(a) && !isNever(ub.list) && !isExactlyNull(a) && !isExactlyNull(ub.list)) this.say("never-equal", n.span, "in", { left: printCut(a), right: printCut(b) });
       return BOOL;
     }
     if (kindCount(ub) === 1 && (ub.str || ub.map)) {
@@ -1327,7 +1504,7 @@ class Checker {
         if (l.kind === "Null") freshNull = true;
         if (l.kind === "String") strs.add(l.value);
         // 11.2, never-equal: the conditions of `==` (8.2).
-        if (l.kind !== "Null" && !isNever(s) && !isExactlyNull(s) && !overlap(this.litType(l), s)) this.say("never-equal", l.span, "match", { type: printType(s), text: new TextAt(l.span) });
+        if (l.kind !== "Null" && !isNever(s) && !isExactlyNull(s) && !overlap(this.litType(l), s)) this.say("never-equal", l.span, "match", { type: printCut(s), text: new TextAt(l.span) });
       }
       if (plain) {
         for (const v of own) covered.add(v);
@@ -1371,7 +1548,7 @@ class Checker {
     }
     if (!hasDefault && !isNever(s)) {
       const values = finiteValues(s);
-      if (values === null || values.some((v) => !covered.has(v))) this.say("non-exhaustive", e.span, "default", { type: printType(s) });
+      if (values === null || values.some((v) => !covered.has(v))) this.say("non-exhaustive", e.span, "default", { type: printCut(s) });
     }
     if (acc.size() > SIZE_LIMIT) return this.sizeFail(e.span);
     return acc.type();
@@ -1630,7 +1807,7 @@ class Checker {
         if (optional) return withNull(v);
         // As for a field read, a rest that is a reference to `any` is `any` (f17 12.5).
         if (isAny(unfold(r.rest))) this.site("dynamic", recvSpan, s.span);
-        else this.say("maybe-absent", s.index.span, "index", { type: printType(whole) });
+        else this.say("maybe-absent", s.index.span, "index", { type: printCut(whole) });
         return v;
       }
       if (cur.list) {
@@ -1677,14 +1854,14 @@ class Checker {
       if (present) return t;
       if (optional) return withNull(t);
       // Package F19: a field of a map pattern with no default names its fix (f19 2).
-      this.say("maybe-absent", keySpan, pattern ? "pattern" : "field", { key, type: printType(whole) });
+      this.say("maybe-absent", keySpan, pattern ? "pattern" : "field", { key, type: printCut(whole) });
       return t;
     }
     if (isAny(rest)) {
       if (optional || present) return ANY;
       return this.site("dynamic", recvSpan, ...owners) ? NEVER : ANY;
     }
-    this.say("no-field", keySpan, "default", { key, type: printType(whole) });
+    this.say("no-field", keySpan, "default", { key, type: printCut(whole) });
     return NEVER;
   }
 
@@ -1777,8 +1954,8 @@ class Checker {
       // Package F19: a fix from the tables, for a receiver of one kind of four (f19 3.4 rows 1 and 4).
       const k = hintKind(u);
       const fix = k === null ? null : methodHint(this.offered(), k, s.name);
-      if (fix === null) this.say("no-method", s.nameSpan, "default", { type: printType(cur), name: s.name });
-      else this.say("no-method", s.nameSpan, "hint", { type: printType(cur), name: s.name, fix });
+      if (fix === null) this.say("no-method", s.nameSpan, "default", { type: printCut(cur), name: s.name });
+      else this.say("no-method", s.nameSpan, "hint", { type: printCut(cur), name: s.name, fix });
       this.plainArgs(s.args, f);
       return NEVER;
     }
@@ -1911,14 +2088,14 @@ class Checker {
       // The body always fits R, every Var by its solution (13.5); a fit that uses any holds, with a
       // dynamic site, for a function parameter too (f17 13.3).
       const want = inst(r);
-      if (fits(b.type, want) === 0) this.say("arg-mismatch", bodySpan, "body", { name: callName, found: printType(b.type), expected: printType(want) });
+      if (fits(b.type, want) === 0) this.say("arg-mismatch", bodySpan, "body", { name: callName, found: printCut(b.type), expected: printCut(want) });
       else this.fitSimple(b.type, want, bodySpan, "arg-mismatch");
     }
     // 4. Bounds.
     for (const bd of sig.sig.bounds) {
       const t = sol.get(bd.name) ?? NEVER;
       const fit: Fit = bd.bound === "number" ? fits(t, FLOAT) : maxFit(fits(t, FLOAT), fits(t, STRING));
-      if (fit === 0) this.say("arg-mismatch", span, bd.bound === "number" ? "number" : "ordered", { name: callName, found: printType(t) });
+      if (fit === 0) this.say("arg-mismatch", span, bd.bound === "number" ? "number" : "ordered", { name: callName, found: printCut(t) });
       else if (fit === 2) this.site("dynamic", span, span);
     }
     // 5. Fit, through the form.
@@ -1940,7 +2117,7 @@ class Checker {
       const elem = !isAny(ur) ? ur.list : undefined;
       const a = argTypes[0];
       if (elem !== undefined && !overlap(a, elem) && !isNever(a) && !isNever(elem) && !isExactlyNull(a) && !isExactlyNull(elem)) {
-        this.say("never-equal", span, "in", { left: printType(a), right: printType(recvType) });
+        this.say("never-equal", span, "in", { left: printCut(a), right: printCut(recvType) });
       }
     }
     // 6. Result.
@@ -1969,9 +2146,14 @@ class Checker {
     if (slot === undefined) return elem;
     const root = `s${slot}`;
     const t = this.facts(la.lambda.body).t;
-    const out = t.some((k) => k === root || k.startsWith(root + SEP)) ? nonnull(elem) : elem;
+    let has = false;
+    for (const k of t) if (k === root || k.startsWith(root + SEP)) {
+      has = true;
+      break;
+    }
+    const out = has ? nonnull(elem) : elem;
     // f04 6.5: the facts of `is` about the parameter.
-    return this.applyTypeFacts(out, root, new Set(t));
+    return this.applyTypeFacts(out, root, t);
   }
 
   /** bind(P, A) of 13.4. */
@@ -2015,7 +2197,7 @@ class Checker {
   /** A place of failure (f08 3.5 item 1): `maybe-null`, or the mismatch with the type there and the type expected. */
   private fitFail(code: string, span: Span, place: Type, want: Type): void {
     if (code === "maybe-null") this.maybeNull(span, place);
-    else this.say(code, span, code === "result-mismatch" ? "result" : "argument", { expected: printType(want), found: printType(place) });
+    else this.say(code, span, code === "result-mismatch" ? "result" : "argument", { expected: printCut(want), found: printCut(place) });
   }
 
   /** e must fit T, not through its form: code at e. */
@@ -2174,7 +2356,7 @@ class Checker {
         if ("written" in it) {
           const en = it.written;
           if (fl === undefined && isNever(r.rest)) {
-            this.say(code(NEVER, NEVER) === "result-mismatch" ? "result-mismatch" : "arg-mismatch", (en.key as { span: Span }).span, "extra", { expected: printType(extraShown()), key: it.key });
+            this.say(code(NEVER, NEVER) === "result-mismatch" ? "result-mismatch" : "arg-mismatch", (en.key as { span: Span }).span, "extra", { expected: printCut(extraShown()), key: it.key });
             continue;
           }
           this.fitForm(en.value, rt, code, en.shorthand ? (en.key as { span: Span }).span : undefined, owners);
@@ -2185,7 +2367,7 @@ class Checker {
         if (fit === 0 || (fit === 2 && this.strict)) {
           reported.add(it.spread);
           if (k !== null && fl === undefined && isNever(r.rest)) {
-            this.say(code(NEVER, NEVER) === "result-mismatch" ? "result-mismatch" : "arg-mismatch", it.spread.value.span, "extra", { expected: printType(extraShown()), key: k });
+            this.say(code(NEVER, NEVER) === "result-mismatch" ? "result-mismatch" : "arg-mismatch", it.spread.value.span, "extra", { expected: printCut(extraShown()), key: k });
           } else {
             this.fitFail(code(g.type, rt), it.spread.value.span, g.type, rt);
           }
@@ -2238,7 +2420,7 @@ class Checker {
   private passed(p: A.Param, q: Type): void {
     if (p.type === null) return;
     const t = this.res.annTypes.get(p.type) ?? null;
-    if (t !== null && fits(q, t) !== 1) this.say("arg-mismatch", p.type.span, "argument", { expected: printType(t), found: printType(q) });
+    if (t !== null && fits(q, t) !== 1) this.say("arg-mismatch", p.type.span, "argument", { expected: printCut(t), found: printCut(q) });
   }
 
   /**
@@ -2252,7 +2434,7 @@ class Checker {
       // f16 3.3 item 2: a type with a static diagnostic is fitted by nothing.
       if (t === null) return;
       const q = qs[j] ?? NEVER;
-      if (fits(q, t) !== 1) this.say("arg-mismatch", g.spans[j], "argument", { expected: printType(t), found: printType(q) });
+      if (fits(q, t) !== 1) this.say("arg-mismatch", g.spans[j], "argument", { expected: printCut(t), found: printCut(q) });
     });
     return { type: g.result === "unknown" ? ANY : (g.result ?? NEVER) };
   }
@@ -2273,12 +2455,12 @@ class Checker {
       g.params.forEach((gt, j) => {
         if (gt === null) return;
         const pt = p.params[j] ?? NEVER;
-        if (fits(pt, gt) !== 1) this.say("arg-mismatch", g.spans[j], "argument", { expected: printType(gt), found: printType(pt) });
+        if (fits(pt, gt) !== 1) this.say("arg-mismatch", g.spans[j], "argument", { expected: printCut(gt), found: printCut(pt) });
       });
       if (want === "unknown" || want === null) return;
       // A result `unknown` is `any` there, which surely fits only `any`.
       const gr = g.result === "unknown" ? ANY : g.result;
-      if (gr !== null && fits(gr, want) !== 1) this.say("arg-mismatch", la.span, "body", { name: callName, found: printType(gr), expected: printType(want) });
+      if (gr !== null && fits(gr, want) !== 1) this.say("arg-mismatch", la.span, "body", { name: callName, found: printCut(gr), expected: printCut(want) });
       return;
     }
     // Each parameter is bound to the listed type at its position, `never` for one with a static diagnostic.
@@ -2290,7 +2472,7 @@ class Checker {
       this.tested(b.type, body);
       return;
     }
-    if (want !== null && fits(b.type, want) !== 1) this.say("arg-mismatch", body, "body", { name: callName, found: printType(b.type), expected: printType(want) });
+    if (want !== null && fits(b.type, want) !== 1) this.say("arg-mismatch", body, "body", { name: callName, found: printCut(b.type), expected: printCut(want) });
   }
 
   /**
@@ -2462,13 +2644,18 @@ function isExactlyNull(t: Type): boolean {
   return !isAny(t) && t.null === true && kindCount(t) === 1;
 }
 
-function union(a: string[], b: string[]): string[] {
-  return [...new Set([...a, ...b])];
-}
-
-function intersect(a: string[], b: string[]): string[] {
-  const s = new Set(b);
-  return a.filter((x) => s.has(x));
+/** Fact keys made ready for a set of facts: a path with each of its prefixes, in order; any other key as it is. */
+function expandFacts(keys: Iterable<string>): string[] {
+  const out: string[] = [];
+  for (const k of keys) {
+    if (k.startsWith(TYPE_FACT) || k.startsWith(NULL_FACT)) {
+      out.push(k);
+      continue;
+    }
+    for (let i = k.indexOf(SEP); i >= 0; i = k.indexOf(SEP, i + 1)) out.push(k.slice(0, i));
+    out.push(k);
+  }
+  return out;
 }
 
 /** The type variables of type text. */
@@ -2493,7 +2680,9 @@ export function varsOf(n: TypeNode): string[] {
 function checkMessage(d: DiagRec, source: Source | undefined): string {
   if (d.template === undefined) return d.code.replace(/-/g, " ");
   const params: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(d.params ?? {})) params[k] = v instanceof TextAt ? (source === undefined ? "" : source.slice(v.span.start, v.span.end)) : v;
+  // A text is cut to 64 code points after it is made visible (f08 3.2), and each code point is at least one
+  // when it is: its first 65 are all a message can show.
+  for (const [k, v] of Object.entries(d.params ?? {})) params[k] = v instanceof TextAt ? (source === undefined ? "" : source.slice(v.span.start, Math.min(v.span.end, v.span.start + PARAM_LIMIT + 1))) : v;
   return catalogMessage(d.code, d.template, params);
 }
 
