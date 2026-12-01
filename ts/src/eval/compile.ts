@@ -43,7 +43,7 @@
 
 import type * as A from "../syntax/ast.ts";
 import type { Span } from "../syntax/source.ts";
-import { ABSENT, RMap, mapGet, mapKeys, size, truthy, cpAt, cpLength, lcpWeight, div64 } from "../value/value.ts";
+import { ABSENT, LONG, RMap, mapGet, mapKeys, size, cpAt, cpLength, lcpWeight, div64 } from "../value/value.ts";
 import { isWhole } from "../value/number.ts";
 import { conformWalk } from "./conform.ts";
 import { RunFailure, caught, messageOf } from "./failure.ts";
@@ -483,14 +483,14 @@ function quickGet(v: object, q: number, key: string): unknown {
   return g === undefined ? ABSENT : g;
 }
 
-/** Read a value out of host data or a container (as Run.read). */
-function readQ(r: Run, g: unknown, span: Span): unknown {
-  return typeof g === "object" ? g : r.read(g, span);
+/** Read `g`, the value under key `k` of the map `v` (as Run.readAt). */
+function readQ(r: Run, v: object, k: string, g: unknown, span: Span): unknown {
+  return typeof g === "object" ? g : r.readAt(v, k, g, span);
 }
 
-/** The language's truthiness (as truthy). */
+/** The language's truthiness (as Run.truthy). */
 function truthyQ(r: Run, v: unknown): boolean {
-  return typeof v === "boolean" ? v : truthy(v, r.cls);
+  return typeof v === "boolean" ? v : r.truthy(v);
 }
 
 /** The kind of a value (as Run.kind). */
@@ -929,7 +929,7 @@ class Compiler {
         const f = fields[i];
         r.charge(1 + f.keySize);
         const g = q === 0 ? mapGet(v as object, f.key) : quickGet(v as object, q, f.key);
-        let val: unknown = g === ABSENT ? ABSENT : r.read(g, f.span);
+        let val: unknown = g === ABSENT ? ABSENT : r.readAt(v as object, f.key, g, f.span);
         if (val === ABSENT || val === null) {
           if (f.dflt !== null) val = f.dflt(r);
           else if (val === ABSENT) throw new RunFailure("missing-field", f.span, "pattern", { name: f.key, key: f.key });
@@ -942,7 +942,7 @@ class Compiler {
         r.alloc(1 + 2 * keys.length);
         const m = new RMap();
         for (const key of keys) m.set(key, mapGet(v as object, key));
-        if (restSlot !== undefined) store(r, restSlot, m);
+        if (restSlot !== undefined) store(r, restSlot, r.built(m, r.copiedValues(v as object, keys)));
       }
     };
   }
@@ -965,7 +965,7 @@ class Compiler {
       for (let i = 0; i < elems.length; i++) {
         const e = elems[i];
         r.charge(1);
-        let val: unknown = i < xs.length ? r.read(xs[i], e.span) : ABSENT;
+        let val: unknown = i < xs.length ? r.readAt(xs, i, xs[i], e.span) : ABSENT;
         if (val === ABSENT || val === null) {
           if (e.dflt !== null) val = e.dflt(r);
           else if (val === ABSENT) throw new RunFailure("index-range", e.span, "pattern", { index: i, length: xs.length });
@@ -977,7 +977,7 @@ class Compiler {
         r.charge(m);
         r.alloc(1 + m);
         const out = xs.slice(elems.length);
-        if (restSlot !== undefined) store(r, restSlot, out);
+        if (restSlot !== undefined) store(r, restSlot, r.built(out, r.copied(xs, elems.length)));
       }
     };
   }
@@ -1054,7 +1054,8 @@ class Compiler {
       return { optional: p.optional, starSpan: p.starSpan, reads, next };
     };
     const first = level(e);
-    const visit = (r: Run, recv: unknown, lv: Level, out: unknown[], isFirst: boolean): boolean => {
+    // `st.what`: what the elements of `out` are, as Run.built takes it.
+    const visit = (r: Run, recv: unknown, lv: Level, out: unknown[], isFirst: boolean, st: { what: number }): boolean => {
       const k = r.kind(recv);
       if (k === "null") {
         if (!lv.optional) throw new RunFailure("null-operand", lv.starSpan, "star", {});
@@ -1068,7 +1069,7 @@ class Compiler {
       outer: for (let i = 0; i < xs.length; i++) {
         r.charge(1);
         // An element is read when a step is applied to it, and copied when none is (f07 3.6).
-        let v = stepped ? r.read(xs[i], lv.starSpan) : xs[i];
+        let v = stepped ? r.readAt(xs, i, xs[i], lv.starSpan) : xs[i];
         for (const read of lv.reads) {
           v = read(r, v);
           if (v === SHORT) {
@@ -1076,16 +1077,23 @@ class Compiler {
             continue outer;
           }
         }
-        if (lv.next !== null) visit(r, v, lv.next, out, false);
-        else out.push(v);
+        if (lv.next !== null) visit(r, v, lv.next, out, false, st);
+        else {
+          out.push(v);
+          // A value a step gave is one the run holds.
+          if (stepped && typeof v === "string" && v.length >= LONG && st.what === 0) st.what = 1;
+        }
       }
+      // Elements that no step was applied to are copies out of xs.
+      if (!stepped) st.what = Math.max(st.what, r.copied(xs));
       return true;
     };
     return (r, recv) => {
       const out: unknown[] = [];
-      if (!visit(r, recv, first, out, true)) return SHORT;
+      const st = { what: 0 };
+      if (!visit(r, recv, first, out, true, st)) return SHORT;
       r.alloc(1 + out.length);
-      return out;
+      return r.built(out, st.what);
     };
   }
 
@@ -1235,9 +1243,13 @@ class Compiler {
     if (!items.some((it) => it.spread)) {
       return (r) => {
         const out: unknown[] = new Array(items.length);
-        for (let i = 0; i < items.length; i++) out[i] = items[i].code(r);
+        let long = false;
+        for (let i = 0; i < items.length; i++) {
+          const v = (out[i] = items[i].code(r));
+          if (typeof v === "string" && v.length >= LONG) long = true;
+        }
         r.alloc(1 + out.length);
-        return out;
+        return long ? r.built(out, 1) : out;
       };
     }
     // With a spread, the list's length is found before the list is built (02 6.2 item 3).
@@ -1260,11 +1272,18 @@ class Compiler {
       r.alloc(1 + n);
       const out: unknown[] = new Array(n);
       let j = 0;
+      let what = 0;
       for (let i = 0; i < items.length; i++) {
-        if (!items[i].spread) out[j++] = vals[i];
-        else for (const x of vals[i] as unknown[]) out[j++] = x;
+        const v = vals[i];
+        if (!items[i].spread) {
+          out[j++] = v;
+          if (typeof v === "string" && v.length >= LONG && what === 0) what = 1;
+        } else {
+          for (const x of v as unknown[]) out[j++] = x;
+          what = Math.max(what, r.copied(v as unknown[]));
+        }
       }
-      return out;
+      return r.built(out, what);
     };
   }
 
@@ -1325,12 +1344,18 @@ class Compiler {
         charged = true;
       }
       const m = new RMap();
+      let what = 0;
       for (const w of ws) {
-        if ("m" in w) for (const key of w.keys) m.set(key, mapGet(w.m, key));
-        else m.set(w.key, w.v);
+        if ("m" in w) {
+          for (const key of w.keys) m.set(key, mapGet(w.m, key));
+          what = Math.max(what, r.copiedValues(w.m, w.keys));
+        } else {
+          m.set(w.key, w.v);
+          if (typeof w.v === "string" && w.v.length >= LONG && what === 0) what = 1;
+        }
       }
       if (!charged) r.alloc(1 + 2 * m.size);
-      return m;
+      return r.built(m, what);
     };
   }
 
@@ -1354,7 +1379,7 @@ class Compiler {
     }
     return (r) => {
       for (let i = 0; i < tests.length; i++) {
-        if (truthy(tests[i](r), r.cls)) return thens[i](r);
+        if (truthyQ(r, tests[i](r))) return thens[i](r);
       }
       return otherwise(r);
     };
@@ -1385,7 +1410,7 @@ class Compiler {
           } else hit = l === null ? sk === "null" : l === s;
         }
         // Package F17 (f17 3): the guard runs once its arm matched; a falsy guard tries the next arm.
-        if (hit && (a.guard === null || truthy(a.guard(r), r.cls))) return a.result(r);
+        if (hit && (a.guard === null || truthyQ(r, a.guard(r)))) return a.result(r);
       }
       throw new RunFailure("no-match", span, "default", { found: s });
     };
@@ -1596,7 +1621,7 @@ class Compiler {
         if (absentNull) return null;
         throw new RunFailure("missing-field", span, "field", { name });
       }
-      return r.read(g, span);
+      return r.readAt(v as object, name, g, span);
     };
   }
 
@@ -1620,7 +1645,7 @@ class Compiler {
           if (absentNull) return null;
           throw new RunFailure("missing-field", span, "field", { name });
         }
-        return readQ(r, g, span);
+        return readQ(r, v as object, name, g, span);
       };
     }
     return (r) => {
@@ -1633,7 +1658,7 @@ class Compiler {
         if (absentNull) return null;
         throw new RunFailure("missing-field", span, "field", { name });
       }
-      return readQ(r, g, span);
+      return readQ(r, v as object, name, g, span);
     };
   }
 
@@ -1654,7 +1679,7 @@ class Compiler {
           if (absentNull) return null;
           throw new RunFailure("missing-field", span, "field", { name });
         }
-        return readQ(r, g, span);
+        return readQ(r, v as object, name, g, span);
       };
     }
     if (s.kind === "Index") {
@@ -1679,7 +1704,7 @@ class Compiler {
             if (absentNull) return null;
             throw new RunFailure("missing-field", span, "key", { key: i });
           }
-          return r.read(g, span);
+          return r.readAt(v as object, i as string, g, span);
         }
         if (ki !== "number" || !isWhole(i as number)) throw new RunFailure("wrong-kind", span, "whole", { found: i });
         const n = i as number;
@@ -1690,7 +1715,7 @@ class Compiler {
             if (optional) return null;
             throw new RunFailure("index-range", span, "index", { index: n, length: xs.length, kind: "list" });
           }
-          return r.read(xs[n], span);
+          return r.readAt(xs, n, xs[n], span);
         }
         const str = v as string;
         r.charge(1 + size(str));

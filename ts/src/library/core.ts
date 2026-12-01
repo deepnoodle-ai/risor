@@ -9,11 +9,11 @@
 import { RunFailure } from "../eval/failure.ts";
 import { L, Rendering, indexIn, render, renderedText, sizeTogether, textIndex } from "../eval/ops.ts";
 import { isWhole, norm, parseDecimal } from "../value/number.ts";
-import { ABSENT, RMap, compareText, cpLength, mapGet, mapKeys, mapSize, size, sortKeys, truthy, div64 } from "../value/value.ts";
+import { ABSENT, LONG, RMap, compareText, cpLength, heldLong, mapGet, mapKeys, size, sortKeys, div64 } from "../value/value.ts";
 import { orderedFailure } from "./args.ts";
 import { implement } from "./registry.ts";
 import type { Callback, CallContext } from "./registry.ts";
-import { codePoints, cpOffsets, mapCase, occurrences, resolve, trimWhiteSpace } from "./text.ts";
+import { codePoints, cpOffsets, mapCase, resolve, searcher, trimWhiteSpace } from "./text.ts";
 
 
 // ---- shared ---------------------------------------------------------------
@@ -22,7 +22,7 @@ import { codePoints, cpOffsets, mapCase, occurrences, resolve, trimWhiteSpace } 
 function elements(c: CallContext): unknown[] {
   const xs = c.receiver as unknown[];
   const out = new Array<unknown>(xs.length);
-  for (let i = 0; i < xs.length; i++) out[i] = readElement(c, xs[i]);
+  for (let i = 0; i < xs.length; i++) out[i] = readElement(c, xs, i);
   return out;
 }
 
@@ -166,14 +166,15 @@ function stableSort(xs: unknown[]): unknown[] {
 // src/index.ts). What an entry does with the results after the loop is in
 // helpers.
 
-/** An element read as a host value (03 3.4.4). */
-function readElement(c: CallContext, x: unknown): unknown {
-  return typeof x === "object" ? x : c.run.read(x, c.span);
+/** The element at `i` of `xs`, read as a host value (03 3.4.4). */
+function readElement(c: CallContext, xs: unknown[], i: number): unknown {
+  const x = xs[i];
+  return typeof x === "object" ? x : c.run.readAt(xs, i, x, c.span);
 }
 
 /** Truthiness (01 6.5). */
 function isTrue(c: CallContext, v: unknown): boolean {
-  return typeof v === "boolean" ? v : truthy(v, c.run.cls);
+  return typeof v === "boolean" ? v : c.run.truthy(v);
 }
 
 /**
@@ -204,7 +205,7 @@ function keyedEntry(finish: (c: CallContext, keys: unknown[], xs: unknown[]) => 
     const xs: unknown[] = [];
     for (let i = 0; i < recv.length; i++) {
       c.run.charge(2);
-      const e = readElement(c, recv[i]);
+      const e = readElement(c, recv, i);
       xs.push(e);
       keys.push(f.call2(e, i));
     }
@@ -221,7 +222,7 @@ function stringKeyedEntry(finish: (c: CallContext, keys: string[], xs: unknown[]
     const xs: unknown[] = [];
     for (let i = 0; i < recv.length; i++) {
       c.run.charge(2);
-      const e = readElement(c, recv[i]);
+      const e = readElement(c, recv, i);
       const r = f.call2(e, i);
       if (typeof r !== "string") throw resultFail(c, r);
       keys.push(r);
@@ -246,7 +247,7 @@ implement(null, "len", (c) => {
     case "list":
       return (x as unknown[]).length;
     default:
-      return mapSize(x as object);
+      return c.run.mapSize(x as object);
   }
 });
 
@@ -286,7 +287,7 @@ implement(null, "float", (c) => {
   return readNumber(c, x);
 });
 
-implement(null, "bool", (c) => truthy(c.args[0], c.run.cls));
+implement(null, "bool", (c) => c.run.truthy(c.args[0]));
 
 implement(null, "type", (c) => c.run.kind(c.args[0]));
 
@@ -408,6 +409,7 @@ implement("string", "endsWith", (c) => {
 implement("string", "split", (c) => {
   const s = c.receiver as string;
   const sep = text(c, 0);
+  const find = searcher(sep);
   const sz = size(s);
   c.run.charge(sz);
   let p: number;
@@ -417,7 +419,7 @@ implement("string", "split", (c) => {
     p = 1;
     let i = 0;
     for (;;) {
-      const k = s.indexOf(sep, i);
+      const k = find(s, i);
       if (k < 0) break;
       p++;
       i = k + sep.length;
@@ -429,7 +431,7 @@ implement("string", "split", (c) => {
   const parts: string[] = [];
   let from = 0;
   for (;;) {
-    const k = s.indexOf(sep, from);
+    const k = find(s, from);
     if (k < 0) break;
     parts.push(s.slice(from, k));
     from = k + sep.length;
@@ -443,12 +445,13 @@ implement("string", "replaceAll", (c) => {
   const old = text(c, 0);
   const rep = text(c, 1);
   if (old === "") throw new RunFailure("invalid-argument", c.span, "empty-search", {});
+  const find = searcher(old);
   const szS = size(s);
   c.run.charge(szS);
   let count = 0;
   let idx = 0;
   for (;;) {
-    const k = s.indexOf(old, idx);
+    const k = find(s, idx);
     if (k < 0) break;
     count++;
     idx = k + old.length;
@@ -461,7 +464,7 @@ implement("string", "replaceAll", (c) => {
   const out: string[] = [];
   let from = 0;
   for (;;) {
-    const k = s.indexOf(old, from);
+    const k = find(s, from);
     if (k < 0) break;
     out.push(s.slice(from, k), rep);
     from = k + old.length;
@@ -570,11 +573,11 @@ implement("list", "filter", (c) => {
   const out: unknown[] = [];
   for (let i = 0; i < xs.length; i++) {
     c.run.charge(2);
-    const e = readElement(c, xs[i]);
+    const e = readElement(c, xs, i);
     if (isTrue(c, f.call2(e, i))) out.push(e);
   }
   c.run.alloc(1 + out.length);
-  return out;
+  return c.run.built(out, heldLong(out));
 });
 
 implement("list", "map", (c) => {
@@ -583,11 +586,11 @@ implement("list", "map", (c) => {
   const out: unknown[] = [];
   for (let i = 0; i < xs.length; i++) {
     c.run.charge(2);
-    const e = readElement(c, xs[i]);
+    const e = readElement(c, xs, i);
     out.push(f.call2(e, i));
   }
   c.run.alloc(1 + out.length);
-  return out;
+  return c.run.built(out, heldLong(out));
 });
 
 implement("list", "flatMap", (c) => {
@@ -596,7 +599,7 @@ implement("list", "flatMap", (c) => {
   const lists: unknown[][] = [];
   for (let i = 0; i < xs.length; i++) {
     c.run.charge(2);
-    const e = readElement(c, xs[i]);
+    const e = readElement(c, xs, i);
     const r = f.call2(e, i);
     if (c.run.kind(r) !== "list") throw resultFail(c, r);
     lists.push(r as unknown[]);
@@ -622,9 +625,12 @@ implement(null, "walk", (c) => {
   // The root is the argument, read where it was evaluated (5.2 item 5).
   let node = c.args[0];
   let depth = 0;
+  // The list the node is a child in, and its position there.
+  let parent: unknown[] = [];
+  let at = 0;
   for (;;) {
     r.charge(2);
-    if (depth > 0) node = readElement(c, node);
+    if (depth > 0) node = readElement(c, parent, at);
     out.push(node);
     r.depth += depth;
     const kids = f.call2(node, depth);
@@ -644,11 +650,13 @@ implement(null, "walk", (c) => {
       top--;
     }
     if (top < 0) break;
-    node = lists[top][next[top]++];
+    parent = lists[top];
+    at = next[top]++;
+    node = parent[at];
     depth = top + 1;
   }
   r.alloc(1 + out.length);
-  return out;
+  return r.built(out, heldLong(out));
 });
 
 /** flatMap's results, the lists, as one list: k steps and 1 + k units for k elements in all. */
@@ -658,8 +666,12 @@ function concatLists(c: CallContext, lists: unknown[][]): unknown[] {
   c.run.charge(k);
   c.run.alloc(1 + k);
   const out: unknown[] = [];
-  for (const l of lists) for (const x of l) out.push(x);
-  return out;
+  let what = 0;
+  for (const l of lists) {
+    for (const x of l) out.push(x);
+    what = Math.max(what, c.run.copied(l));
+  }
+  return c.run.built(out, what);
 }
 
 /**
@@ -672,7 +684,7 @@ function seekEntry(want: boolean, finish: (c: CallContext, i: number) => unknown
     const xs = c.receiver as unknown[];
     for (let i = 0; i < xs.length; i++) {
       c.run.charge(2);
-      const e = readElement(c, xs[i]);
+      const e = readElement(c, xs, i);
       if (isTrue(c, f.call2(e, i)) === want) return finish(c, i);
     }
     return finish(c, -1);
@@ -683,7 +695,7 @@ implement("list", "some", seekEntry(true, (_, i) => i >= 0));
 
 implement("list", "every", seekEntry(false, (_, i) => i < 0));
 
-implement("list", "find", seekEntry(true, (c, i) => (i < 0 ? null : readElement(c, (c.receiver as unknown[])[i]))));
+implement("list", "find", seekEntry(true, (c, i) => (i < 0 ? null : readElement(c, c.receiver as unknown[], i))));
 
 implement("list", "findIndex", seekEntry(true, (_, i) => (i < 0 ? null : i)));
 
@@ -698,7 +710,7 @@ implement("list", "count", (c) => {
   let n = 0;
   for (let i = 0; i < xs.length; i++) {
     c.run.charge(2);
-    const e = readElement(c, xs[i]);
+    const e = readElement(c, xs, i);
     if (isTrue(c, f.call2(e, i))) n++;
   }
   return n;
@@ -710,7 +722,7 @@ implement("list", "reduce", (c) => {
   const xs = c.receiver as unknown[];
   for (let i = 0; i < xs.length; i++) {
     c.run.charge(2);
-    const e = readElement(c, xs[i]);
+    const e = readElement(c, xs, i);
     acc = f.call3(acc, e, i);
   }
   return acc;
@@ -755,7 +767,8 @@ implement("list", "sort", (c) => {
   const n = xs.length;
   c.run.charge(n + L(n) * (n + stringsSize(xs)));
   c.run.alloc(1 + n);
-  return stableSort(xs);
+  const out = stableSort(xs);
+  return c.run.built(out, heldLong(out));
 });
 
 implement(
@@ -772,7 +785,7 @@ implement(
     const idx = sortedPositions(keys, c.args[1] === "desc");
     const out = new Array<unknown>(n);
     for (let i = 0; i < n; i++) out[i] = xs[idx[i]];
-    return out;
+    return c.run.built(out, heldLong(out));
   }),
 );
 
@@ -788,6 +801,7 @@ implement(
       if (g === undefined) groups.set(keys[i], [xs[i]]);
       else g.push(xs[i]);
     }
+    for (const g of groups.values()) c.run.built(g, heldLong(g));
     return new RMap(groups);
   }),
 );
@@ -800,7 +814,7 @@ implement("list", "toMap", (c) => {
     if (c.run.kind(v) !== "map") return elementFail(c, v);
     const k = mapGet(v as object, "key");
     if (k === ABSENT) return new RunFailure("missing-field", c.span, "field", { name: "key" });
-    const kr = c.run.read(k, c.span);
+    const kr = c.run.readAt(v as object, "key", k, c.span);
     if (typeof kr !== "string") return new RunFailure("wrong-kind", c.span, "key", { found: kr });
     const val = mapGet(v as object, "value");
     if (val === ABSENT) return new RunFailure("missing-field", c.span, "field", { name: "value" });
@@ -813,7 +827,10 @@ implement("list", "toMap", (c) => {
   c.run.alloc(1 + 2 * n);
   const m = new RMap();
   keys.forEach((k, i) => m.set(k, values[i]));
-  return m;
+  // Each value is a copy out of its entry.
+  let what = 0;
+  for (const x of xs) what = Math.max(what, c.run.copiedValue(x as object, "value"));
+  return c.run.built(m, what);
 });
 
 implement("list", "unique", (c) => {
@@ -829,7 +846,7 @@ implement("list", "unique", (c) => {
     }
   }
   c.run.alloc(1 + out.length);
-  return out;
+  return c.run.built(out, heldLong(out));
 });
 
 implement("list", "flat", (c) => {
@@ -840,25 +857,29 @@ implement("list", "flat", (c) => {
   c.run.charge(xs.length + k);
   c.run.alloc(1 + k);
   const out: unknown[] = [];
-  for (const x of xs) for (const y of x as unknown[]) out.push(y);
-  return out;
+  let what = 0;
+  for (const x of xs) {
+    for (const y of x as unknown[]) out.push(y);
+    what = Math.max(what, c.run.copied(x as unknown[]));
+  }
+  return c.run.built(out, what);
 });
 
 implement("list", "reverse", (c) => {
   const xs = c.receiver as unknown[];
   c.run.charge(xs.length);
   c.run.alloc(1 + xs.length);
-  return xs.slice().reverse();
+  return c.run.built(xs.slice().reverse(), c.run.copied(xs));
 });
 
 implement("list", "first", (c) => {
   const xs = c.receiver as unknown[];
-  return xs.length === 0 ? null : c.run.read(xs[0], c.span);
+  return xs.length === 0 ? null : c.run.readAt(xs, 0, xs[0], c.span);
 });
 
 implement("list", "last", (c) => {
   const xs = c.receiver as unknown[];
-  return xs.length === 0 ? null : c.run.read(xs[xs.length - 1], c.span);
+  return xs.length === 0 ? null : c.run.readAt(xs, xs.length - 1, xs[xs.length - 1], c.span);
 });
 
 implement("list", "slice", (c) => {
@@ -869,7 +890,7 @@ implement("list", "slice", (c) => {
   const k = Math.max(0, b - a);
   c.run.charge(k);
   c.run.alloc(1 + k);
-  return xs.slice(a, a + k);
+  return c.run.built(xs.slice(a, a + k), c.run.copied(xs, a, a + k));
 });
 
 implement("list", "join", (c) => {
@@ -903,13 +924,19 @@ implement("map", "keys", (c) => {
 implement("map", "values", (c) => {
   const keys = sortedKeys(c);
   c.run.alloc(1 + keys.length);
-  return keys.map((k) => mapGet(c.receiver as object, k));
+  const m = c.receiver as object;
+  return c.run.built(keys.map((k) => mapGet(m, k)), c.run.copiedValues(m, keys));
 });
 
 implement("map", "entries", (c) => {
   const keys = sortedKeys(c);
   c.run.alloc(1 + 6 * keys.length);
-  return keys.map((k) => new RMap([["key", k], ["value", mapGet(c.receiver as object, k)]]));
+  const m = c.receiver as object;
+  return keys.map((k) => {
+    // A key is a host key, checked here; sortedKeys charged for its weight.
+    const keyWhat = k.length < LONG ? 0 : k.isWellFormed() ? 1 : 2;
+    return c.run.built(new RMap([["key", k], ["value", mapGet(m, k)]]), Math.max(keyWhat, c.run.copiedValue(m, k)));
+  });
 });
 
 // ---- package F7: the methods of queries (f07 6) ----------------------------------
@@ -951,7 +978,7 @@ implement(
         out.push(xs[i]);
       }
     });
-    return out;
+    return c.run.built(out, heldLong(out));
   }),
 );
 
@@ -962,7 +989,7 @@ implement(
     c.run.alloc(1 + 2 * xs.length);
     const m = new RMap();
     keys.forEach((k, i) => m.set(k, xs[i]));
-    return m;
+    return c.run.built(m, heldLong(xs));
   }),
 );
 
@@ -993,7 +1020,7 @@ implement("map", "mapValues", (c) => {
 
 /** The value under a key of the receiver map, read as a host value (03 3.4.4). */
 function valueAt(c: CallContext, k: string): unknown {
-  return c.run.read(mapGet(c.receiver as object, k), c.span);
+  return c.run.readAt(c.receiver as object, k, mapGet(c.receiver as object, k), c.span);
 }
 
 /** mapValues: the receiver's keys in key order, and their charge. */
@@ -1009,5 +1036,5 @@ function mapOf(c: CallContext, keys: string[], out: unknown[]): RMap {
   c.run.alloc(1 + 2 * keys.length);
   const m = new RMap();
   keys.forEach((k, i) => m.set(k, out[i]));
-  return m;
+  return c.run.built(m, heldLong(out));
 }

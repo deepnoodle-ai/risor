@@ -1,8 +1,9 @@
 // Operators and walks, with their charges (01 6, 12; 02 3, 5.3 to 5.5).
 
+import { searcher } from "../library/text.ts";
 import type { Span } from "../syntax/source.ts";
 import { isWhole, norm, numberToText } from "../value/number.ts";
-import { ABSENT, compareText, jsonString, lcpWeight, mapGet, mapKeys, mapSize, size, sortKeys, truthy, div64 } from "../value/value.ts";
+import { ABSENT, compareText, jsonString, lcpWeight, mapGet, mapKeys, size, sortKeys, div64 } from "../value/value.ts";
 import { RunFailure } from "./failure.ts";
 import type { Run } from "./run.ts";
 
@@ -170,13 +171,13 @@ export function equal(r: Run, a: unknown, b: unknown, span: Span, level = 0): bo
       r.testDepth(r.depth + level + 1);
       for (let i = 0; i < x.length; i++) {
         r.charge(1);
-        if (!equal(r, r.read(x[i], span), r.read(y[i], span), span, level + 1)) return false;
+        if (!equal(r, r.readAt(x, i, x[i], span), r.readAt(y, i, y[i], span), span, level + 1)) return false;
       }
       return true;
     }
     case "map": {
-      const n = mapSize(a as object);
-      if (n !== mapSize(b as object)) {
+      const n = r.mapSize(a as object);
+      if (n !== r.mapSize(b as object)) {
         r.charge(1);
         return false;
       }
@@ -190,7 +191,7 @@ export function equal(r: Run, a: unknown, b: unknown, span: Span, level = 0): bo
           same = false;
           continue;
         }
-        if (!equal(r, r.read(mapGet(a as object, k), span), r.read(w, span), span, level + 1)) same = false;
+        if (!equal(r, r.readAt(a as object, k, mapGet(a as object, k), span), r.readAt(b as object, k, w, span), span, level + 1)) same = false;
       }
       return same;
     }
@@ -211,19 +212,7 @@ export function textContains(s: string, x: string): boolean {
 export function textIndex(s: string, x: string): number {
   if (x.length > s.length) return -1;
   if (x.length < 64) return s.indexOf(x);
-  // Knuth-Morris-Pratt over UTF-16 units: a match of well-formed text is a match of code points.
-  const fail = new Int32Array(x.length);
-  for (let i = 1, k = 0; i < x.length; i++) {
-    while (k > 0 && x.charCodeAt(i) !== x.charCodeAt(k)) k = fail[k - 1];
-    if (x.charCodeAt(i) === x.charCodeAt(k)) k++;
-    fail[i] = k;
-  }
-  for (let i = 0, k = 0; i < s.length; i++) {
-    while (k > 0 && s.charCodeAt(i) !== x.charCodeAt(k)) k = fail[k - 1];
-    if (s.charCodeAt(i) === x.charCodeAt(k)) k++;
-    if (k === x.length) return i - x.length + 1;
-  }
-  return -1;
+  return searcher(x)(s, 0);
 }
 
 /**
@@ -233,7 +222,7 @@ export function textIndex(s: string, x: string): number {
 export function indexIn(r: Run, x: unknown, ys: unknown[], span: Span): number {
   const kx = r.kind(x);
   for (let i = 0; i < ys.length; i++) {
-    const e = r.read(ys[i], span);
+    const e = r.readAt(ys, i, ys[i], span);
     const ke = r.kind(e);
     r.charge(1);
     if (kx !== ke) continue;
@@ -245,7 +234,7 @@ export function indexIn(r: Run, x: unknown, ys: unknown[], span: Span): number {
         if (equal(r, x, e, span)) return i;
       }
     } else if (kx === "map") {
-      if (mapSize(x as object) === mapSize(e as object)) {
+      if (r.mapSize(x as object) === r.mapSize(e as object)) {
         if (equal(r, x, e, span)) return i;
       }
     } else if (kx === "null" || x === e) {
@@ -396,7 +385,7 @@ function jsonForm(r: Run, v: unknown, span: Span, level: number, out: Rendering,
       out.add("[");
       for (let i = 0; i < xs.length; i++) {
         if (i > 0) out.add(",");
-        jsonForm(r, r.read(xs[i], span), span, level + 1, out, opaqueTemplate);
+        jsonForm(r, r.readAt(xs, i, xs[i], span), span, level + 1, out, opaqueTemplate);
       }
       out.add("]");
       return;
@@ -411,7 +400,7 @@ function jsonForm(r: Run, v: unknown, span: Span, level: number, out: Rendering,
         if (i > 0) out.add(",");
         out.quote(k);
         out.add(":");
-        jsonForm(r, r.read(mapGet(v as object, k), span), span, level + 1, out, opaqueTemplate);
+        jsonForm(r, r.readAt(v as object, k, mapGet(v as object, k), span), span, level + 1, out, opaqueTemplate);
       });
       out.add("}");
       return;
@@ -420,5 +409,5 @@ function jsonForm(r: Run, v: unknown, span: Span, level: number, out: Rendering,
 }
 
 export function isTruthy(r: Run, v: unknown): boolean {
-  return truthy(v, r.cls);
+  return r.truthy(v);
 }

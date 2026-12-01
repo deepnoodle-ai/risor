@@ -1,0 +1,123 @@
+[
+ {
+  "name": "a raw string ending in a backslash in an interpolation of a text block keeps the lines after it",
+  "format": "const f = {\nconst s = \"\"\"\n  a ${r\"\\\"} b\n  c\n  \"\"\";\ns\n};\nf",
+  "env": "{c: bool}",
+  "vars": {
+   "c": false
+  },
+  "expect": {
+   "formatted": "const f = {\n  const s = \"\"\"\n    a ${r\"\\\"} b\n    c\n    \"\"\";\n  s\n};\nf\n"
+  }
+ },
+ {
+  "name": "a raw string in single quotes ending in a backslash in an interpolation of a text block",
+  "format": "const s = \"\"\"\n    a ${r'\\'} b\n    c\n    \"\"\";\ns",
+  "env": "{c: bool}",
+  "vars": {
+   "c": false
+  },
+  "expect": {
+   "formatted": "const s = \"\"\"\n  a ${r'\\'} b\n  c\n  \"\"\";\ns\n"
+  }
+ },
+ {
+  "name": "a nested template with a brace in an interpolation of a text block",
+  "format": "const f = {\nconst s = \"\"\"\n  a ${`x${\"}\"}y`} b\n  c\n  \"\"\";\ns\n};\nf",
+  "env": "{c: bool}",
+  "vars": {
+   "c": false
+  },
+  "expect": {
+   "formatted": "const f = {\n  const s = \"\"\"\n    a ${`x${\"}\"}y`} b\n    c\n    \"\"\";\n  s\n};\nf\n"
+  }
+ },
+ {
+  "name": "a comment with a brace in an interpolation of a text block",
+  "format": "const f = {\nconst s = \"\"\"\n  a ${1 /* } */} b\n  c\n  \"\"\";\ns\n};\nf",
+  "env": "{c: bool}",
+  "vars": {
+   "c": false
+  },
+  "expect": {
+   "formatted": "const f = {\n  const s = \"\"\"\n    a ${1 /* } */} b\n    c\n    \"\"\";\n  s\n};\nf\n"
+  }
+ },
+ {
+  "name": "a match subject that starts with a map and calls a method after a star keeps its parentheses",
+  "format": "match ({a: [1]}.a[*].sum()) { 1 => 1, _ => 2 }",
+  "env": "{c: bool}",
+  "vars": {
+   "c": false
+  },
+  "expect": {
+   "formatted": "match ({a: [1]}.a[*].sum()) { 1 => 1, _ => 2 }\n"
+  }
+ },
+ {
+  "name": "a match subject that starts with a map and reads a field after a star keeps its parentheses",
+  "format": "match ({a: [{b: 1}]}.a[*].b) { _ => 2 }",
+  "env": "{c: bool}",
+  "vars": {
+   "c": false
+  },
+  "expect": {
+   "formatted": "match ({a: [{b: 1}]}.a[*].b) { _ => 2 }\n"
+  }
+ },
+ {
+  "name": "an else branch whose whole content is an if in parentheses is written else if",
+  "format": "if (c) { 1 } else { (if (c) { 2 } else { 3 }) }",
+  "env": "{c: bool}",
+  "vars": {
+   "c": false
+  },
+  "expect": {
+   "formatted": "if (c) { 1 } else if (c) { 2 } else { 3 }\n"
+  }
+ },
+ {
+  "name": "an else branch whose whole content is an if in two pairs of parentheses is written else if",
+  "format": "if (c) { 1 } else { ((if (c) { 2 } else { 3 })) }",
+  "env": "{c: bool}",
+  "vars": {
+   "c": false
+  },
+  "expect": {
+   "formatted": "if (c) { 1 } else if (c) { 2 } else { 3 }\n"
+  }
+ },
+ {
+  "name": "else branches in parentheses, one inside another, are written else if",
+  "format": "if (c) { 1 } else { (if (c) { 2 } else { (if (c) { 3 } else { 4 }) }) }",
+  "env": "{c: bool}",
+  "vars": {
+   "c": false
+  },
+  "expect": {
+   "formatted": "if (c) { 1 } else if (c) { 2 } else if (c) { 3 } else { 4 }\n"
+  }
+ },
+ {
+  "name": "a block in parentheses that is the whole content of a branch is one tree with the branch",
+  "format": "if (c) { ({ const x = 1; x }) } else { 2 }",
+  "env": "{c: bool}",
+  "vars": {
+   "c": false
+  },
+  "expect": {
+   "formatted": "if (c) {\n  const x = 1;\n  x\n} else {\n  2\n}\n"
+  }
+ },
+ {
+  "name": "a block in parentheses that is the whole content of a try is one tree with it",
+  "format": "try { ({ const x = 1; x }) } catch { 0 }",
+  "env": "{c: bool}",
+  "vars": {
+   "c": false
+  },
+  "expect": {
+   "formatted": "try {\n  const x = 1;\n  x\n} catch {\n  0\n}\n"
+  }
+ }
+]

@@ -410,3 +410,134 @@ describe("adversarial: editor tools on hostile text", () => {
     }
   });
 });
+
+// The second adversarial review (#750, #751, #753): one operation that charges
+// a constant must not do work in proportion to a string's weight or a host
+// map's keys. Each bound below is many times what the fixed code needs.
+describe("adversarial: one step of work for a long string or a large host map", () => {
+  function timed<T>(fn: () => T): [T, number] {
+    const t0 = performance.now();
+    const v = fn();
+    return [v, performance.now() - t0];
+  }
+
+  test("split and replaceAll find a long separator in linear time", () => {
+    const env = createEnv({ varRecord: "{ s: string, sep: string }" });
+    // Before: about 3.6 s for each (quadratic in the platform's search); after: a few ms.
+    const vars = { s: "a".repeat(200_000), sep: "aaaaaaaaaab" + "a".repeat(100_000) };
+    const [parts, ms1] = timed(() => env.compile(parse("len(s.split(sep))")).run(vars));
+    assert.equal(parts, 1);
+    assert.ok(ms1 < 1_000, `split took ${ms1} ms`);
+    const [same, ms2] = timed(() => env.compile(parse("s.replaceAll(sep, \"-\") == s")).run(vars));
+    assert.equal(same, true);
+    assert.ok(ms2 < 1_000, `replaceAll took ${ms2} ms`);
+
+    // The search of its own finds the same occurrences, left to right without overlap.
+    const split = env.compile(parse("s.split(sep)"));
+    const replace = env.compile(parse("s.replaceAll(sep, \"-\")"));
+    const long = "ab".repeat(40);
+    for (const s of [long.repeat(3), long + "x" + long, "a" + long + long.slice(1) + long, "ab".repeat(119), long + "€".repeat(70)]) {
+      assert.deepEqual(split.run({ s, sep: long }), s.split(long));
+      assert.equal(replace.run({ s, sep: long }), s.replaceAll(long, "-"));
+    }
+  });
+
+  test("a long string read out of a container is checked once in a run", () => {
+    const long = "€".repeat(4_000_000);
+    const env = createEnv({ varRecord: "{ s: string, a: any, hl: string[], hm: {a: string} }" });
+    const vars = { s: long, a: long, hl: [long], hm: { a: long } };
+    // Each read once checked the whole string: about 0.5 s for each program before, a few ms after.
+    const reads = [
+      "const xs = [s]; range(500).map(_ => xs[0])",
+      "range(500).map(_ => [s][0])",
+      "range(500).map(_ => {a: s}.a)",
+      "range(500).map(_ => [s].first())",
+      "range(500).map(_ => [s].find(v => true))",
+      "range(500).map(_ => [[s]].map(([a]) => a))",
+      "range(500).map(_ => [{a: s}][*].a)",
+      "range(500).map(_ => [s] == [\"x\"])",
+      "range(500).map(_ => hl[0])",
+      "range(500).map(_ => hm.a)",
+      "range(500).map(_ => hl.slice(0)[0])",
+      "range(500).map(_ => [...hl][0])",
+      "range(500).map(_ => {...hm}.a)",
+      "const ys = range(500).map(_ => s); ys.map(y => y)",
+      "range(500).map(_ => a is string)",
+    ];
+    for (const src of reads) {
+      const [out, ms] = timed(() => env.compile(parse(`len(${src.includes(";") ? `{ ${src} }` : src})`)).run(vars));
+      assert.equal(out, 500);
+      assert.ok(ms < 200, `${src} took ${ms} ms`);
+    }
+  });
+
+  test("an ill-formed long host string still reads well formed, through every container", () => {
+    const raw = "\uD800" + "€".repeat(300);
+    const fixed = "�" + "€".repeat(300);
+    const env = createEnv({ varRecord: "{ f: string, hl: string[], hm: {a: string}, hll: string[][] }" });
+    const vars = { f: fixed, hl: [raw, raw], hm: { a: raw }, hll: [[raw]] };
+    const reads = [
+      "hl[0]",
+      "hl[1]",
+      "hl.first()",
+      "hl.last()",
+      "hl.map(x => x)[0]",
+      "hl.slice(1)[0]",
+      "hl.reverse()[0]",
+      "[...hl][0]",
+      "[f, ...hl][1]",
+      "(hl[*])[0]",
+      "(hll[*][0])[0]",
+      "hll.flat()[0]",
+      "hll.flatMap(x => x)[0]",
+      "hm.a",
+      "{...hm}.a",
+      "hm.values()[0]",
+      "hm.entries()[0].value",
+      "([{key: \"k\", value: hl[0]}].toMap().k ?? \"\")",
+      "{ const [a, ...rest] = hl; rest[0] }",
+      "{ const {...rest} = hm; rest.a }",
+    ];
+    const prog = env.compile(parse(`[${reads.join(", ")}].map(x => x == f)`));
+    // Twice: the second time with the reads the run kept.
+    assert.deepEqual(prog.run(vars), reads.map(() => true));
+    assert.equal(env.compile(parse(`[${reads.join(", ")}, ${reads.join(", ")}].every(x => x == f)`)).run(vars), true);
+  });
+
+  test("host data that changes between runs reads as it is in each run", () => {
+    const env = createEnv({ varRecord: "{ hl: string[], ho: map<int> }" });
+    const prog = env.compile(parse("[hl[0], len(ho), ho ? 1 : 0, ho == {a: 1}]"));
+    const a = "x".repeat(300);
+    const b = "€".repeat(300);
+    const hl = [a];
+    const ho: Record<string, number> = {};
+    assert.deepEqual(prog.run({ hl, ho }), [a, 0, 0, false]);
+    hl[0] = b;
+    ho.a = 1;
+    assert.deepEqual(prog.run({ hl, ho }), [b, 1, 1, true]);
+    hl[0] = "\uDC00" + b;
+    ho.b = 2;
+    assert.deepEqual(prog.run({ hl, ho }), ["�" + b, 2, 1, false]);
+  });
+
+  test("len, truthiness and == of a large host map do not count its keys at each use", () => {
+    const n = 20_000;
+    const ho = Object.fromEntries(Array.from({ length: n }, (_, i) => ["a" + i, i]));
+    const hm = new Map(Array.from({ length: n }, (_, i) => ["a" + i, i]));
+    const env = createEnv({ varRecord: "{ ho: map<int>, hm: map<int> }" });
+    // Before: 0.1 to 0.4 s for each program; after: a few ms.
+    for (const src of [
+      "range(1000).map(_ => len(ho))",
+      "range(1000).map(_ => ho ? 1 : 2)",
+      "range(1000).map(_ => ho == {a: 1})",
+      "range(1000).map(_ => len(hm))",
+      "range(1000).map(_ => hm == {a: 1})",
+      "range(1000).map(_ => bool(ho))",
+    ]) {
+      const [out, ms] = timed(() => env.compile(parse(`len(${src})`)).run({ ho, hm }));
+      assert.equal(out, 1000);
+      assert.ok(ms < 100, `${src} took ${ms} ms`);
+    }
+    assert.deepEqual(env.compile(parse("[len(ho), len(hm), ho == hm]")).run({ ho, hm }), [n, n, true]);
+  });
+});

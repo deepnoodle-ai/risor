@@ -288,77 +288,64 @@ class Formatter {
 
   private tokenText(t: Token): Doc {
     const raw = this.src.slice(t.start, t.end);
-    if (t.kind === "string" && (t.form === '"""' || t.form === 'r"""')) return this.textBlock(raw);
-    if (t.kind === "template" && (t.form === '"""' || t.form === 'r"""')) return this.textBlock(raw);
+    if ((t.kind === "string" || t.kind === "template") && (t.form === '"""' || t.form === 'r"""')) return this.textBlock(t);
     if (t.kind === "word" && t.text === "not") return "not";
     return raw.replace(/\r\n?/g, "\n");
   }
 
-  /** A text block, re-indented (f12 2.7 item 2). */
-  private textBlock(raw: string): Doc {
-    const text = raw.replace(/\r\n?/g, "\n");
-    const isRaw = text.startsWith("r");
+  /**
+   * A text block, re-indented (f12 2.7 item 2). Its interpolations are where
+   * the lexer found them, so every string form inside one, a raw string or a
+   * nested template among them, is copied as it is.
+   */
+  private textBlock(t: Token): Doc {
+    const isRaw = t.form === 'r"""';
     const open = isRaw ? 'r"""' : '"""';
-    const nl = text.indexOf("\n");
-    const body = text.slice(nl + 1, text.length - 3);
-    // Split into content lines, keeping track of interpolations.
+    // The interpolations, from the `$` to after the `}`, in code points of the source.
+    const interps: [number, number][] = [];
+    for (const p of t.parts ?? []) {
+      if (p.kind === "interp" && p.tokens.length > 0) interps.push([p.open.start, p.tokens[p.tokens.length - 1].end]);
+    }
+    const nl = (s: string) => s.replace(/\r\n?/g, "\n");
+    // The body: the content lines and the closing line, after the line of the opening delimiter.
+    let from = t.start + open.length;
+    while (from < t.end && this.src.cps[from] !== 0x0a && this.src.cps[from] !== 0x0d) from++;
+    from += this.src.cps[from] === 0x0d && this.src.cps[from + 1] === 0x0a ? 2 : 1;
+    const to = t.end - 3;
+    // Split into content lines. A line that starts inside an interpolation is copied as it is.
     const lines: { text: string; inInterp: boolean }[] = [];
     let cur = "";
     let curInInterp = false;
-    let depth = 0;
-    for (let i = 0; i < body.length; i++) {
-      const c = body[i];
-      if (!isRaw && depth === 0 && c === "\\") {
-        cur += c + (body[i + 1] ?? "");
-        i++;
-        continue;
-      }
-      if (!isRaw && depth === 0 && c === "$" && body[i + 1] === "{") {
-        depth = 1;
-        cur += "${";
-        i++;
-        continue;
-      }
-      if (depth > 0 && c === "/" && body[i + 1] === "*") {
-        // A comment inside an interpolation: copied whole, its line ends kept.
-        const e = body.indexOf("*/", i + 2);
-        const end = e < 0 ? body.length : e + 2;
-        const piece = body.slice(i, end).split("\n");
+    let k = 0;
+    for (let i = from; i < to; ) {
+      while (k < interps.length && interps[k][1] <= i) k++;
+      if (k < interps.length && interps[k][0] === i) {
+        const [, end] = interps[k];
+        const piece = nl(this.src.slice(i, end)).split("\n");
         cur += piece[0];
         for (const rest of piece.slice(1)) {
           lines.push({ text: cur, inInterp: curInInterp });
           cur = rest;
           curInInterp = true;
         }
-        i = end - 1;
+        i = end;
         continue;
       }
-      if (depth > 0 && c === "/" && body[i + 1] === "/") {
-        const e = body.indexOf("\n", i);
-        const end = e < 0 ? body.length : e;
-        cur += body.slice(i, end);
-        i = end - 1;
+      const c = this.src.cps[i];
+      if (!isRaw && c === 0x5c) {
+        cur += this.src.slice(i, Math.min(i + 2, to));
+        i += 2;
         continue;
       }
-      if (depth > 0) {
-        if (c === "{") depth++;
-        else if (c === "}") depth--;
-        else if (c === '"' || c === "'" || c === "`") {
-          // A string inside an interpolation: copy it whole.
-          let j = i + 1;
-          while (j < body.length && body[j] !== c) j += body[j] === "\\" ? 2 : 1;
-          cur += body.slice(i, j + 1);
-          i = j;
-          continue;
-        }
-      }
-      if (c === "\n") {
+      if (c === 0x0a || c === 0x0d) {
         lines.push({ text: cur, inInterp: curInInterp });
         cur = "";
-        curInInterp = depth > 0;
+        curInInterp = false;
+        i += c === 0x0d && this.src.cps[i + 1] === 0x0a ? 2 : 1;
         continue;
       }
-      cur += c;
+      cur += String.fromCodePoint(c);
+      i++;
     }
     const closing = cur;
     const I = [...closing].length;
@@ -620,8 +607,8 @@ class Formatter {
     const rb = this.match.get(lb)!;
     let body: Doc;
     if (content.kind === "Block" && content.span.start === this.toks[lb].start) body = this.body(content.consts, content.result);
-    else if (content.kind === "Block" && !content.parens) {
-      // A Block that is the whole content of a branch: one tree with the branch.
+    else if (content.kind === "Block") {
+      // A Block that is the whole content of a branch, in parentheses or not: one tree with the branch.
       body = this.body(content.consts, content.result);
     } else body = this.body([], content);
     this.braces.add(lb);
@@ -965,7 +952,8 @@ class Formatter {
       const elseI = thenEnd + 1;
       out.push(SP, this.tok(elseI));
       const els = c.else;
-      if (els.kind === "Cond" && els.form === "if" && !els.parens) {
+      // Parentheses are not part of the tree (f12 2.6): `else { (if ...) }` is written `else if` too.
+      if (els.kind === "Cond" && els.form === "if") {
         const elseLb = elseI + 1;
         if (this.toks[elseLb].text === "if") {
           cur = els;
@@ -1047,7 +1035,7 @@ class Formatter {
         continue;
       }
       if (x.kind === "Member" || x.kind === "Index" || x.kind === "MethodCall") {
-        if (this.receiverNeedsParens(x.x)) return false;
+        if (this.receiverNeedsParens(x.x, x)) return false;
         x = x.x;
         continue;
       }
@@ -1056,7 +1044,7 @@ class Formatter {
         continue;
       }
       if (x.kind === "Each" && x.x !== null) {
-        if (this.receiverNeedsParens(x.x)) return false;
+        if (this.receiverNeedsParens(x.x, x)) return false;
         x = x.x;
         continue;
       }
