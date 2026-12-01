@@ -90,7 +90,12 @@ impl Env {
         let functions = d
             .functions
             .iter()
-            .map(|f| (f.name.clone(), Json::Str(print_sig(&f.sig, &d.names))))
+            .map(|f| {
+                (
+                    f.name.clone(),
+                    Json::Str(print_sig(&f.sig, f.names(&d.names))),
+                )
+            })
             .collect();
         let opaque = d
             .opaque
@@ -100,7 +105,12 @@ impl Env {
                     .methods
                     .iter()
                     .filter(|m| m.type_name == *o)
-                    .map(|m| (m.name.clone(), Json::Str(print_sig(&m.sig, &d.names))))
+                    .map(|m| {
+                        (
+                            m.name.clone(),
+                            Json::Str(print_sig(&m.sig, m.names(&d.names))),
+                        )
+                    })
                     .collect();
                 (o.clone(), obj(methods))
             })

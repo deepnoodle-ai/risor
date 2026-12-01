@@ -8,7 +8,7 @@ use super::{fail, Run, R};
 use crate::messages::json_string;
 use crate::number;
 use crate::source::Range;
-use crate::value::{release, size, MapVal, Str, Value, ValueInner};
+use crate::value::{release, size, weight, MapVal, Str, Value, ValueInner};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -29,20 +29,20 @@ impl<'h> Run<'h> {
                 let r = self.render(&x, &mut out, false, span);
                 self.json_mode = false;
                 r?;
-                let sz = out.weight() / 64;
-                self.charge(sz)?;
-                self.alloc(1 + sz)?;
+                let w = out.weight();
+                self.charge(w / 64)?;
+                self.alloc(1 + w / 64)?;
                 let s = self.rendered(out, |r, o| r.render(&x, o, false, span))?;
-                Ok(Value::str(s))
+                Ok(Value::str_w(&s, w))
             }
             "json.parse" => {
                 let s = x.as_str().unwrap_or_default();
-                self.charge(8 * size(s))?;
+                self.charge(8 * self.value_size(&x))?;
                 self.json_parse(s, span)
             }
             "time.parse" => {
                 let s = x.as_str().unwrap_or_default();
-                self.charge(size(s))?;
+                self.charge(self.value_size(&x))?;
                 match parse_time(s) {
                     Some(t) => Ok(Value(ValueInner::Num(t))),
                     None => Err(fail(
@@ -73,7 +73,7 @@ impl<'h> Run<'h> {
             }
             "time.duration" => {
                 let s = x.as_str().unwrap_or_default();
-                self.charge(size(s))?;
+                self.charge(self.value_size(&x))?;
                 match parse_duration(s) {
                     None => Err(fail(
                         "invalid-argument",
@@ -106,13 +106,13 @@ impl<'h> Run<'h> {
                 // 9.1 item 2: the result has 4 * ceil(b / 3) code points,
                 // found before anything is charged or built.
                 let sz = (s.len().div_ceil(3) * 4) as u64 / 64;
-                self.charge(size(s) + sz)?;
+                self.charge(self.value_size(&x) + sz)?;
                 self.alloc(1 + sz)?;
                 Ok(Value::str(b64_encode(s.as_bytes())))
             }
             "base64.decode" => {
                 let s = x.as_str().unwrap_or_default();
-                self.charge(size(s))?;
+                self.charge(self.value_size(&x))?;
                 let Some(bytes) = b64_decode(s) else {
                     return Err(fail("invalid-argument", "not-base64", span, vec![]));
                 };
@@ -461,8 +461,10 @@ impl<'a> JsonScan<'a> {
                     self.i += 1;
                     if build {
                         let s = self.string()?;
-                        u += 1 + size(&s);
-                        Value::str(s)
+                        // Fewer than 64 bytes have size 0, found with no scan.
+                        let w = (s.len() >= 64).then(|| weight(&s));
+                        u += 1 + w.map_or(0, |w| w / 64);
+                        Value(ValueInner::Str(Str::weighed(&s, w)))
                     } else {
                         let w = self.string_weight()?;
                         u += 1 + w / 64;

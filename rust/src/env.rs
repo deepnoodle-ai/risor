@@ -30,6 +30,9 @@ pub struct HostFn {
     pub imp: Option<HostImpl>,
     /// F16 11.6: its documentation, or none.
     pub doc: Option<Arc<str>>,
+    /// The type names of the environment that declared it, where a child
+    /// inherits it and declares again a named type it may use (`Scope`).
+    pub scope: Scope,
 }
 
 #[derive(Clone)]
@@ -40,6 +43,31 @@ pub struct HostMethod {
     pub imp: Option<HostImpl>,
     /// F16 11.6: its documentation, or none.
     pub doc: Option<Arc<str>>,
+    /// As for a function (`HostFn::scope`).
+    pub scope: Scope,
+}
+
+/// The type names a host function's or method's signature is resolved
+/// against: those of the environment that declared it. A child that
+/// declares a named type again replaces it in the child only, and a type of
+/// the parent that used the name keeps the type it had (`f04-conversion.md`
+/// 3.4 item 1), so what a child inherits keeps its parent's names. `None`:
+/// the names of the environment that holds it.
+pub type Scope = Option<Arc<Names>>;
+
+impl HostFn {
+    /// The type names its signature is resolved against, in an environment
+    /// whose own names are `own`.
+    pub fn names<'a>(&'a self, own: &'a Names) -> &'a Names {
+        self.scope.as_deref().unwrap_or(own)
+    }
+}
+
+impl HostMethod {
+    /// As `HostFn::names`.
+    pub fn names<'a>(&'a self, own: &'a Names) -> &'a Names {
+        self.scope.as_deref().unwrap_or(own)
+    }
 }
 
 /// The limits of a run (`03-host.md` 3.6.1). `None` turns a limit off.
@@ -841,6 +869,7 @@ impl EnvBuilder {
                 ),
                 Ok(sig) if !sig_types(&sig, &names, &mut bad) => {}
                 Ok(sig) => methods.push(HostMethod {
+                    scope: None,
                     doc: doc_of(&self.docs, &DocOf::Method(t.to_string(), m.to_string())),
                     type_name: t.to_string(),
                     name: m.to_string(),
@@ -914,6 +943,7 @@ impl EnvBuilder {
             };
             if let Some(sig) = sig {
                 functions.push(HostFn {
+                    scope: None,
                     doc: doc_of(&self.docs, &DocOf::Function(name.clone())),
                     namespace: ns.map(String::from),
                     base: base.to_string(),
@@ -975,11 +1005,24 @@ impl EnvBuilder {
                     pt.push(t.clone());
                 }
             }
+            // F4 3.4 item 1: what the child inherits keeps the types it had,
+            // as a variable keeps its resolved type. Where the child declares
+            // again a named type of its parent, an inherited signature keeps
+            // the parent's names.
+            let renamed = self
+                .named
+                .iter()
+                .any(|(n, _)| p.names.named.iter().any(|(m, _)| m == n));
+            let parent_names: Scope = renamed.then(|| Arc::new(p.names.clone()));
+            let keep = |scope: &Scope| scope.clone().or_else(|| parent_names.clone());
             let pf: Vec<HostFn> = p
                 .functions
                 .iter()
                 .filter(|f| !taken(&f.name))
-                .cloned()
+                .map(|f| HostFn {
+                    scope: keep(&f.scope),
+                    ..f.clone()
+                })
                 .collect();
             pv.append(&mut vars);
             pt.append(&mut var_types);
@@ -1000,7 +1043,10 @@ impl EnvBuilder {
                             .iter()
                             .any(|c: &HostMethod| c.type_name == m.type_name && c.name == m.name)
                 })
-                .cloned()
+                .map(|m| HostMethod {
+                    scope: keep(&m.scope),
+                    ..m.clone()
+                })
                 .collect();
             pm.append(&mut methods);
             methods = pm;
