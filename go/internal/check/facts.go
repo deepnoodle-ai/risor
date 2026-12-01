@@ -56,9 +56,19 @@ type pathFacts struct {
 // A path read again under facts that add one test takes one step, not one
 // for each fact.
 type appFact struct {
-	f    fact
-	prev *appFact
-	memo map[applyKey]*types.Type
+	f     fact
+	prev  *appFact
+	depth int // the facts in the list from this one back, this one included
+	memo  map[applyKey]*types.Type
+}
+
+// pushApplied adds fact x to the list of facts that apply narrows by.
+func pushApplied(l *appFact, x fact) *appFact {
+	d := 1
+	if l != nil {
+		d = l.depth + 1
+	}
+	return &appFact{f: x, prev: l, depth: d}
 }
 
 type applyKey struct {
@@ -161,11 +171,11 @@ func indexFact(idx *hnode, x fact) (*hnode, bool) {
 		}
 		e.null = true
 	case factConforms:
-		e.applied = &appFact{f: x, prev: e.applied}
+		e.applied = pushApplied(e.applied, x)
 		e.conforms++
 		e.lastConforms = e.applied
 	default: // factNotConforms
-		e.applied = &appFact{f: x, prev: e.applied}
+		e.applied = pushApplied(e.applied, x)
 	}
 	n := &leaf
 	for i := len(x.p.keys) - 1; i >= 0; i-- {
@@ -248,18 +258,39 @@ func (f facts) apply(m *types.Meter, r *memoRing, t *types.Type, nn bool, p path
 	return f.at(p).apply(m, r, t, nn)
 }
 
-// memoCap is the most memos of apply a check keeps. Each memo holds a
-// type, and the types of a chain of tests that each leave one variant
-// fewer of a union are each as large as the union: a check that keeps
-// them all holds them all at once. The memos kept are the newest ones,
-// which a read again under one more test needs. A memo is only a store
-// of what apply gives, so the result of apply does not depend on it.
-const memoCap = 256
+// memoCap is the most memos of apply a check keeps in each of its two
+// queues. Each memo holds a type, and the types of a chain of tests that
+// each leave one variant fewer of a union are each as large as the union:
+// a check that keeps them all holds them all at once. A memo is only a
+// store of what apply gives, so the result of apply does not depend on
+// which are kept.
+//
+// The memos kept are of three sorts, so that one replay of a long list of
+// facts does not drop what a read of another path needs (two paths read in
+// turn, each under facts of its own, would each replay every fact):
+//
+//   - the result of each apply, the newest memoCap of them, which a read
+//     of the same path again, or under one more test, takes in one step;
+//   - the memos on the way, the newest memoCap of them;
+//   - the memo at each memoEvery-th fact of a list, up to memoPins of them,
+//     never dropped, so that a read whose result was dropped replays fewer
+//     than memoEvery facts, not the whole list.
+const (
+	memoCap   = 256
+	memoEvery = 64
+	memoPins  = 4096
+)
 
-// memoRing holds the memos of apply a check keeps, oldest first from
-// next; a memo put past memoCap drops the oldest. Each memo held is
-// in it once, as apply puts a memo only where there is none.
+// memoRing holds the memos of apply a check keeps. Each memo held is in one
+// queue once, as apply puts a memo only where there is none.
 type memoRing struct {
+	reads, steps memoQueue
+	pins         int
+}
+
+// memoQueue holds memos oldest first from next; one put past memoCap drops
+// the oldest.
+type memoQueue struct {
 	at   []memoAt
 	next int
 }
@@ -269,20 +300,29 @@ type memoAt struct {
 	key applyKey
 }
 
-// put adds the memo of x for key.
-func (r *memoRing) put(x *appFact, key applyKey, t *types.Type) {
+// put adds the memo of x for key: read reports that it is the result of an
+// apply.
+func (r *memoRing) put(x *appFact, key applyKey, t *types.Type, read bool) {
 	if x.memo == nil {
 		x.memo = map[applyKey]*types.Type{}
 	}
 	x.memo[key] = t
-	if len(r.at) < memoCap {
-		r.at = append(r.at, memoAt{x, key})
+	if x.depth%memoEvery == 0 && r.pins < memoPins {
+		r.pins++
 		return
 	}
-	old := r.at[r.next]
+	q := &r.steps
+	if read {
+		q = &r.reads
+	}
+	if len(q.at) < memoCap {
+		q.at = append(q.at, memoAt{x, key})
+		return
+	}
+	old := q.at[q.next]
 	delete(old.x.memo, old.key)
-	r.at[r.next] = memoAt{x, key}
-	r.next = (r.next + 1) % memoCap
+	q.at[q.next] = memoAt{x, key}
+	q.next = (q.next + 1) % memoCap
 }
 
 // apply is facts.apply for the cursor's path.
@@ -327,7 +367,7 @@ func (c cursor) apply(m *types.Meter, r *memoRing, t *types.Type, nn bool) *type
 		if q.field {
 			cur = types.MarkTested(cur)
 		}
-		r.put(x, key, cur)
+		r.put(x, key, cur, i == 0)
 	}
 	return cur
 }

@@ -31,6 +31,7 @@ import { ABSENT, Classifier, DEFAULT_CLASSIFIER, div64, jsonString, mapGet, mapK
 import { boundedJson, DEFAULT_SIZE_LIMIT, maxWeight } from "../value/bounded.ts";
 import { declare, DEFAULT_LIMITS } from "./env.ts";
 import { check, spanKey } from "../types/check.ts";
+import type { SpanKey } from "../types/check.ts";
 import { withCheckBudget } from "../types/budget.ts";
 import type { CheckEnv, CheckSig, Expected as CheckExpected, Site as InnerSite } from "../types/check.ts";
 import { depth, fromNode, isAny, kindCount, NEVER, printType, printUnfolded, opaque as opaqueType, record as recordInner, SIZE_LIMIT, soleRef, typeSize, unfold, withNull } from "../types/type.ts";
@@ -901,7 +902,8 @@ export class Env<V = any, N = any> {
 
   private constructor(environment: Environment, options: InternalEnvOptions, deadlineMs: number | null, checkDeadlineMs: number | null) {
     this.#environment = environment;
-    this.#options = options;
+    // The limits as they were given: a child inherits these (03 3.3.2), not a caller's later change to its object.
+    this.#options = options.limits === undefined ? options : { ...options, limits: { ...options.limits } };
     this.#deadlineMs = deadlineMs;
     this.#checkDeadlineMs = checkDeadlineMs;
     const fns = new Map<string, HostImpl>();
@@ -1093,11 +1095,16 @@ export class Env<V = any, N = any> {
     }
     const t = parseTypeText(text);
     if (!t.ok) fail(t.message);
+    let x: InnerType;
     try {
-      return { kind: "type", type: fromNode((t as { node: TypeNode }).node, { opaque: this.#environment.opaque, named: this.#environment.named }) };
+      x = fromNode((t as { node: TypeNode }).node, { opaque: this.#environment.opaque, named: this.#environment.named });
     } catch (e) {
       return fail((e as Error).message);
     }
+    // 05 20.7, 19.5: a declared type over the limits is bad-type, whatever form it is given in.
+    if (depth(x, 70) > 64) fail("a type deeper than 64");
+    if (typeSize(x) > SIZE_LIMIT) fail("a type larger than 100,000");
+    return { kind: "type", type: x };
   }
 
   #expectedType(e: Expected): InnerType {
@@ -1421,9 +1428,9 @@ export function tryCompile(env: Env, input: string | Expr, options: CompileOptio
   const internals = envCompileParts(env);
   const cls = envClassifierFn(env);
   const s = staticRules(xProg, internals.staticEnv, xSrc);
-  let dynamicSpans: Set<number> | null = null;
-  let hostSpans: Set<number> | null = null;
-  let valueSpans: Set<number> | null = null;
+  let dynamicSpans: Set<SpanKey> | null = null;
+  let hostSpans: Set<SpanKey> | null = null;
+  let valueSpans: Set<SpanKey> | null = null;
   let result: CheckResult | null = null;
   let entryResultTypes: ReadonlyMap<string, InnerType> | null = null;
   if (checked) {
@@ -1452,9 +1459,9 @@ let newProgram: (
   missing: Set<string>,
   checkResult: CheckResult | null,
   whole: InnerSpan,
-  dynamicSpans: Set<number> | null,
-  hostSpans: Set<number> | null,
-  valueSpans: Set<number> | null,
+  dynamicSpans: Set<SpanKey> | null,
+  hostSpans: Set<SpanKey> | null,
+  valueSpans: Set<SpanKey> | null,
   varCount: number,
   entryMetas: EntryMeta[],
   compiledEntries: Map<string, CompiledEntry>,
@@ -1476,9 +1483,9 @@ export class Program<V = any> {
   readonly #slotCount: number;
   readonly #missing: ReadonlySet<string>;
   readonly #whole: InnerSpan;
-  readonly #dynamicSpans: Set<number> | null;
-  readonly #hostSpans: Set<number> | null;
-  readonly #valueSpans: Set<number> | null;
+  readonly #dynamicSpans: Set<SpanKey> | null;
+  readonly #hostSpans: Set<SpanKey> | null;
+  readonly #valueSpans: Set<SpanKey> | null;
   readonly #varCount: number;
   readonly #entryList: readonly Entry[];
   readonly #entryMeta: Map<string, EntryMeta>;
@@ -1505,9 +1512,9 @@ export class Program<V = any> {
     missing: Set<string>,
     checkResult: CheckResult | null,
     whole: InnerSpan,
-    dynamicSpans: Set<number> | null = null,
-    hostSpans: Set<number> | null = null,
-    valueSpans: Set<number> | null = null,
+    dynamicSpans: Set<SpanKey> | null = null,
+    hostSpans: Set<SpanKey> | null = null,
+    valueSpans: Set<SpanKey> | null = null,
     varCount = 0,
     entryMetas: EntryMeta[] = [],
     compiledEntries: Map<string, CompiledEntry> = new Map(),

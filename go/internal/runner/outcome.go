@@ -324,8 +324,14 @@ func (lw *lineWriter) ascii(s string) bool { return lw.put(s, int64(len(s))) }
 // it: tested by its length first (it weighs at least a third of its bytes,
 // and making it valid UTF-8 makes it no shorter), then made valid, and
 // that form weighed, before it is made, and written.
+//
+// The pass that only weighs (no builder) makes no JSON form: the weight is
+// that of the escaped text and its two quotes.
 func (lw *lineWriter) quoted(raw string) bool {
 	if lw.room < 0 {
+		if lw.b == nil {
+			return true
+		}
 		return lw.put(value.QuoteJSON(value.Valid(raw)), 0)
 	}
 	if (int64(len(raw))+2)/3+2 > lw.room-lw.w {
@@ -335,6 +341,9 @@ func (lw *lineWriter) quoted(raw string) bool {
 	w, _, ok := value.EscapedWeightTo(s, lw.room-lw.w-2)
 	if !ok {
 		return false
+	}
+	if lw.b == nil {
+		return lw.put("", 2+w)
 	}
 	return lw.put(value.QuoteJSON(s), 2+w)
 }

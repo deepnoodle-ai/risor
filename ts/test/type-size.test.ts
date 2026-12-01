@@ -68,11 +68,55 @@ describe("text counts in the size of a type (05 20.7)", () => {
     ]);
   });
 
+  test("bad-type for an expected result given as text, as for one given as a Type", () => {
+    // A literal of weight 99,999 has size 100,000; one more unit of weight passes the limit.
+    const at = (w: number) => `"${"a".repeat(w * 64)}"`;
+    const env = createEnv();
+    assert.match(codes(() => env.check(parse("1"), at(99_999)))[0], /^check result-mismatch: /);
+    assert.deepEqual(codes(() => env.check(parse("1"), at(100_000))), ["declare bad-type: the expected result: a type larger than 100,000"]);
+  });
+
   test("check-limit in a program: a map literal of 1,000 values of a long opaque name", () => {
     const O = "O" + "x".repeat(6399);
     const env = createEnv({ opaque: { [O]: { test: () => false } }, vars: { x: O } });
     const map = (n: number) => "{" + Array.from({ length: n }, (_, i) => `a${i}: x`).join(", ") + "}";
     assert.equal(env.check(parse(`${map(990)}.a0`)).type.toString(), O);
     assert.deepEqual(codes(() => env.check(parse(`${map(1000)}.a0`))), ["check check-limit: the type here has more than 100000 parts"]);
+  });
+});
+
+describe("a read by a computed key Joins the fields in key order, then the rest (05 20.7)", () => {
+  // sK is a record of size 2^(K+2) - 1: s14 has 65,535 parts, and the Join of s14 with a record of other keys
+  // has more than 100,000. `any` in the fold makes the rest of it `any`.
+  const chainOf = (name: string, l: string, r: string) =>
+    `const ${name}0 = {${l}: 1, ${r}: 1}; ` + Array.from({ length: 14 }, (_, i) => `const ${name}${i + 1} = {${l}: ${name}${i}, ${r}: ${name}${i}};`).join(" ") + " ";
+  const env = createEnv({ varRecord: "{x: any, s: string, m: map<any>}" });
+  const limit = "check check-limit: the type here has more than 100000 parts";
+
+  test("a field of type any written first, whose key comes last, does not hide the Join past the limit", () => {
+    // Keys a, b, z: {x: int, y: int}, then map<s14>, past the limit; any never joins. In the order written,
+    // z first, the fold would be any at once.
+    const got = codes(() => env.check(parse(chainOf("s", "l", "r") + "const r = {z: x, a: {x: 1, y: 2}, b: {[s]: s14}}; r[s]")));
+    assert.equal(got[0], limit);
+    assert.match(got[1], /^check maybe-absent: the key may be absent from \{a: \{x: int, y: int\}, b: map<\{l: /);
+    assert.equal(got.length, 2);
+  });
+
+  test("keys in code point order: a field of type any whose key comes first makes the read any", () => {
+    // "A" is before "a": any first, and every Join after it is any.
+    const got = codes(() => env.check(parse(chainOf("s", "l", "r") + "const r = {A: x, a: {x: 1, y: 2}, b: {[s]: s14}}; r[s]")));
+    assert.equal(got.length, 1);
+    assert.match(got[0], /^check maybe-absent: the key may be absent from \{A: any, a: \{x: int, y: int\}, b: /);
+  });
+
+  test("the rest last: a rest of any does not hide the Join of the fields past the limit", () => {
+    // {a: {x: int, y: int}, b: map<s14>, ...any}: a, then b, past the limit. With the rest first the fold would
+    // be any at once. The record itself is within the limit.
+    const src = chainOf("s", "l", "r") + "const r = {...m, a: {x: 1, y: 2}, b: {[s]: s14}}; ";
+    assert.deepEqual(codes(() => env.check(parse(src + "len(r)"))), []);
+    assert.deepEqual(codes(() => env.check(parse(src + "r[s]"))), [limit]);
+    assert.deepEqual(codes(() => env.check(parse(src + "r?.[s]"))), [limit]);
+    // Without the field a, the Join of the fields is within the limit, and the rest makes it any.
+    assert.equal(env.check(parse(src.replace("a: {x: 1, y: 2}, ", "") + "r[s]")).type.toString(), "any");
   });
 });

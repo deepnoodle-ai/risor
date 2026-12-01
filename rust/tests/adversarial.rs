@@ -993,6 +993,112 @@ fn check_cost_facts_on_a_spine() {
     assert_check_fast("notnull_read", &m, &src, None);
 }
 
+/// Shapes the review of #766 found to be quadratic or worse, each now near
+/// linear. Before, in a release build: a map literal of 16,000 keys fitted
+/// to `map<int>` or to a record type, 1.3 s, and with a spread before each
+/// key, 7.4 s; 4,000 spreads of `any` with keys fitted to `map<int>`, 1.2
+/// s, and 8,000 with no expected type, 2.7 s; 32,000 rejected `index` sites,
+/// 3.7 s; 2,000 tests `a is T` of a record of 20,000 fields whose first key
+/// T rules out, 0.6 s; `||` of two sides of 8,000 conforms facts each, 1.6
+/// s; and reads under two histories of facts in alternation, 300 and 300
+/// long, 1.6 s. A debug build, which the tests use, is ten times slower or
+/// more.
+#[test]
+fn check_cost_found_in_the_review_of_766() {
+    let check = |name: &str, env: Env, src: &str, expected: &str, want: Option<&str>| {
+        let ast = parse(src).unwrap();
+        let expected = if expected.is_empty() {
+            Expected::None
+        } else {
+            Expected::text(expected)
+        };
+        let t0 = Instant::now();
+        let res = env.compile(
+            &ast,
+            CompileOptions {
+                expected,
+                ..CompileOptions::default()
+            },
+        );
+        let took = t0.elapsed();
+        assert_eq!(res.err().map(|e| e.first().code), want, "{name}");
+        assert!(
+            took < Duration::from_secs(5),
+            "{name}: the check took {took:?}"
+        );
+    };
+    let env = |vars: &[(&str, &str)]| {
+        let mut b = Env::builder();
+        for (n, t) in vars {
+            b = b.var(n, t);
+        }
+        b.build().unwrap()
+    };
+    let n = 16_000;
+    let written = format!("{{{}}}", joined(n, ", ", |i| format!("a{i}: \"x\"")));
+    let bad = Some("result-mismatch");
+    check("fit_written", env(&[]), &written, "map<int>", bad);
+    let required = format!("{{{}}}", joined(n, ", ", |i| format!("a{i}: int")));
+    check("fit_required", env(&[]), &written, &required, bad);
+    let spread = format!("{{{}}}", joined(n, ", ", |i| format!("...m, a{i}: \"x\"")));
+    check(
+        "fit_spread",
+        env(&[("m", "{q: string}")]),
+        &spread,
+        "map<int>",
+        bad,
+    );
+    let any = format!(
+        "{{{}}}",
+        joined(4000, ", ", |i| format!("...y, a{i}: \"x\""))
+    );
+    check(
+        "fit_spread_any",
+        env(&[("y", "any")]),
+        &any,
+        "map<int>",
+        bad,
+    );
+    let any = format!("{{{}}}", joined(8000, ", ", |i| format!("...y, a{i}: 1")));
+    check("spread_any", env(&[("y", "any")]), &any, "", None);
+    let sites = format!("[{}]", joined(32_000, ", ", |_| "xs[0]".into()));
+    let rejecting = Env::builder()
+        .var("xs", "int[]")
+        .reject(&["constant-condition", "index"])
+        .build()
+        .unwrap();
+    check("rejected_sites", rejecting, &sites, "", Some("may-fail"));
+    let wide = format!("{{{}}}", joined(20_000, ", ", |i| format!("k{i}: int")));
+    let is = format!(
+        "type Tt = {{k0: string, ...}}; [{}]",
+        joined(8000, ", ", |_| "a is Tt".into())
+    );
+    check(
+        "is_disjoint",
+        env(&[("a", &wide)]),
+        &is,
+        "",
+        Some("always-falsy"),
+    );
+    let side = joined(n, " && ", |i| format!("m.a{i} is int"));
+    let or = format!("if (({side}) || ({side})) {{ 1 }} else {{ 2 }}");
+    check("or_conforms", env(&[("m", "any")]), &or, "", None);
+    // A union narrowed by 300 tests, then read under two histories of four
+    // more facts each, in alternation, 300 times.
+    let k = 300;
+    let un = tagged_union(2 * k + 16);
+    let prefix = joined(k, " && ", |i| format!("u.k != \"a{i}\""));
+    let elems = joined(k, ", ", |i| {
+        let at = 2 * k + 8 * (i % 2);
+        format!(
+            "{} && u.v",
+            joined(4, " && ", |j| format!("u.k != \"a{}\"", at + j))
+        )
+    });
+    let alt = format!("{un}{prefix} && [{elems}] != null");
+    check("facts_in_alternation", env(&[("x", "any")]), &alt, "", None);
+}
+
 // ---- the check deadline and cancellation (`05-types.md` 20.8) ---------------
 
 /// An environment of the variables `vars` with a check deadline.

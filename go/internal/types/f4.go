@@ -84,10 +84,10 @@ func OneFactType(a, b *Type) bool { return (*Meter)(nil).OneFactType(a, b) }
 
 // OneFactType is OneFactType, metered.
 func (m *Meter) OneFactType(a, b *Type) bool {
-	if identical(a, b) {
+	if identical(m, a, b) {
 		return true
 	}
-	if hasDeepRefs(a) || hasDeepRefs(b) {
+	if hasDeepRefs(m, a) || hasDeepRefs(m, b) {
 		return false
 	}
 	return m.Equal(a, b)
@@ -146,6 +146,7 @@ func (m *Meter) WithoutType(x, t *Type) *Type {
 	}
 	tu := t.u() // the strings T takes through a reference count too
 	for _, a := range as {
+		m.Tick()
 		if m.SurelyFitsFact(a, t) {
 			continue
 		}
@@ -155,23 +156,18 @@ func (m *Meter) WithoutType(x, t *Type) *Type {
 		}
 		if a.str == strLits && tu.str == strLits {
 			var left []string
-			gone := 0 // the text of the strings dropped
+			kept := 0 // the text of the strings kept, saturated
 			for _, l := range a.lits {
 				m.Tick()
 				if !contains(tu.lits, l) {
 					left = append(left, l)
-				} else {
-					gone += StrSize(l)
+					kept = sat(kept + StrSize(l))
 				}
 			}
 			if len(left) == 0 {
 				continue
 			}
-			var litx int32
-			if tx := litText(m, x); tx <= MaxSize {
-				litx = int32(tx-gone) + 1
-			}
-			a = &Type{str: strLits, lits: left, litx: litx}
+			a = &Type{str: strLits, lits: left, litx: int32(kept) + 1}
 		}
 		out = m.Join(out, a)
 	}
@@ -286,7 +282,7 @@ func (c *rctx) disjoint(a, b *Type) bool {
 		return true
 	}
 	if len(a.refs) == 0 && len(b.refs) == 0 {
-		if !memoOK(a, b) {
+		if !memoOK(c.m, a, b) {
 			return c.disjointPlain(a, b)
 		}
 		if c.memoFirst() {
@@ -306,7 +302,7 @@ func (c *rctx) disjoint(a, b *Type) bool {
 	// F17 12.5 item 5: the same reference on both sides, or two types
 	// identical as written, are equal at once, so not disjoint, and no
 	// pair is entered.
-	if a == b || identical(a, b) {
+	if a == b || identical(c.m, a, b) {
 		return false
 	}
 	if c.find(c.disjt, a, b) {

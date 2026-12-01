@@ -178,7 +178,7 @@ func TestListParenIsTheTextRule(t *testing.T) {
 	}
 	for it := 0; it < 50_000; it++ {
 		ty := gen(2)
-		assert.Equal(t, ty.listParen(), oldListParen(ty), ty.String())
+		assert.Equal(t, ty.listParen(nil), oldListParen(ty), ty.String())
 	}
 }
 

@@ -431,19 +431,29 @@ describe("the check deadline (05-types 20.8)", () => {
   });
 
   test("a checked run's timer adds the check deadline; an unchecked run's does not", async () => {
+    // The delays the client gives setTimeout, not the time that passed: a slow machine changes the one only.
+    const real = globalThis.setTimeout;
+    const delays: number[] = [];
+    globalThis.setTimeout = ((fn: () => void, ms?: number) => {
+      delays.push(ms ?? 0);
+      return real(fn, ms);
+    }) as typeof setTimeout;
     FakeWorker.hang = true;
-    const s = workerService({ worker: () => new FakeWorker(), graceMs: 10, checkTimeoutMs: 300 });
+    const s = workerService({ worker: () => new FakeWorker(), graceMs: 10, checkTimeoutMs: 100 });
     const env = s.environment(describeSample({ a: 1 }));
-    const time = async (check: boolean) => {
-      const t0 = performance.now();
+    const delaysOf = async (check: boolean) => {
+      delays.length = 0;
       const r = await env.run("a", { a: 1 }, { timeoutMs: 10, check });
       assert.equal(!r.ok && r.stage, "stopped");
-      return performance.now() - t0;
+      return [...delays];
     };
     try {
-      assert.ok((await time(true)) >= 300);
-      assert.ok((await time(false)) < 300);
+      // The run's timer: the check deadline, the run's deadline and the grace; the others are the worker's.
+      assert.ok((await delaysOf(true)).includes(120));
+      const unchecked = await delaysOf(false);
+      assert.ok(unchecked.includes(20) && !unchecked.includes(120), String(unchecked));
     } finally {
+      globalThis.setTimeout = real;
       FakeWorker.hang = false;
       s.dispose();
     }

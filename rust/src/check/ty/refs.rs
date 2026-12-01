@@ -472,22 +472,30 @@ pub fn has_refs_deep(t: &Ty) -> bool {
                 stack.push(e);
             }
         }
-        let recs: Vec<&Rec> = match (&t.variants, &t.map) {
-            (Some(vs), Some(m)) => vs
-                .iter()
-                .map(|v| &**v)
-                .chain(std::iter::once(m.as_ref()))
-                .collect(),
-            (None, Some(m)) => vec![m.as_ref()],
-            _ => Vec::new(),
+        let Some(m) = t.map.as_deref() else {
+            continue;
         };
-        for r in recs {
+        // The variants and the flat, then the parts of each: a test before
+        // each, so a stop is seen within a part (20.8 item 3).
+        let vs = t.variants.as_deref().map_or(&[][..], |v| v.as_slice());
+        for r in vs.iter().map(|v| &**v).chain(std::iter::once(m)) {
+            if crate::check::clock::tick() {
+                return false;
+            }
             if !seen.insert(r as *const Rec as usize) {
                 continue;
             }
-            stack.extend(r.fields.values().map(|f| &f.ty));
+            for f in r.fields.values() {
+                if crate::check::clock::tick() {
+                    return false;
+                }
+                stack.push(&f.ty);
+            }
             stack.push(&r.rest);
             for (b, f) in r.fills.values() {
+                if crate::check::clock::tick() {
+                    return false;
+                }
                 stack.push(b);
                 stack.push(f);
             }
@@ -533,7 +541,14 @@ pub fn reach<'a>(ts: impl Iterator<Item = &'a Ty>) -> Vec<Ref> {
             }
         }
         for r in recs {
-            stack.extend(r.fields.values().map(|f| f.ty.clone()));
+            // 20.8 item 3: a test before each part; past the deadline the
+            // walk ends with what it found, which no one reads.
+            for f in r.fields.values() {
+                if crate::check::clock::tick() {
+                    return found;
+                }
+                stack.push(f.ty.clone());
+            }
             stack.push(r.rest.clone());
         }
         keep.push(t);
@@ -547,9 +562,12 @@ pub fn can_be_falsy(u: &Ty) -> bool {
     u.null
         || matches!(&u.str, Some(Strs::Lits(l)) if l.contains(""))
         || u.list.as_ref().is_some_and(|e| e.is_never())
-        || u.variants()
-            .iter()
-            .any(|r| r.fields.values().all(|f| f.optional))
+        || u.variants().iter().any(|r| {
+            // 20.8 item 3: a test before each field.
+            r.fields
+                .values()
+                .all(|f| !crate::check::clock::tick() && f.optional)
+        })
 }
 
 /// Where F17 12.2 item 6 found a reference beside a type of its kind: in a

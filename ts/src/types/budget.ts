@@ -1,11 +1,12 @@
 // The check deadline and cancellation (05-types.md 20.8, R423).
 //
 // A check is synchronous, and JavaScript cannot interrupt it from outside, so
-// the checker tests the deadline and the signal itself: `tick` at each node it
-// checks, and in each loop over the parts of a type at each turn. A test
-// counts; the clock and the signal are read once in EVERY tests, so a test
-// costs a decrement. With no deadline and no signal the count is IDLE, and
-// nothing is read: a test then costs the same decrement and nothing else.
+// the checker tests the deadline and the signal itself: `tickNode` at each
+// node it checks, and `tick` in each loop over the parts of a type at each
+// turn. With a deadline or a signal, a node's test reads the clock and the
+// signal; a loop's test counts, and they are read once in EVERY tests, so a
+// turn costs a decrement. With no deadline and no signal nothing is read: a
+// node's test costs one comparison, a loop's a decrement.
 //
 // A check that passed its deadline, or was cancelled, throws CheckStop at its
 // next read. The count is then 0, so every later test reads again and throws
@@ -36,9 +37,18 @@ let active = false;
 let until = Infinity;
 let signal: AbortSignal | undefined = undefined;
 
-/** One test of the deadline and the signal (05 20.8 item 3). */
+/** One test of the deadline and the signal in a loop over the parts of a type (05 20.8 item 3). */
 export function tick(): void {
   if (--left <= 0) poll();
+}
+
+/**
+ * The test at a node the checker checks (05 20.8 item 3), and the last test
+ * before a check's result is given: with a deadline or a signal, both are
+ * read now, so a deadline that has passed is seen at the next node.
+ */
+export function tickNode(): void {
+  if (active) poll();
 }
 
 /** A test that stands for n turns of a loop that has no test of its own, as a copy or a sort of n parts. */

@@ -22,6 +22,9 @@ type Types struct {
 func CheckTypes(prog *syntax.Program, res *static.Result, env *Env, exp Expect, m *types.Meter) (*Result, *Types) {
 	var c checker
 	t := c.run(prog, res, env, exp, true, m)
+	if AfterRun != nil {
+		AfterRun(m)
+	}
 	slots := make([]*types.Type, len(c.slots))
 	for i, s := range c.firstSlots {
 		if s == nil {

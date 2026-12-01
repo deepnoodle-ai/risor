@@ -1,8 +1,6 @@
 package check
 
 import (
-	"sort"
-
 	"github.com/deepnoodle-ai/risor/go/v3/internal/syntax"
 	"github.com/deepnoodle-ai/risor/go/v3/internal/types"
 )
@@ -128,7 +126,7 @@ func (c *checker) fitMapRecord(e *syntax.Map, gs []giver, r *types.Record, want 
 	for key := range keys {
 		order = append(order, key)
 	}
-	sort.Strings(order)
+	c.mt.SortStrings(order)
 	spreadDone := make([]bool, len(gs))
 	spreadDyn := make([]bool, len(gs))
 	check := func(key string, other bool) {
@@ -139,6 +137,7 @@ func (c *checker) fitMapRecord(e *syntax.Map, gs []giver, r *types.Record, want 
 			}
 		}
 		for _, i := range c.contributors(gs, key, other) {
+			c.mt.Tick()
 			g := &gs[i]
 			if g.en != nil {
 				if !listed && r.Rest.IsNever() {
@@ -177,6 +176,7 @@ func (c *checker) fitMapRecord(e *syntax.Map, gs []giver, r *types.Record, want 
 		}
 	}
 	for _, f := range r.Fields {
+		c.mt.Tick() // before the filter: a record of optional fields skips each
 		if f.Optional {
 			continue
 		}

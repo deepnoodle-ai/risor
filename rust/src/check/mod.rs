@@ -24,7 +24,7 @@ use crate::syntax::Expr;
 use crate::types::text::{self, Bound, ParamType, Sig};
 use facts::{in_all, inter, union_all, At, Facts};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use ty::*;
@@ -130,7 +130,9 @@ pub fn check_with_entries(
     } else {
         Some(check_timed(env, parsed, expected, entry_expected))
     };
-    match (clock.stop(), r) {
+    // 20.8 item 4: a stop that came while the result was made, or after the
+    // last test, still fails the check.
+    match (clock.finish(), r) {
         (None, Some(r)) => r,
         (why, _) => stopped(why.unwrap_or(clock::Stop::Deadline)),
     }
@@ -182,6 +184,10 @@ fn check_timed(
     diags.append(&mut c.diags);
     let mut sites = Vec::new();
     for s in std::mem::take(&mut c.sites) {
+        // 20.8 item 3: a stop here fails the check (`Clock::finish`).
+        if clock::tick() {
+            break;
+        }
         if c.rejects(s.class) {
             let code = if s.class == "dynamic" {
                 "unchecked"
@@ -368,6 +374,9 @@ struct Checker<'a> {
     /// F5 5.2 item 3: the nodes whose type a fact of a test of a field
     /// narrowed where they stand.
     field_narrowed: std::collections::HashSet<u32>,
+    /// The first call or conversion node with each span, for the messages
+    /// of rejected sites; made when the first is needed.
+    call_spans: std::cell::OnceCell<HashMap<Range, NodeId>>,
     /// For each node, whether it is the last step of a coalesced read under
     /// `??` (`01-language.md` 6.6), read by the column of 9.2 for one.
     coalesced: Vec<bool>,
@@ -534,6 +543,7 @@ impl<'a> Checker<'a> {
             sites: Vec::new(),
             types: vec![Ty::never(); parsed.ast.nodes.len()],
             field_narrowed: std::collections::HashSet::new(),
+            call_spans: std::cell::OnceCell::new(),
             coalesced: parsed.ast.coalesced_reads(),
             lambda_facts: HashMap::new(),
             uses,
@@ -656,15 +666,22 @@ impl<'a> Checker<'a> {
         if code == "unchecked" {
             return crate::messages::build(code, "default", &[("text", self.text(span))]);
         }
-        let node = self.ast.nodes.iter().enumerate().find_map(|(i, n)| {
-            let id = NodeId(i as u32);
-            (n.span == span
-                && matches!(
+        // The first call or conversion with the span, found in a table of
+        // them made once: a scan of every node for each site was quadratic
+        // when many sites are rejected (review of #766).
+        let calls = self.call_spans.get_or_init(|| {
+            let mut m: HashMap<Range, NodeId> = HashMap::new();
+            for (i, n) in self.ast.nodes.iter().enumerate() {
+                if matches!(
                     n.kind,
                     NodeKind::Call { .. } | NodeKind::MethodCall { .. } | NodeKind::As { .. }
-                ))
-            .then_some(id)
+                ) {
+                    m.entry(n.span).or_insert(NodeId(i as u32));
+                }
+            }
+            m
         });
+        let node = calls.get(&span).copied();
         let template = match class {
             "value" if node.is_some_and(|n| matches!(self.kind(n), NodeKind::As { .. })) => "test",
             c => c,
@@ -866,6 +883,7 @@ impl<'a> Checker<'a> {
                 replays.push(Replay {
                     start: t.clone(),
                     steps: Vec::new(),
+                    kept: Vec::new(),
                 });
                 replays.len() - 1
             }
@@ -895,22 +913,22 @@ impl<'a> Checker<'a> {
             same += 1;
         }
         r.steps.truncate(same);
+        r.kept.retain(|(j, _)| *j < same);
         // The type after the facts the two share: from the last type kept
         // among them, with the facts after it applied again.
-        let from = r
-            .steps
-            .iter()
-            .rposition(|s| s.2.is_some())
-            .map_or(0, |j| j + 1);
-        let mut t = match from {
-            0 => t,
-            j => r.steps[j - 1].2.clone().expect("a kept type"),
+        let (from, mut t) = match r.kept.last() {
+            Some((j, kt)) => (j + 1, kt.clone()),
+            None => (0, t),
         };
+        let n = places.len();
         for (j, &place) in places.iter().enumerate().skip(from) {
             let k = &self.facts.list()[place].kind;
             // 20.8 item 3: a test in each loop over the parts of a type.
+            // Past the deadline the check ends, and the facts replayed so
+            // far stay consistent.
             if clock::tick() {
-                break;
+                r.steps.truncate(j);
+                return t;
             }
             t = match k {
                 FactKind::NonNull | FactKind::Null => t,
@@ -923,24 +941,17 @@ impl<'a> Checker<'a> {
                 }
                 FactKind::IsNot(c, _) => without(&t, c),
             };
-            if j < same {
-                r.steps[j].2 = Some(t.clone());
-            } else {
+            if j >= same {
                 let serial = self.facts.serial(place);
-                r.steps.push((serial, k.clone(), Some(t.clone())));
+                r.steps.push((serial, k.clone()));
+            }
+            if Replay::keeps(j, n) {
+                r.kept.push((j, t.clone()));
             }
         }
-        // The types kept: after each of the last three facts, which a read
-        // after a change at the end of the facts starts from, and after each
-        // power of two of them, which bound the work of any other change.
-        let n = r.steps.len();
-        let first = from.min(same.saturating_sub(3));
-        let last = n.saturating_sub(3).max(first);
-        for (j, s) in r.steps.iter_mut().enumerate().take(last).skip(first) {
-            if !(j + 1).is_power_of_two() {
-                s.2 = None;
-            }
-        }
+        // The types kept before the facts replayed, by the same rule for the
+        // facts as they are now.
+        r.kept.retain(|(j, _)| *j >= from || Replay::keeps(*j, n));
         t
     }
 
@@ -1252,7 +1263,7 @@ impl<'a> Checker<'a> {
         // F17 12.5 item 7: past the bound of pairs the check ends; so it
         // does past the lambda text (20.3 item 5). 20.8 item 3: each node
         // is a test of the check deadline and the signal.
-        if clock::tick() || self.ended() {
+        if clock::node() || self.ended() {
             return Ty::never();
         }
         self.reach(id);
@@ -1442,7 +1453,7 @@ impl<'a> Checker<'a> {
 
     fn const_line(&mut self, c: NodeId) {
         // 20.8 item 3: each `const` line is a node checked here.
-        if clock::tick() {
+        if clock::node() {
             return;
         }
         let NodeKind::Const {
@@ -2134,7 +2145,7 @@ impl<'a> Checker<'a> {
         let mut held: Option<(BinaryOp, usize)> = None;
         while let Some(b) = stack.pop() {
             // 20.8 item 3: each operator is a node checked here.
-            if clock::tick() {
+            if clock::node() {
                 break;
             }
             let (op, x, y) = match self.kind(b) {
@@ -2474,7 +2485,7 @@ impl<'a> Checker<'a> {
         } = self.kind(n)
         {
             // 20.8 item 3: each `Cond` is a node checked here.
-            if clock::tick() {
+            if clock::node() {
                 break;
             }
             let t = self.synth(*test);
@@ -2547,7 +2558,7 @@ impl<'a> Checker<'a> {
         let mut lits: std::collections::HashSet<LitKey> = std::collections::HashSet::new();
         for &a in arms {
             // 20.8 item 3: each arm is a node checked here.
-            if clock::tick() {
+            if clock::node() {
                 break;
             }
             let NodeKind::Arm {
@@ -2904,7 +2915,7 @@ impl<'a> Checker<'a> {
         let mut recv = n;
         for &s in steps.iter().rev() {
             // 20.8 item 3: each step is a node checked here.
-            if clock::tick() {
+            if clock::node() {
                 break;
             }
             let rs = self.span(recv);
@@ -4260,6 +4271,9 @@ impl<'a> Checker<'a> {
             .collect();
         let mut ents: Vec<Ent> = Vec::new();
         for (i, &en) in entries.iter().enumerate() {
+            if clock::tick() {
+                return;
+            }
             ents.push(match self.kind(en) {
                 NodeKind::Entry {
                     key: EntryKey::Word(k) | EntryKey::Str(k),
@@ -4395,20 +4409,52 @@ impl<'a> Checker<'a> {
         } else {
             r
         };
-        let mut keys: Vec<String> = r.fields.keys().cloned().collect();
-        for en in &ents {
+        // 20.8 item 3: each loop below tests the clock, and a stop ends the
+        // fit; the check then fails with `check-limit` alone.
+        let mut keys: Vec<&str> = Vec::new();
+        for k in r.fields.keys() {
+            if clock::tick() {
+                return;
+            }
+            keys.push(k);
+        }
+        // The entries that give a key by its name, in order, and those that
+        // may give every other key: a spread of `any`, or of a record with a
+        // rest. So each key meets its own entries and those alone, not every
+        // entry (review of #766).
+        let mut by_key: HashMap<&str, Vec<usize>> = HashMap::new();
+        let mut wild: Vec<usize> = Vec::new();
+        for (i, en) in ents.iter().enumerate() {
+            if clock::tick() {
+                return;
+            }
             match en {
-                Ent::Written { key, .. } => keys.push(key.clone()),
-                Ent::Spread { rec: Some(m), .. } => keys.extend(m.fields.keys().cloned()),
-                _ => {}
+                Ent::Written { key, .. } => {
+                    keys.push(key);
+                    by_key.entry(key).or_default().push(i);
+                }
+                Ent::Spread { rec: None, .. } => wild.push(i),
+                Ent::Spread { rec: Some(m), .. } => {
+                    for k in m.fields.keys() {
+                        if clock::tick() {
+                            return;
+                        }
+                        keys.push(k);
+                        by_key.entry(k).or_default().push(i);
+                    }
+                    if !m.rest.is_never() {
+                        wild.push(i);
+                    }
+                }
+                Ent::Nothing => {}
             }
         }
-        keys.sort();
+        keys.sort_unstable();
         keys.dedup();
         let mut failed: Vec<Option<(Ty, Ty, Why)>> = vec![None; ents.len()];
         let mut used_any: Vec<usize> = Vec::new();
         let mut written: Vec<usize> = Vec::new();
-        let mut surely: Vec<String> = Vec::new();
+        let mut surely: HashSet<&str> = HashSet::new();
         let extra_shown = || {
             // F17 12.6: a record a reference stands for prints by
             // the reference's name; a variant chosen prints whole.
@@ -4424,31 +4470,77 @@ impl<'a> Checker<'a> {
                 _ => Ty::rec(r.clone()),
             }
         };
-        let all: Vec<Option<&str>> = keys
-            .iter()
-            .map(|k| Some(k.as_str()))
-            .chain(std::iter::once(None))
-            .collect();
+        let none: Vec<usize> = Vec::new();
+        // The others not yet judged against the record's rest. For a key the
+        // record does not list each gives the same type against the same
+        // rest at every key, and only the first outcome counts, so each is
+        // judged once, at the first such key it contributes to.
+        let mut unjudged: BTreeSet<usize> = wild.iter().copied().collect();
+        let all = keys.iter().map(|k| Some(*k)).chain(std::iter::once(None));
         for k in all {
-            let g: Vec<Option<(Ty, bool)>> = ents.iter().map(|en| gives(en, k)).collect();
-            let start = g
-                .iter()
-                .rposition(|x| x.as_ref().is_some_and(|(_, sure)| *sure))
-                .unwrap_or(0);
-            if let Some(k) = k {
-                if start < g.len() && g[start].as_ref().is_some_and(|(_, sure)| *sure) {
-                    surely.push(k.to_string());
+            if clock::tick() {
+                return;
+            }
+            let named = k.and_then(|k| by_key.get(k)).unwrap_or(&none);
+            // The last entry that surely gives the key; a spread that may
+            // give every key never surely does.
+            let mut start = None;
+            for &i in named.iter().rev() {
+                if clock::tick() {
+                    return;
+                }
+                if gives(&ents[i], k).is_some_and(|(_, sure)| sure) {
+                    start = Some(i);
+                    break;
                 }
             }
+            if let (Some(k), Some(_)) = (k, start) {
+                surely.insert(k);
+            }
+            let start = start.unwrap_or(0);
             let want = match k.and_then(|k| r.fields.get(k)) {
                 Some(f) => f.ty.clone(),
                 None => r.rest.clone(),
             };
-            for (i, x) in g.iter().enumerate().skip(start) {
-                if clock::tick() {
-                    break;
+            // The contributors: the named entries from `start`, and the
+            // others from it that give the key by their rest or as `any`.
+            // Their order does not matter: each is judged alone.
+            let named_here = |i: usize| {
+                matches!(&ents[i], Ent::Spread { rec: Some(m), .. }
+                    if k.is_some_and(|k| m.fields.contains_key(k)))
+            };
+            let mut others: Vec<usize> = Vec::new();
+            if k.is_none_or(|k| !r.fields.contains_key(k)) {
+                for &i in unjudged.range(start..) {
+                    if clock::tick() {
+                        return;
+                    }
+                    if !named_here(i) {
+                        others.push(i);
+                    }
                 }
-                let Some((ty, _)) = x else { continue };
+                for i in &others {
+                    unjudged.remove(i);
+                }
+            } else {
+                for &i in &wild[wild.partition_point(|&i| i < start)..] {
+                    if clock::tick() {
+                        return;
+                    }
+                    if !named_here(i) {
+                        others.push(i);
+                    }
+                }
+            }
+            let mine = named.iter().copied().filter(|&i| i >= start);
+            for i in mine.chain(others) {
+                if clock::tick() {
+                    return;
+                }
+                let Some((ty, _)) = gives(&ents[i], k) else {
+                    continue;
+                };
+                let ty = &ty;
                 match &ents[i] {
                     Ent::Written { .. } => written.push(i),
                     Ent::Spread { .. } => {
@@ -4476,6 +4568,9 @@ impl<'a> Checker<'a> {
         written.sort_unstable();
         written.dedup();
         for i in written {
+            if clock::tick() {
+                return;
+            }
             if let Ent::Written {
                 key,
                 key_span,
@@ -4518,7 +4613,8 @@ impl<'a> Checker<'a> {
         if let Some((k, _)) = r
             .fields
             .iter()
-            .find(|(k, f)| !f.optional && !surely.contains(k))
+            .take_while(|_| !clock::tick())
+            .find(|(k, f)| !f.optional && !surely.contains(k.as_str()))
         {
             let es = self.span(e);
             self.report(es, et, t, mode, Why::Missing(k.clone()));
@@ -4533,9 +4629,25 @@ type PathKey = (Root, Vec<String>);
 /// time (`Checker::type_facts`).
 struct Replay {
     start: Ty,
-    /// Each fact, by its serial and its kind, and what the facts up to it
-    /// made of the type, where kept.
-    steps: Vec<(u64, FactKind, Option<Ty>)>,
+    /// Each fact, by its serial and its kind.
+    steps: Vec<(u64, FactKind)>,
+    /// What the facts up to the fact at an index made of the type, at the
+    /// indexes `Replay::keeps` names, in order.
+    kept: Vec<(usize, Ty)>,
+}
+
+impl Replay {
+    /// Whether the type after fact `j` of `n` is kept: when its distance
+    /// from the last fact is less than four times the largest power of two
+    /// that divides `j + 1`. So the last four are kept, and at each distance
+    /// d from the end one is kept within 2d + 2 facts before it: a read
+    /// under facts that differ from these d facts from the end replays at
+    /// most about 2d of them, whatever the order of reads, and O(log n)
+    /// types are kept (issue #752).
+    fn keeps(j: usize, n: usize) -> bool {
+        let low = (j + 1) & (j + 1).wrapping_neg();
+        4 * low > n - 1 - j
+    }
 }
 
 /// Which template a place of failure takes (`f08-errors.md` 3.5 item 2).
@@ -4602,24 +4714,40 @@ impl TrueFacts {
 /// there is no conforms fact about the path, and the check goes on.
 fn or_true(ts: Vec<Vec<Path>>) -> Vec<Path> {
     let mut joined: Vec<Path> = Vec::new();
-    if let Some(first) = ts.first() {
+    let is = |p: &Path| matches!(p.kind, FactKind::Is(..));
+    if let Some(first) = ts.first().filter(|f| f.iter().any(is)) {
+        // The conforms facts of each side by their path, with how many each
+        // path has: a fact of the first side looks its path up on each side
+        // rather than scanning it, so the work is the facts, not their
+        // square (review of #766).
+        type ByPath<'p> = HashMap<(&'p Root, &'p [String]), (usize, &'p Path)>;
+        let mut sides: Vec<ByPath> = Vec::with_capacity(ts.len());
+        for side in &ts {
+            let mut m: ByPath = HashMap::new();
+            for g in side {
+                // 20.8 item 3; past the deadline the facts are not read.
+                if clock::tick() {
+                    return Vec::new();
+                }
+                if is(g) {
+                    m.entry((&g.root, g.keys.as_slice()))
+                        .and_modify(|e| e.0 += 1)
+                        .or_insert((1, g));
+                }
+            }
+            sides.push(m);
+        }
         for f in first {
             let FactKind::Is(_, field) = f.kind else {
                 continue;
             };
             let mut acc: Option<Ty> = None;
-            for (i, side) in ts.iter().enumerate() {
+            for (i, side) in sides.iter().enumerate() {
                 if clock::tick() {
                     break;
                 }
-                let mine: Vec<&Path> = side
-                    .iter()
-                    .filter(|g| {
-                        matches!(g.kind, FactKind::Is(..)) && g.root == f.root && g.keys == f.keys
-                    })
-                    .collect();
-                acc = match (mine.as_slice(), acc) {
-                    ([g], acc) => match (&g.kind, acc) {
+                acc = match (side.get(&(&f.root, f.keys.as_slice())), acc) {
+                    (Some(&(1, g)), acc) => match (&g.kind, acc) {
                         (FactKind::Is(t, _), _) if i == 0 => Some(t.clone()),
                         // F5 5.4: Unite, not Join.
                         (FactKind::Is(t, _), Some(a)) => unite(&a, t),
@@ -4642,13 +4770,12 @@ fn or_true(ts: Vec<Vec<Path>>) -> Vec<Path> {
     }
     let mut it = ts.into_iter();
     let first = it.next().unwrap_or_default();
-    let mut t: Vec<Path> = in_all(first, it.collect(), |p| !matches!(p.kind, FactKind::Is(..)));
-    for j in joined {
-        if !t.contains(&j) {
-            t.insert(0, j);
-        }
-    }
-    t
+    let t: Vec<Path> = in_all(first, it.collect(), |p| !is(p));
+    // Each fact joined is about a path no other one joined is about (its
+    // path has one conforms fact on the first side), and `t` holds no
+    // conforms fact: each goes before `t`, the last joined first, as an
+    // insertion of each at the front gives.
+    joined.into_iter().rev().chain(t).collect()
 }
 
 /// The type variables in a type text.

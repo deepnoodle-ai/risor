@@ -545,6 +545,14 @@ describe("adversarial: one step of work for a long string or a large host map", 
 // Issue #752: no limit applies to a check, so its work must not grow faster
 // than the source. Each program below took seconds, or gigabytes, to check
 // before; the fixed checker needs a small part of each bound.
+//
+// Only the check is timed, not the parse. CI runs the test files side by side
+// on four cores, where a check takes 8 to 10 times as long as on the machine
+// the bounds were set on: the optimizing compiler gets little time there, and
+// the collector shares the cores (#766). Run with `node --no-opt`, three copies
+// at once, the checks take 2 to 4 times as long, and CI took 1.8 to 2.3 times
+// as long again. Each bound is at least 2 times that estimate of CI, and below
+// the time the check took before the fix, on the machine the bound was set on.
 describe("adversarial: the cost of a check", () => {
   function timed<T>(fn: () => T): [T, number] {
     const t0 = performance.now();
@@ -552,18 +560,26 @@ describe("adversarial: the cost of a check", () => {
     return [v, performance.now() - t0];
   }
 
-  /** The type text of a checked program, or the code and message of its first diagnostic. */
+  /** The type text of a checked program, or the code and message of its first diagnostic; and the time of the check. */
+  function checkTimed(varRecord: string, src: string): [string, number] {
+    const env = createEnv({ varRecord });
+    const x = parse(src);
+    return timed(() => {
+      try {
+        return String(env.check(x).type);
+      } catch (e) {
+        if (e instanceof RisorError) return `${e.diagnostics[0].code}: ${e.diagnostics[0].message}`;
+        throw e;
+      }
+    });
+  }
+
   function check(varRecord: string, src: string): string {
-    try {
-      return String(createEnv({ varRecord }).compile(parse(src)).checkResult!.type);
-    } catch (e) {
-      if (e instanceof RisorError) return `${e.diagnostics[0].code}: ${e.diagnostics[0].message}`;
-      throw e;
-    }
+    return checkTimed(varRecord, src)[0];
   }
 
   function within(varRecord: string, src: string, want: string, ms: number, what: string): void {
-    const [got, took] = timed(() => check(varRecord, src));
+    const [got, took] = checkTimed(varRecord, src);
     assert.equal(got, want, what);
     assert.ok(took < ms, `${what} took ${took} ms`);
   }
@@ -586,7 +602,7 @@ describe("adversarial: the cost of a check", () => {
       `maybe-absent: field "q" may be absent from {l?: {l: {l: {l: {l: {l: {l: {l: {l: {l: {l: {l: {l: "xxxxxxx...: read it with ?., add ?? and a default, or test for it first`,
       2_000, "maybe-absent");
     // Each test that is always true quoted the whole operand before it was cut. Before: 8 s.
-    const [got, took] = timed(() => check("{x: any}", "x" + " is any".repeat(10_000)));
+    const [got, took] = checkTimed("{x: any}", "x" + " is any".repeat(10_000));
     assert.match(got, /^always-truthy: /);
     assert.ok(took < 2_000, `is any chain took ${took} ms`);
   });
@@ -612,7 +628,7 @@ describe("adversarial: the cost of a check", () => {
     // Before: 1.3 s and 1 GB, each node a copy of the literals before it.
     within("{x: \"q\" | null}", "x ?? " + lits(8_000).join(" ?? "), [...lits(8_000), '"q"'].sort().join(" | "), 2_000, "?? chain");
     // Before: 14 s and 1.4 GB, each message after the first printing a copy.
-    const [got, took] = timed(() => check("{x: \"q\" | null}", "x || " + lits(8_000).join(" || ")));
+    const [got, took] = checkTimed("{x: \"q\" | null}", "x || " + lits(8_000).join(" || "));
     assert.match(got, /^always-truthy: /);
     assert.ok(took < 2_000, `|| chain took ${took} ms`);
   });
@@ -655,20 +671,26 @@ describe("adversarial: the cost of a check", () => {
   });
 
   test("a fact about a long path is found in time for each step", () => {
-    // Before: 11 s; each step read and compared a key as long as its path.
-    const p = "b" + ".x".repeat(200_000);
-    within("{b: any}", `${p} != null ? ${p} : null`, "any", 2_000, "a fact about the path read");
+    // Before: 5.5 s for the check, 11 s with the parse; each step read and compared a key as long as its path.
+    // After: 0.3 s; 0.8 s with --no-opt, 3 at once; CI took 3.7 s with the parse, which is most of it there.
+    // A check of a quarter of the path first, so that a check on CI is less often run cold.
+    const src = (n: number) => `${"b" + ".x".repeat(n)} != null ? ${"b" + ".x".repeat(n)} : null`;
+    within("{b: any}", src(50_000), "any", 4_000, "a fact about a quarter of the path");
+    within("{b: any}", src(200_000), "any", 4_000, "a fact about the path read");
   });
 
   test("a union grown by each || of is is not made again", () => {
-    // Before: 8 s each; each Unite made the union, its flat and its tag again.
+    // Before: 5.2 s each for the check; each Unite made the union, its flat and its tag again.
+    // After: 0.12 s; 0.15 s with --no-opt, 3 at once. CI took 3.8 s before the Join of the tags was shared.
     const tests = (n: number) => ands(n, (i) => `v is {tag: "t${i}"}`, " || ");
     within("{v: any}", `if (${tests(4_000)}) { 1 } else { 2 }`, "int", 3_000, "|| of is");
     within("{v: any}", `if (${tests(4_000)}) { len(v.tag) } else { 0 }`, "int", 3_000, "|| of is, then a read");
   });
 
   test("a narrowed union of 2,000 tagged records shares the parts of the union it came from", () => {
-    // Before: 1.3 to 3 s each; each arm made a union of the variants left, its flat and its tag again.
+    // Before: 1.8 to 4.4 s each for the check; each arm made a union of the variants left, its flat and its tag
+    // again. After: 0.1 s; 0.26 s with --no-opt, 3 at once. CI took 3.1 s for `||` before the || on a tag
+    // was kept as one union of the tags tested.
     const n = 2_000;
     const cases: [string, string, string][] = [
       [union(n) + "match u.k {" + ands(n, (i) => `"a${i}" => u.v`, ", ") + "}", "int", "match on a tag"],
@@ -677,6 +699,31 @@ describe("adversarial: the cost of a check", () => {
       [union(n) + "if (" + ands(n - 1, (i) => `u.k == "a${i}"`, " || ") + ") { u.v } else { u.v }", "int", "|| on a tag"],
       [union(n) + ands(n - 1, (i) => `u.k != "a${i}"`, " && ") + " && u.v == 1", "bool", "!= and && on a tag"],
     ];
-    for (const [src, want, what] of cases) within("{x: any}", src, want, 2_000, what);
+    for (const [src, want, what] of cases) within("{x: any}", src, want, 1_500, what);
+  });
+
+  test("a map literal of many keys is fitted to an expected map in time for each key", () => {
+    // Before: 5.6 s; each key looked through every entry of the literal for the ones that give it.
+    // After: 25 ms; 40 ms with --no-opt, 3 at once.
+    const n = 20_000;
+    const src = `const m: map<int> = {${Array.from({ length: n }, (_, i) => `a${i}: ${i === n - 1 ? '"x"' : "1"}`).join(", ")}}; m`;
+    within("{}", src, 'result-mismatch: expected int, found "x"', 1_500, "a map literal of 20,000 keys");
+  });
+
+  test("a read by a computed key of a record of many literal fields Joins them in time for each", () => {
+    // 05 20.7: the fields in key order, then the rest, with a size test after each Join. A literal set grows
+    // by one string at each Join here, and is shared, not copied. 30 ms; 55 ms with --no-opt, 3 at once.
+    const n = 20_000;
+    const src = `const r = {${Array.from({ length: n }, (_, i) => `a${i}: "v${i}"`).join(", ")}}; r[s]`;
+    const [got, took] = checkTimed("{s: string}", src);
+    assert.match(got, /^maybe-absent: the key may be absent from \{a0: "v0", a1: "v1", /);
+    assert.ok(took < 1_500, `a read of 20,000 literal fields took ${took} ms`);
+    const [got2] = checkTimed("{s: string}", src.replace(/r\[s\]$/, "r?.[s]"));
+    const want = [...Array.from({ length: n }, (_, i) => `"v${i}"`).sort(), "null"].join(" | ");
+    assert.ok(got2 === want, got2.slice(0, 200));
+    // An open record: every field is joined, then the rest, any.
+    const [got3, took3] = checkTimed("{s: string, m: map<any>}", src.replace("const r = {", "const r = {...m, "));
+    assert.equal(got3, "any");
+    assert.ok(took3 < 1_500, `a read of 20,000 literal fields and a rest took ${took3} ms`);
   });
 });

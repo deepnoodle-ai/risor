@@ -1,6 +1,10 @@
 package types
 
-import "sort"
+import (
+	"slices"
+	"sort"
+	"strings"
+)
 
 // This file is the tagged union of package F5 (spec/packages/f05-unions.md):
 // two or more records told apart by a key each requires with its own
@@ -76,6 +80,7 @@ func findTag(m *Meter, recs []*Record) (string, bool) {
 		return "", false
 	}
 	for _, f := range recs[0].Fields { // sorted by key: the first that holds is the least
+		m.Tick() // before the filter: a record of many keys none of which is a tag
 		if f.Optional || f.Fill != nil || !litOnly(f.Type) {
 			continue
 		}
@@ -117,7 +122,7 @@ func tagOf(m *Meter, recs []*Record, k string) bool {
 		g, _ := r.field(k)
 		all = append(all, g.Type.lits...)
 	}
-	sort.Strings(all)
+	sortStrings(m, all)
 	for i := 1; i < len(all); i++ {
 		if i&1023 == 0 {
 			m.Tick()
@@ -163,9 +168,12 @@ func newUnion(m *Meter, recs []*Record) (*Union, bool) {
 		}
 		byTag := make([]variant, len(vs))
 		for i, r := range vs {
+			if i&1023 == 0 {
+				m.Tick()
+			}
 			byTag[i] = variant{r, tagSet(r, tag)}
 		}
-		sort.Slice(byTag, func(i, j int) bool { return byTag[i].set[0] < byTag[j].set[0] })
+		slices.SortFunc(byTag, func(a, b variant) int { m.Tick(); return strings.Compare(a.set[0], b.set[0]) })
 		for i, v := range byTag {
 			vs[i] = v.r
 		}
@@ -185,7 +193,7 @@ func newUnion(m *Meter, recs []*Record) (*Union, bool) {
 		// Distinct and in order: the literal set as it is.
 		u.tagType = &Type{str: strLits, lits: all}
 	} else {
-		u.tagType = Lit(all...)
+		u.tagType = m.lit(all)
 	}
 	u.ordered = disjoint
 	return u, true
@@ -255,12 +263,13 @@ func flatPlainStats(m *Meter, vs []*Record, tag string, tagType *Type) (*Record,
 		return nil, nil, false
 	}
 	for _, v := range vs {
+		m.Tick()
 		if !v.Rest.IsNever() || v.Closable {
 			return nil, nil, false
 		}
 		for _, f := range v.Fields {
 			m.Tick()
-			if f.Fill != nil || hasDeepRefs(f.Type) {
+			if f.Fill != nil || hasDeepRefs(m, f.Type) {
 				return nil, nil, false
 			}
 		}
@@ -279,7 +288,10 @@ func flatPlainStats(m *Meter, vs []*Record, tag string, tagType *Type) (*Record,
 	// The keys in the order first met, each with its place in accs: one
 	// slice of them, not one value for each key.
 	nf := 0
-	for _, v := range vs {
+	for i, v := range vs {
+		if i&1023 == 0 {
+			m.Tick()
+		}
 		nf += len(v.Fields)
 	}
 	keys := make(map[string]int, len(vs[0].Fields)+len(vs[len(vs)-1].Fields))
@@ -297,7 +309,7 @@ func flatPlainStats(m *Meter, vs []*Record, tag string, tagType *Type) (*Record,
 				if tag != "" && f.Key == tag {
 					a.t = tagType
 				} else {
-					a.same = !hasDocs(f.Type)
+					a.same = !hasDocs(m, f.Type)
 				}
 				if accs == nil {
 					accs = make([]acc, 0, min(nf, 2*len(vs[0].Fields)+8))
@@ -320,7 +332,7 @@ func flatPlainStats(m *Meter, vs []*Record, tag string, tagType *Type) (*Record,
 			case a.lits != nil && lit(f.Type):
 				a.lits = append(a.lits, f.Type.lits...)
 			case a.lits != nil:
-				a.t = m.Join(&Type{str: strLits, lits: sortedSet(a.lits)}, f.Type)
+				a.t = m.Join(&Type{str: strLits, lits: sortedSet(m, a.lits)}, f.Type)
 				a.lits = nil
 			case a.t != f.Type && lit(a.t) && lit(f.Type):
 				// Two types, so the Join is a new set, not either one.
@@ -330,14 +342,14 @@ func flatPlainStats(m *Meter, vs []*Record, tag string, tagType *Type) (*Record,
 			}
 		}
 	}
-	sort.Slice(accs, func(i, j int) bool { return accs[i].key < accs[j].key })
+	slices.SortFunc(accs, func(a, b acc) int { m.Tick(); return strings.Compare(a.key, b.key) })
 	fs := make([]Field, len(accs))
 	st := make([]keyStat, len(accs))
 	for i := range accs {
 		a := &accs[i]
 		t := a.t
 		if a.lits != nil {
-			t = &Type{str: strLits, lits: sortedSet(a.lits)}
+			t = &Type{str: strLits, lits: sortedSet(m, a.lits)}
 		}
 		fs[i] = Field{Key: a.key, Type: t, Optional: a.nopt > 0 || a.n < len(vs)}
 		st[i] = keyStat{n: int32(a.n), opt: int32(a.nopt), same: a.same}
@@ -386,6 +398,7 @@ func (m *Meter) pick(x *Type, keep []int) *Type {
 	}
 	n := 0
 	for _, v := range left {
+		m.Tick()
 		n += len(tagSet(v, u.Tag))
 	}
 	all := make([]string, 0, n)
@@ -397,7 +410,7 @@ func (m *Meter) pick(x *Type, keep []int) *Type {
 	if u.ordered {
 		nu.tagType = &Type{str: strLits, lits: all}
 	} else {
-		nu.tagType = Lit(all...)
+		nu.tagType = m.lit(all)
 	}
 	if rec, st, ok := subFlat(m, x.rec, u.stats, nu, gone); ok {
 		nu.stats = st
@@ -452,10 +465,13 @@ func subFlat(m *Meter, flat *Record, st []keyStat, nu *Union, gone []*Record) (*
 }
 
 // sortedSet sorts strings and drops repeats, in place.
-func sortedSet(ss []string) []string {
-	sort.Strings(ss)
+func sortedSet(m *Meter, ss []string) []string {
+	sortStrings(m, ss)
 	out := ss[:0]
-	for _, s := range ss {
+	for i, s := range ss {
+		if i&1023 == 0 {
+			m.Tick()
+		}
 		if len(out) == 0 || s != out[len(out)-1] {
 			out = append(out, s)
 		}
@@ -610,7 +626,7 @@ func uniteMap(m *Meter, j, a, b *Type) *Type {
 	}
 	var vs []*Record
 	todo := append(append([]*Record(nil), variants(a)...), variants(b)...)
-	if !hasDeepRefs(a) {
+	if !hasDeepRefs(m, a) {
 		// a's own variants are not the same as one another: a union's tag
 		// sets are disjoint, and a record is one variant. With no reference
 		// in them, a test of two of them enters no pair and cannot pass the
@@ -650,12 +666,15 @@ func uniteMap(m *Meter, j, a, b *Type) *Type {
 // (a lesser key that is no tag of a's variants is none of theirs and v's);
 // and v goes in at its place in the order. The flat, made key by key from
 // the variants, is the Join of a's flat and v, which is j's record: a Join
-// of records with no reference is the same in any order. Otherwise false.
+// of records with no reference and no description is the same in any
+// order. (A Join of two types the same by structure keeps the description
+// of one of them, by their order, so with a description at any depth the
+// flat is made again in the order of the tags.) Otherwise false.
 // TestUniteInsertMatchesUniteMap compares it with the steps of uniteMap.
 func uniteInsert(m *Meter, j, a, b *Type) (*Type, bool) {
 	u := a.uni
 	if u == nil || !u.ordered || u.stats == nil || b.uni != nil || j.rec == nil || j.uni != nil ||
-		hasDeepRefs(a) || hasDeepRefs(b) {
+		hasDeepRefs(m, a) || hasDeepRefs(m, b) || hasDocs(m, a) || hasDocs(m, b) {
 		return nil, false
 	}
 	v := b.rec
@@ -695,7 +714,7 @@ func uniteInsert(m *Meter, j, a, b *Type) (*Type, bool) {
 			i++
 		case i >= len(flat.Fields) || v.Fields[k].Key < flat.Fields[i].Key:
 			f := v.Fields[k]
-			s := keyStat{n: 1, same: f.Key != u.Tag && !hasDocs(f.Type)}
+			s := keyStat{n: 1, same: f.Key != u.Tag && !hasDocs(m, f.Type)}
 			if f.Optional {
 				s.opt = 1
 			}
@@ -752,7 +771,7 @@ func (m *Meter) HitAll(t *Type, f string, s []string) (hit, all *Type) {
 		// is not disjoint from S when it holds a string of S, and surely
 		// fits S when each of its strings is in S. The variants of the
 		// strings of S are found by their tags, not tested one by one.
-		ss := Lit(s...).lits
+		ss := m.lit(s).lits
 		var hi, ai []int
 		for _, str := range ss {
 			m.Tick()
@@ -779,15 +798,17 @@ func (m *Meter) HitAll(t *Type, f string, s []string) (hit, all *Type) {
 		}
 		return hit, all
 	}
-	lit := Lit(s...)
+	lit := m.lit(s)
 	var hs, as []*Record
 	limit := Guard(func() {
 		for _, v := range variants(t) {
+			m.Tick()
 			if !m.Disjoint(keyType(v, f), lit) {
 				hs = append(hs, v)
 			}
 		}
 		for _, v := range variants(t) {
+			m.Tick()
 			if g, ok := v.field(f); ok && !g.Optional && m.SurelyFits(g.Type, lit) {
 				as = append(as, v)
 			}

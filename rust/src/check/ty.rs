@@ -309,6 +309,10 @@ pub fn find_tag(recs: &[&Rec]) -> Option<String> {
                 continue 'keys;
             }
             for x in set {
+                // 20.8 item 3: the literals of a candidate are parts too.
+                if tick() {
+                    return None;
+                }
                 if !seen.insert(x) {
                     continue 'keys;
                 }
@@ -761,20 +765,7 @@ pub fn equal(a: &Ty, b: &Ty) -> bool {
 pub fn merge(r: &Rec, m: Option<&Rec>) -> Rec {
     let Some(m) = m else {
         return Rec {
-            fields: r
-                .fields
-                .iter()
-                .map(|(k, f)| {
-                    (
-                        k.clone(),
-                        Field {
-                            ty: Ty::any(),
-                            optional: f.optional,
-                            doc: Default::default(),
-                        },
-                    )
-                })
-                .collect(),
+            fields: r.fields.loosened(),
             rest: Ty::any(),
             closable: false,
             cache: Default::default(),
@@ -786,8 +777,14 @@ pub fn merge(r: &Rec, m: Option<&Rec>) -> Rec {
     // which shares the rest: a literal of n spreads of a small map costs n
     // log n, not n squared (issue #752).
     let onto = m.rest.is_never() && m.fields.len() <= r.fields.len();
+    // With a right rest of `any`, each field of the left that the right
+    // lacks is joined with `any`: `any`, with no description, its mark
+    // kept. The left's fields loosened so share the fields already so.
+    let loose = m.rest.any;
     let mut fields = if onto {
         r.fields.clone()
+    } else if loose {
+        r.fields.loosened()
     } else {
         Fields::new()
     };
@@ -819,7 +816,7 @@ pub fn merge(r: &Rec, m: Option<&Rec>) -> Rec {
         fields.insert(k.clone(), f);
     }
     for (k, fr) in &r.fields {
-        if onto || tick() {
+        if onto || loose || tick() {
             break;
         }
         if !m.fields.contains_key(k) {
@@ -919,7 +916,9 @@ pub fn falsy(t: &Ty) -> Ty {
         map: t
             .map
             .as_ref()
-            .filter(|r| r.fields.values().all(|f| f.optional))
+            // 20.8 item 3: a test before each field; past the deadline the
+            // type is not read.
+            .filter(|r| r.fields.values().all(|f| !tick() && f.optional))
             .map(|_| {
                 Arc::new(Rec {
                     fields: Fields::new(),
@@ -1006,8 +1005,17 @@ fn deep_any(t: &Ty, p: impl Fn(&Ty) -> bool, _stop_at_any: bool) -> bool {
         // record joins them, which can hide an opaque name beside `any`, or
         // make an `any` that no variant has.
         for r in t.variants() {
+            // 20.8 item 3: a test before each variant and each field.
+            if tick() {
+                return false;
+            }
             if seen.insert(r as *const Rec as usize) {
-                stack.extend(r.fields.values().map(|f| f.ty.clone()));
+                for f in r.fields.values() {
+                    if tick() {
+                        return false;
+                    }
+                    stack.push(f.ty.clone());
+                }
                 stack.push(r.rest.clone());
             }
         }
@@ -1238,6 +1246,10 @@ fn unite_steps(a: &Ty, b: &Ty, w: &pairs::Watch) -> Option<Ty> {
             &tested[side as usize]
         };
         for &i in places {
+            // 20.8 item 3; past the deadline no union is made.
+            if tick() {
+                return None;
+            }
             if equal_rec(&vs[i], &v) {
                 same = true;
                 break;
@@ -1404,6 +1416,9 @@ fn narrowed_tag(of: &Ty, kept: &[Arc<Rec>]) -> Option<(String, Field)> {
             continue;
         }
         for s in lits_of(v.fields.get(key))?.iter() {
+            if tick() {
+                return None;
+            }
             set.remove(s);
         }
     }
@@ -1432,11 +1447,15 @@ fn flat_scalar(recs: &[Arc<Rec>], given: Option<(&String, Field)>) -> Option<Rec
     if !recs.iter().all(|r| r.rest.is_never()) {
         return None;
     }
+    // 20.8 item 3: a test before each field, as it is grouped and as it is
+    // joined. Past the deadline an empty record stands for the flat, which
+    // no one reads, and nothing more is built.
+    let stopped = || Some(Rec::new(Fields::new(), Ty::never()));
     let mut keys: BTreeMap<&String, (Vec<&Ty>, bool)> = BTreeMap::new();
     for r in recs {
         for (k, f) in &r.fields {
             if tick() {
-                break;
+                return stopped();
             }
             if given.as_ref().is_some_and(|g| g.0 == k) {
                 continue;
@@ -1446,18 +1465,20 @@ fn flat_scalar(recs: &[Arc<Rec>], given: Option<(&String, Field)>) -> Option<Rec
             e.1 |= f.optional;
         }
     }
-    let fields: Fields = keys
-        .into_iter()
-        .map(|(k, (tys, optional))| {
-            let field = Field {
-                optional: optional || tys.len() < recs.len(),
-                ty: join_scalars(tys.into_iter()),
-                doc: Default::default(),
-            };
-            (k.clone(), field)
-        })
-        .chain(given.map(|(k, f)| (k.clone(), f)))
-        .collect();
+    let mut fields: Vec<(String, Field)> = Vec::with_capacity(keys.len() + 1);
+    for (k, (tys, optional)) in keys {
+        if tick() {
+            return stopped();
+        }
+        let field = Field {
+            optional: optional || tys.len() < recs.len(),
+            ty: join_scalars(tys.into_iter()),
+            doc: Default::default(),
+        };
+        fields.push((k.clone(), field));
+    }
+    fields.extend(given.map(|(k, f)| (k.clone(), f)));
+    let fields: Fields = fields.into_iter().collect();
     Some(Rec {
         fields,
         rest: Ty::never(),
@@ -2356,6 +2377,15 @@ mod tests {
             assert_eq!(join_rec(&small, &big), join_rec_by_rule(&small, &big));
             assert_eq!(merge(&big, Some(&small)), merge_by_rule(&big, &small));
             assert_eq!(merge(&small, Some(&big)), merge_by_rule(&small, &big));
+            // Merge with `any`, and with a map of rest `any`, which share
+            // the fields already `any` (review of #766).
+            let any = Rec::new(BTreeMap::new(), Ty::any());
+            assert_eq!(merge(&big, None), merge_by_rule(&big, &any));
+            let mut open = small.clone();
+            open.rest = Ty::any();
+            let twice = merge(&merge(&big, Some(&open)), None);
+            assert_eq!(merge(&big, Some(&open)), merge_by_rule(&big, &open));
+            assert_eq!(twice, merge_by_rule(&merge_by_rule(&big, &open), &any));
         }
     }
 
@@ -2409,6 +2439,393 @@ mod tests {
             t = without(&t, &ty(&format!("{{tag: \"{tag}\", ...}}")));
             left.remove(j);
             assert_eq!(t, Ty::of_variants(left.clone()).unwrap(), "{tag}");
+        }
+    }
+
+    /// Text of a length about the weight 64 that a size counts from.
+    fn text(g: &mut Gen, tag: &str) -> String {
+        let n = [2, 62, 63, 64, 65, 129, 200][g.next(7)];
+        let unit = ["x", "é", "😀"][g.next(3)];
+        format!("{tag}{}", unit.repeat(n))
+    }
+
+    fn rand_ty(g: &mut Gen, depth: u32) -> Ty {
+        let t = match g.next(7) {
+            0 => Ty::int(),
+            1 => {
+                let a = text(g, "a");
+                let b = text(g, "b");
+                Ty::lits([a.as_str(), b.as_str()].into_iter().take(1 + g.next(2)))
+            }
+            2 => Ty::string(),
+            3 => Ty::opaque(&text(g, "T")),
+            4 if depth > 0 => Ty::list(rand_ty(g, depth - 1)),
+            5 if depth > 0 => Ty::rec(rand_rec(g, depth - 1, None)),
+            _ => Ty::boolean(),
+        };
+        if g.next(4) == 0 {
+            join(&t, &Ty::null())
+        } else {
+            t
+        }
+    }
+
+    /// A record of up to four keys, some long, with the tag `t<i>` when
+    /// given, and a rest at times.
+    fn rand_rec(g: &mut Gen, depth: u32, tag: Option<usize>) -> Rec {
+        let mut fields = BTreeMap::new();
+        for _ in 0..g.next(5) {
+            let k = if g.next(3) == 0 {
+                text(g, "k")
+            } else {
+                format!("k{}", g.next(6))
+            };
+            let f = Field {
+                ty: rand_ty(g, depth),
+                optional: g.next(2) == 0,
+                doc: Default::default(),
+            };
+            fields.insert(k, f);
+        }
+        if let Some(i) = tag {
+            let lit = format!(
+                "t{i}{}",
+                if g.next(2) == 0 {
+                    text(g, "")
+                } else {
+                    String::new()
+                }
+            );
+            fields.insert(
+                "tag".into(),
+                Field {
+                    ty: Ty::lit(&lit),
+                    optional: false,
+                    doc: Default::default(),
+                },
+            );
+        }
+        let rest = if tag.is_none() && g.next(3) == 0 {
+            rand_ty(g, depth)
+        } else {
+            Ty::never()
+        };
+        Rec::new(fields, rest)
+    }
+
+    /// The size of a type by 20.7, from scratch: no sum that a type, a
+    /// record, a set of fields or a literal set keeps.
+    fn size_by_rule(t: &Ty) -> u64 {
+        if t.any {
+            return 1;
+        }
+        let mut n = t.null as u64 + t.boolean as u64 + t.num.is_some() as u64;
+        match &t.str {
+            Some(Strs::All) => n += 1,
+            Some(Strs::Lits(l)) => {
+                for s in l.iter() {
+                    n += 1 + crate::value::size(s);
+                }
+            }
+            None => {}
+        }
+        for o in &t.opaque {
+            n += 1 + crate::value::size(o);
+        }
+        if let Some(e) = &t.list {
+            n += 1 + size_by_rule(e);
+        }
+        match &t.variants {
+            Some(vs) => n += vs.iter().map(|v| rec_size_by_rule(v)).sum::<u64>(),
+            None => n += t.map.as_ref().map_or(0, |r| rec_size_by_rule(r)),
+        }
+        n.max(1)
+    }
+
+    fn rec_size_by_rule(r: &Rec) -> u64 {
+        let mut n = 1;
+        for (k, f) in r.fields.iter() {
+            n += crate::value::size(k) + size_by_rule(&f.ty);
+        }
+        if !r.rest.is_never() {
+            n += size_by_rule(&r.rest);
+        }
+        n
+    }
+
+    /// Each size a type keeps, and those of its records and their fields,
+    /// are the sizes by the rule.
+    fn assert_sizes(t: &Ty) {
+        assert_eq!(t.size(), size_by_rule(t), "{}", print(t));
+        let recs = t.variants().into_iter().chain(t.map.as_deref());
+        for r in recs {
+            assert_eq!(r.size(), rec_size_by_rule(r));
+            let fields: u64 = r
+                .fields
+                .iter()
+                .map(|(k, f)| crate::value::size(k) + size_by_rule(&f.ty))
+                .sum();
+            assert_eq!(r.fields.size(), fields);
+            for f in r.fields.values() {
+                assert_sizes(&f.ty);
+            }
+        }
+        if let Some(Strs::Lits(l)) = &t.str {
+            let text: u64 = l.iter().map(crate::value::size).sum();
+            assert_eq!(l.text_size(), text);
+        }
+        if let Some(e) = &t.list {
+            assert_sizes(e);
+        }
+    }
+
+    /// The sizes kept with types, records, fields and literal sets stay
+    /// right through random Joins, Unites, narrowings and removals, with
+    /// text that counts (review of #766).
+    #[test]
+    fn kept_sizes_are_the_sizes_by_the_rule() {
+        let mut g = Gen(17);
+        for _ in 0..150 {
+            let mut pool: Vec<Ty> = (0..6).map(|_| rand_ty(&mut g, 2)).collect();
+            let mut next = 0;
+            let mut u = Ty::rec(rand_rec(&mut g, 1, Some(next)));
+            for _ in 0..30 {
+                let (a, b) = (g.next(pool.len()), g.next(pool.len()));
+                match g.next(7) {
+                    0 => {
+                        let j = join(&pool[a], &pool[b]);
+                        pool.push(j);
+                    }
+                    1 => {
+                        let b = pool[b].clone();
+                        join_into(&mut pool[a], &b);
+                    }
+                    2 => {
+                        next += 1;
+                        let v = Ty::rec(rand_rec(&mut g, 1, Some(next)));
+                        if let Some(x) = unite(&u, &v) {
+                            u = x;
+                        }
+                    }
+                    3 => {
+                        let vs = u.variant_arcs();
+                        if let Some(v) = vs.get(g.next(vs.len().max(1))) {
+                            let tag = v.fields.get("tag").map(|f| f.ty.clone());
+                            let mut probe = Rec::new(BTreeMap::new(), Ty::any());
+                            if let Some(t) = tag {
+                                probe.fields.insert(
+                                    "tag".into(),
+                                    Field {
+                                        ty: t,
+                                        optional: false,
+                                        doc: Default::default(),
+                                    },
+                                );
+                            }
+                            u = without(&u, &Ty::rec(probe));
+                        }
+                    }
+                    4 => pool[a] = truthy(&pool[a]),
+                    5 => pool[a] = falsy(&join(&pool[a], &pool[b])),
+                    _ => {
+                        if let Some(r) = pool[a].map.as_deref() {
+                            let mut r = r.clone();
+                            let first = r.fields.keys().next().cloned();
+                            if let Some(k) = first {
+                                r.fields.remove(&k);
+                            }
+                            pool[a] = Ty::rec(r);
+                        }
+                    }
+                }
+                for t in pool.iter().chain([&u]) {
+                    assert_sizes(t);
+                }
+            }
+        }
+    }
+
+    /// hit and all (F5 4.5), which skip the computation for a field typed
+    /// by a literal set alone, give the variants the rules give (review of
+    /// #766).
+    #[test]
+    fn hit_and_all_keep_the_rules() {
+        let mut g = Gen(23);
+        let field_tys = [
+            "\"a\"",
+            "\"a\" | \"b\"",
+            "\"b\" | \"c\" | \"d\"",
+            "string",
+            "\"a\" | null",
+            "int",
+            "\"a\" | int",
+            "any",
+        ];
+        for _ in 0..400 {
+            let mut recs = Vec::new();
+            for i in 0..2 + g.next(5) {
+                let f = field_tys[g.next(field_tys.len())];
+                let opt = if g.next(3) == 0 { "?" } else { "" };
+                let text = format!("{{tag: \"t{i}\", f{opt}: {f}}}");
+                recs.push(ty(&text).map.unwrap());
+            }
+            let Some(t) = Ty::of_variants(recs) else {
+                continue;
+            };
+            let strs = ["a", "b", "c", "z"];
+            let set: BTreeSet<String> = strs
+                .iter()
+                .filter(|_| g.next(2) == 0)
+                .map(|s| s.to_string())
+                .collect();
+            if set.is_empty() {
+                continue;
+            }
+            let lits = Ty {
+                str: Some(Strs::Lits(set.iter().collect())),
+                ..Ty::default()
+            };
+            let by_rule: Vec<Arc<Rec>> = t
+                .variant_arcs()
+                .into_iter()
+                .filter(|v| !disjoint(&key_ty(v, "f"), &lits))
+                .collect();
+            assert_eq!(hit(&t, "f", &set), by_rule, "hit {} {set:?}", print(&t));
+            let by_rule: Vec<Arc<Rec>> = t
+                .variant_arcs()
+                .into_iter()
+                .filter(|v| {
+                    v.fields
+                        .get("f")
+                        .is_some_and(|f| !f.optional && fits(&f.ty, &lits) == Some(false))
+                })
+                .collect();
+            assert_eq!(all_of(&t, "f", &set), by_rule, "all {} {set:?}", print(&t));
+        }
+    }
+
+    /// Without (F5 4.5) of a union, which keeps a variant with no test when
+    /// its literal set for a key of T's misses T's set, and makes the tag of
+    /// the variants kept from the union's, gives what the rule gives: each
+    /// variant that surely fits T goes, and the union of the rest is made
+    /// anew (review of #766).
+    #[test]
+    fn without_keeps_the_rule() {
+        let mut g = Gen(29);
+        let extra = ["", ", v: int", ", v?: \"x\" | null", ", w: string"];
+        for _ in 0..300 {
+            let n = 2 + g.next(8);
+            let recs: Vec<Arc<Rec>> = (0..n)
+                .map(|i| {
+                    let more = if g.next(3) == 0 {
+                        format!(" | \"u{i}\"")
+                    } else {
+                        String::new()
+                    };
+                    let e = extra[g.next(extra.len())];
+                    ty(&format!("{{tag: \"t{i}\"{more}{e}}}")).map.unwrap()
+                })
+                .collect();
+            let Some(u) = Ty::of_variants(recs) else {
+                continue;
+            };
+            let tags: Vec<String> = (0..n)
+                .filter(|_| g.next(3) == 0)
+                .map(|i| format!("\"t{i}\""))
+                .chain(["\"zz\"".to_string()])
+                .collect();
+            let probe = match g.next(3) {
+                0 => format!("{{tag: {}, ...}}", tags.join(" | ")),
+                1 => format!("{{tag: {}, v: int, ...}}", tags.join(" | ")),
+                _ => format!("{{tag: {}}}", tags.join(" | ")),
+            };
+            let x = ty(&probe);
+            let kept: Vec<Arc<Rec>> = u
+                .variant_arcs()
+                .into_iter()
+                .filter(|v| {
+                    fits(
+                        &Ty {
+                            map: Some(v.clone()),
+                            ..Ty::default()
+                        },
+                        &x,
+                    ) != Some(false)
+                })
+                .collect();
+            let by_rule = if kept.len() == n {
+                u.clone()
+            } else {
+                u.with_variants_within(kept, None)
+            };
+            assert_eq!(without(&u, &x), by_rule, "{} without {probe}", print(&u));
+        }
+    }
+
+    /// A stop in the middle of a loop over the parts of a type ends the
+    /// operation, which gives a cheap stand-in that no one reads: the tag of
+    /// records whose last literal set is large, and the Join of a record of
+    /// many optional fields with one of half as many (review of #766).
+    #[test]
+    fn a_stop_ends_the_work_in_progress() {
+        use crate::check::clock::stop_after;
+        let field = |ty: Ty, optional: bool| Field {
+            ty,
+            optional,
+            doc: Default::default(),
+        };
+        // find_tag: the stop comes inside the 2,048 literals of the last
+        // record, after the test of each record has passed.
+        let small = ty("{tag: \"a\"}").map.unwrap();
+        let names: Vec<String> = (0..2048).map(|i| format!("b{i}")).collect();
+        let mut fields = BTreeMap::new();
+        fields.insert(
+            "tag".to_string(),
+            field(Ty::lits(names.iter().map(|s| s.as_str())), false),
+        );
+        let big = Rec::new(fields, Ty::never());
+        assert_eq!(find_tag(&[&small, &big]).as_deref(), Some("tag"));
+        {
+            let _c = stop_after(100);
+            assert_eq!(find_tag(&[&small, &big]), None);
+        }
+        // Join: the record of 4,096 optional fields and the one of 2,048
+        // other keys take the shortcut onto the larger's fields; the stop
+        // comes in the scan that tests it, and the Join is the larger's
+        // fields alone.
+        let rec = |tag: &str, n: usize| {
+            let fs: BTreeMap<String, Field> = (0..n)
+                .map(|i| (format!("{tag}{i}"), field(Ty::int(), true)))
+                .collect();
+            Ty::rec(Rec::new(fs, Ty::never()))
+        };
+        let (a, b) = (rec("a", 4096), rec("b", 2048));
+        assert_eq!(join(&a, &b).map.unwrap().fields.len(), 6144);
+        {
+            let _c = stop_after(100);
+            assert_eq!(join(&a, &b).map.unwrap().fields.len(), 4096);
+        }
+    }
+
+    /// The short print of a type, which stops at its 65th code point, is
+    /// the start of the whole print, for random types with long and
+    /// multibyte text and for tagged unions (review of #766).
+    #[test]
+    fn the_short_print_is_the_start_of_the_print() {
+        let mut g = Gen(31);
+        for _ in 0..2000 {
+            let mut t = rand_ty(&mut g, 2);
+            if g.next(3) == 0 {
+                let mut u = Ty::rec(rand_rec(&mut g, 1, Some(0)));
+                for i in 1..1 + g.next(4) {
+                    if let Some(x) = unite(&u, &Ty::rec(rand_rec(&mut g, 1, Some(i)))) {
+                        u = x;
+                    }
+                }
+                t = join(&t, &u);
+            }
+            let whole: String = print(&t).chars().take(65).collect();
+            assert_eq!(print_short(&t), whole);
         }
     }
 }

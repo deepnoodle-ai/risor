@@ -237,14 +237,14 @@ func hasRef(rs []*Named, n *Named) bool {
 // identical reports whether two types are the same as written: the same
 // alternatives, each reference the same reference, and each part
 // identical. Nothing is unfolded. It decides when a pair is met again.
-func identical(a, b *Type) bool {
+func identical(m *Meter, a, b *Type) bool {
 	if a == b {
 		return true
 	}
 	if a.any != b.any || a.null != b.null || a.boolean != b.boolean || a.num != b.num || a.str != b.str {
 		return false
 	}
-	if !eqStrings(a.lits, b.lits) || !eqStrings(a.opaque, b.opaque) || !eqStrings(a.vars, b.vars) {
+	if !eqStrings(m, a.lits, b.lits) || !eqStrings(m, a.opaque, b.opaque) || !eqStrings(m, a.vars, b.vars) {
 		return false
 	}
 	if len(a.refs) != len(b.refs) {
@@ -255,7 +255,7 @@ func identical(a, b *Type) bool {
 			return false
 		}
 	}
-	if (a.list == nil) != (b.list == nil) || (a.list != nil && !identical(a.list, b.list)) {
+	if (a.list == nil) != (b.list == nil) || (a.list != nil && !identical(m, a.list, b.list)) {
 		return false
 	}
 	if (a.rec == nil) != (b.rec == nil) || (a.uni == nil) != (b.uni == nil) {
@@ -266,25 +266,27 @@ func identical(a, b *Type) bool {
 			return false
 		}
 		for i := range a.uni.Variants {
-			if !identicalRec(a.uni.Variants[i], b.uni.Variants[i]) {
+			m.Tick()
+			if !identicalRec(m, a.uni.Variants[i], b.uni.Variants[i]) {
 				return false
 			}
 		}
 		return true
 	}
-	return a.rec == nil || identicalRec(a.rec, b.rec)
+	return a.rec == nil || identicalRec(m, a.rec, b.rec)
 }
 
-func identicalRec(a, b *Record) bool {
+func identicalRec(m *Meter, a, b *Record) bool {
 	if a == b {
 		return true
 	}
-	if len(a.Fields) != len(b.Fields) || !identical(a.Rest, b.Rest) {
+	if len(a.Fields) != len(b.Fields) || !identical(m, a.Rest, b.Rest) {
 		return false
 	}
 	for i, f := range a.Fields {
+		m.Tick()
 		g := b.Fields[i]
-		if f.Key != g.Key || f.Optional != g.Optional || !identical(f.Type, g.Type) {
+		if f.Key != g.Key || f.Optional != g.Optional || !identical(m, f.Type, g.Type) {
 			return false
 		}
 	}
@@ -361,15 +363,15 @@ type boolKey struct {
 // memo: each type has a list or a record, whose parts may be shared, and
 // neither has a reference at any depth, so the pair enters no pair (12.5)
 // and its result depends on the two types alone.
-func memoOK(a, b *Type) bool {
-	return (a.list != nil || a.rec != nil) && (b.list != nil || b.rec != nil) && !hasDeepRefs(a) && !hasDeepRefs(b)
+func memoOK(m *Meter, a, b *Type) bool {
+	return (a.list != nil || a.rec != nil) && (b.list != nil || b.rec != nil) && !hasDeepRefs(m, a) && !hasDeepRefs(m, b)
 }
 
 type pairT struct{ a, b *Type }
 
 func (c *rctx) find(st []pairT, a, b *Type) bool {
 	for i := len(st) - 1; i >= 0; i-- {
-		if identical(st[i].a, a) && identical(st[i].b, b) {
+		if identical(c.m, st[i].a, a) && identical(c.m, st[i].b, b) {
 			return true
 		}
 	}
@@ -436,7 +438,7 @@ func (c *rctx) joinRefsAt(a, b *Type) (*Type, bool) {
 	if a.incomplete() || b.incomplete() {
 		return c.lazyJoin(a, b), false
 	}
-	if identical(a, b) {
+	if identical(c.m, a, b) {
 		return a, false
 	}
 	if c.surely(a, b) {
@@ -497,7 +499,7 @@ func (c *rctx) equal(a, b *Type) bool {
 		return true
 	}
 	if len(a.refs) == 0 && len(b.refs) == 0 {
-		if !memoOK(a, b) {
+		if !memoOK(c.m, a, b) {
 			return c.equalPlain(a, b)
 		}
 		if c.memoFirst() {
@@ -514,7 +516,7 @@ func (c *rctx) equal(a, b *Type) bool {
 		c.boolMemo[k] = r
 		return r
 	}
-	if identical(a, b) {
+	if identical(c.m, a, b) {
 		return true
 	}
 	if a.incomplete() || b.incomplete() {

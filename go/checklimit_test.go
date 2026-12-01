@@ -10,6 +10,8 @@ import (
 
 	risor "github.com/deepnoodle-ai/risor/go/v3"
 	"github.com/deepnoodle-ai/risor/go/v3/internal/assert"
+	"github.com/deepnoodle-ai/risor/go/v3/internal/check"
+	"github.com/deepnoodle-ai/risor/go/v3/internal/types"
 )
 
 // doubling is the const lines of a record of leaf shared twice at each of n
@@ -265,8 +267,11 @@ func TestCheckCancel(t *testing.T) {
 	defer stop()
 	_, err = env.CheckContext(live, quick)
 	assert.NoError(t, err)
-	// Cancelled during the check, of a program that takes seconds.
+	// Cancelled during the check, of a program that takes seconds, with
+	// the declarations it is written for.
 	slow := slowCheck()[0]
+	slowEnv, err := risor.NewEnv(risor.VarRecord(slow.env))
+	assert.NoError(t, err)
 	x, err := risor.Parse(slow.src)
 	assert.NoError(t, err)
 	for _, compile := range []bool{false, true} {
@@ -274,9 +279,9 @@ func TestCheckCancel(t *testing.T) {
 		timer := time.AfterFunc(30*time.Millisecond, cancel)
 		t0 := time.Now()
 		if compile {
-			_, err = env.CompileContext(ctx, x)
+			_, err = slowEnv.CompileContext(ctx, x)
 		} else {
-			_, err = env.CheckContext(ctx, x)
+			_, err = slowEnv.CheckContext(ctx, x)
 		}
 		d := time.Since(t0)
 		timer.Stop()
@@ -326,4 +331,37 @@ func TestAssistPastCheckDeadline(t *testing.T) {
 	}
 	assert.True(t, d < bound, d)
 	assert.Equal(t, risor.AssistPanics(), faults)
+}
+
+// A stop that comes after the rules of a check have been applied, while
+// its result is assembled, ends the check too (20.8 item 4): the check
+// gives check-limit, and hover its empty result, not the result of the
+// work done. The hook waits there for the deadline.
+func TestStopWhileResultAssembled(t *testing.T) {
+	env, err := risor.NewEnv(risor.Var("x", "any"), risor.Limits{CheckDeadline: 100 * time.Millisecond})
+	assert.NoError(t, err)
+	src := "[x.a, x.b, x.c ?? 1]"
+	x, err := risor.Parse(src)
+	assert.NoError(t, err)
+	defer func() { check.AfterRun = nil }()
+	// The timer sets the meter's flag from another goroutine: wait until a
+	// test of the meter sees it.
+	seen := func(m *types.Meter) (yes bool) {
+		defer func() { yes = recover() != nil }()
+		m.Tick()
+		return false
+	}
+	check.AfterRun = func(m *types.Meter) {
+		for t0 := time.Now(); !seen(m) && time.Since(t0) < 5*time.Second; {
+			time.Sleep(time.Millisecond)
+		}
+	}
+	_, err = env.Check(x)
+	stopped(t, err, "deadline")
+	assert.True(t, env.Hover(src, risor.Pos{Line: 1, Column: 2}) == nil)
+	// With no stop, the same check passes, and hover has a result.
+	check.AfterRun = nil
+	_, err = env.Check(x)
+	assert.NoError(t, err)
+	assert.True(t, env.Hover(src, risor.Pos{Line: 1, Column: 2}) != nil)
 }

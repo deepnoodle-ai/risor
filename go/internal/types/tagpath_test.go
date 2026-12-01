@@ -35,7 +35,7 @@ func sameShape(a, b *Type) string {
 		// does.
 		for i, f := range a.rec.Fields {
 			g := b.rec.Fields[i]
-			if f.Doc != g.Doc || hasDocs(f.Type) != hasDocs(g.Type) {
+			if f.Doc != g.Doc || hasDocs(nil, f.Type) != hasDocs(nil, g.Type) {
 				return fmt.Sprintf("descriptions of %s", f.Key)
 			}
 		}
@@ -102,17 +102,36 @@ type unionGen struct {
 func newUnionGen(seed int64) *unionGen {
 	doc := Rec([]Field{{Key: "d", Type: Int, Doc: "a description"}}, nil)
 	return &unionGen{
-		rng:    rand.New(rand.NewSource(seed)),
-		shared: []*Type{Int, String, Lit("x"), Lit("y"), Rec([]Field{{Key: "p", Type: Int}}, nil), doc, Lit("x", "y")},
+		rng: rand.New(rand.NewSource(seed)),
+		shared: []*Type{Int, String, Lit("x"), Lit("y"), Rec([]Field{{Key: "p", Type: Int}}, nil), doc, Lit("x", "y"),
+			innerUnion(true)},
 	}
 }
 
+// innerUnion is a union for a field of a variant, with a description or
+// none: the two are the same by structure.
+func innerUnion(doc bool) *Type {
+	d := ""
+	if doc {
+		d = "an inner description"
+	}
+	return MapOfVariants([]*Record{
+		Rec([]Field{{Key: "d", Type: Int, Doc: d}, {Key: "t", Type: Lit("i")}}, nil).rec,
+		Rec([]Field{{Key: "t", Type: Lit("j")}}, nil).rec,
+	})
+}
+
 func (g *unionGen) fieldType() *Type {
-	switch g.rng.Intn(4) {
+	switch g.rng.Intn(6) {
 	case 0: // equal to a shared one, made apart
 		return Lit([]string{"x", "y", "zz"}[g.rng.Intn(3)])
 	case 1:
 		return Rec([]Field{{Key: "p", Type: Int}}, nil)
+	case 2: // the same by structure as a shared one with a description
+		if g.rng.Intn(2) == 0 {
+			return Rec([]Field{{Key: "d", Type: Int}}, nil)
+		}
+		return innerUnion(false)
 	}
 	return g.shared[g.rng.Intn(len(g.shared))]
 }
@@ -397,5 +416,27 @@ func TestNarrowingChainKeepsStats(t *testing.T) {
 			t.Fatalf("after dropping a%d: %s", i, d)
 		}
 		x = got
+	}
+}
+
+// The case of the review: variants "b" and "d" whose payloads are one
+// union with a description, and a variant "a" inserted before them whose
+// payload is the same by structure with none. The flat is made in the
+// order of the tags, so its payload is "a"'s, as uniteMap makes it.
+func TestUniteInsertKeepsTheFlatsDescriptions(t *testing.T) {
+	v := func(tag string, doc bool) *Type {
+		return Rec([]Field{{Key: "k", Type: Lit(tag)}, {Key: "v", Type: innerUnion(doc)}}, nil)
+	}
+	x := Unite(v("b", true), v("d", true))
+	if x.uni == nil {
+		t.Fatal("no union")
+	}
+	for _, doc := range []bool{false, true} {
+		got := Unite(x, v("a", doc))
+		var want *Type
+		plain(func() { want = Unite(x, v("a", doc)) })
+		if d := sameShape(got, want); d != "" {
+			t.Fatalf("doc %v: %s", doc, d)
+		}
 	}
 }

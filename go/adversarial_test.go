@@ -691,10 +691,26 @@ func TestAdversarialCheckCost(t *testing.T) {
 		{"match of a tag with a field for each variant", []risor.Decl{risor.Var("x", "any")},
 			"type Un = " + gen(2000, func(i int) string { return fmt.Sprintf(`{k: "a%d", v%d: int}`, i, i) }, " | ") + "; const u = x as Un; " +
 				"match u.k {" + gen(2000, func(i int) string { return fmt.Sprintf(`"a%d" => u.v%d`, i, i) }, ", ") + "}", false},
+		// A read by a computed key joined the field types one at a time,
+		// each Join copying the literal set or the record so far: 10 s for
+		// 55,000 literal fields, over 30 s for 45,000 record fields.
+		{"computed-key read of literal fields", []risor.Decl{risor.Var("s", "string")},
+			"const r = {" + gen(55000, func(i int) string { return fmt.Sprintf(`k%d: "a%d"`, i, i) }, ", ") + "}; r?.[s]", false},
+		{"computed-key read of record fields", []risor.Decl{risor.Var("s", "string")},
+			"const r = {" + gen(30000, func(i int) string { return fmt.Sprintf("k%d: {a%d: 1}", i, i) }, ", ") + "}; r?.[s]", false},
+		// Two paths read in turn, each under facts of its own: a replay
+		// of one dropped the memos of the other, so each read replayed
+		// every fact: 18 s.
+		{"reads in turn under two histories", []risor.Decl{risor.Var("a", "any"), risor.Var("b", "any")},
+			"const p = a as " + gen(305, func(i int) string { return fmt.Sprintf(`"x%d"`, i) }, " | ") +
+				"; const q = b as " + gen(305, func(i int) string { return fmt.Sprintf(`"y%d"`, i) }, " | ") +
+				"; if (" + gen(300, func(i int) string { return fmt.Sprintf(`p is "x%d"`, i) }, " || ") + " || " +
+				gen(300, func(i int) string { return fmt.Sprintf(`q is "y%d"`, i) }, " || ") + ") { [] } else { [" +
+				gen(8000, func(i int) string { return []string{"p", "q"}[i%2] }, ", ") + "] }", false},
 	} {
 		env, err := risor.NewEnv(tc.decls...)
 		assert.NoError(t, err, tc.name)
-		var code string
+		code := "none"
 		d, peak := checkCost(func() {
 			if tc.hover {
 				h := env.Hover(tc.src, risor.Pos{Line: 1, Column: 1})
@@ -703,11 +719,24 @@ func TestAdversarialCheckCost(t *testing.T) {
 			}
 			x, err := risor.Parse(tc.src)
 			assert.NoError(t, err, tc.name)
+			code = ""
 			if _, err := env.Check(x); err != nil {
 				code = risorErrCode(t, err)
 			}
 		})
 		t.Logf("%s: %v, %d MB, %q", tc.name, d, peak>>20, code)
+		// The check gives what it gave before it was made fast: each
+		// program passes but these, whose diagnostic is the case's point
+		// or comes with its shape. A hover has a result (above).
+		want := map[string]string{
+			"is any chain":               "always-truthy",
+			"diagnostic of a large type": "check-limit",
+			"|| chain of literals":       "always-truthy",
+		}[tc.name]
+		if tc.hover {
+			want = "none"
+		}
+		assert.Equal(t, code, want, tc.name)
 		// The race detector slows the checker several times over, and its
 		// shadow memory and GC timing make the heap sample unsteady: under
 		// it the time bound is wider and the heap is not bounded.

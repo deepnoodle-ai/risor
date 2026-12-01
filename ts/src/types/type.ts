@@ -250,6 +250,7 @@ function unfoldSome(t: Alts, which: (r: Ref) => boolean): Type {
   if (keep.length === t.refs.length) return t;
   let out: Type = withRefs(t, keep);
   for (const r of t.refs) {
+    tick();
     if (!which(r)) continue;
     if (r.def === undefined) throw new IncompleteRef(`${r.name} is not complete`);
     if (!isAny(out)) out = mergeKinds(out as Alts, r.def);
@@ -287,7 +288,8 @@ export function hasRefDeep(t: Type): boolean {
   if (m !== undefined) return m;
   let out = t.refs !== undefined;
   if (!out && t.list) out = hasRefDeep(t.list);
-  if (!out && t.map) out = recHasRef(t.map) || (t.union !== undefined && t.union.variants.some(recHasRef));
+  // A union's answer is kept by the union: a union grown by one variant from another is not scanned again.
+  if (!out && t.map) out = recHasRef(t.map) || (t.union !== undefined && unionHasRef(t.union));
   refDeepMemo.set(t, out);
   return out;
 }
@@ -332,6 +334,7 @@ export function someReachable(t: Type | readonly Type[], visit: (x: Type) => boo
     if (x.list) push(x.list);
     const recs = x.union ? x.union.variants : x.map ? [x.map] : [];
     for (const r of recs) {
+      tick();
       if (seen.has(r)) continue;
       seen.add(r);
       for (const f of r.fields.values()) {
@@ -341,6 +344,7 @@ export function someReachable(t: Type | readonly Type[], visit: (x: Type) => boo
       push(r.rest);
     }
     for (const r of x.refs ?? []) {
+      tick();
       if (seen.has(r) || r.def === undefined) continue;
       seen.add(r);
       push(r.def);
@@ -506,16 +510,17 @@ export function sortedKeys(r: Rec): string[] {
 }
 
 const printedVariants = new WeakMap<Union, readonly Rec[]>();
-const leastTagMemo = new WeakMap<Rec, string>();
+/** By tag set: a record is a variant of unions of different tags, and its least string is of the set. */
+const leastTagMemo = new WeakMap<ReadonlySet<string>, string>();
 
 /** The least string of a variant's tag set (f05 2.4). */
 function leastTag(v: Rec, tag: string): string {
-  let s = leastTagMemo.get(v);
+  const set = tagSetOf(v, tag);
+  let s = leastTagMemo.get(set);
   if (s === undefined) {
-    const set = tagSetOf(v, tag);
     ticks(set.size);
     for (const x of set) if (s === undefined || compareText(x, s) < 0) s = x;
-    leastTagMemo.set(v, s!);
+    leastTagMemo.set(set, s!);
   }
   return s!;
 }
@@ -839,6 +844,8 @@ function joinRecAfter(a: Rec, b: Rec): Rec | null {
   let fields: FieldView;
   if (add.length === 0) fields = av ?? FieldView.of(a.fields);
   else {
+    // A test above may run a host's signal getter, whose Join can extend the line: then the general Join.
+    if (av !== null && av.hi !== av.line.hi) return null;
     const base = av ?? FieldView.of(a.fields);
     base.line.pushBack(add);
     fields = new FieldView(base.line, base.lo, base.line.hi);
@@ -869,6 +876,8 @@ function joinRecBefore(a: Rec, b: Rec): Rec | null {
     add.push([k, oneSide(fa, b.rest)]);
   }
   const rest = join(a.rest, b.rest);
+  // As in joinRecAfter: a Join run by a test above may have extended the line at its front.
+  if (bv !== null && bv.lo !== bv.line.lo) return null;
   const base = bv ?? FieldView.of(b.fields);
   base.line.pushFront(add);
   const out: Rec = { fields: new FieldView(base.line, base.line.lo, base.hi), rest };
@@ -1457,9 +1466,12 @@ function fits0(s: Alts, t: Alts): Fit {
     if (!t.map) return 0;
     // f05 4.2: each variant of S fits some variant of T; it uses any only when it fits none without.
     const tv = variantsOf(t);
-    for (const sv of variantsOf(s)) {
+    const sv0 = variantsOf(s);
+    const owners = t.union !== undefined && sv0.length > 2 && tv.length > 2 ? tagOwners(t.union) : null;
+    for (const sv of sv0) {
       let best: Fit = 0;
-      for (const v of tv) {
+      const cands = owners === null ? tv : (tagCandidates(sv, t.union!.tag, owners) ?? tv);
+      for (const v of cands) {
         tick();
         const f = fitsRec(sv, v);
         if (f === 1) {
@@ -1901,20 +1913,23 @@ export function recordValues(r: Rec): Type {
 }
 
 /**
- * recordValues, tested for size as it is built (05 20.7, a read by a computed
- * key): null when a Join of the fold passes the limit, and the fold stops
- * there. A rest joined into each key of one record only can make V larger
- * than the record.
+ * V of a read by a computed key (05 20.7): the Join of every field type, one
+ * field at a time in the code point order of the keys, and the rest last,
+ * tested for size after each Join. null when a Join on the way passes the
+ * limit, and the fold stops there, even where a later part (any) would bring
+ * V back under it. A rest joined into each key of one record only can make V
+ * larger than the record. A literal set grows at the tip of its line at each
+ * Join (unionLits), so a wide record of literal types is folded in linear work.
  */
 export function recordValuesWithin(r: Rec): Type | null {
-  let t = r.rest;
-  if (typeSize(t) > SIZE_LIMIT) return null;
-  for (const f of r.fields.values()) {
+  let t: Type = NEVER;
+  for (const k of sortedKeys(r)) {
     tick();
-    t = join(t, f.type);
+    t = join(t, r.fields.get(k)!.type);
     if (typeSize(t) > SIZE_LIMIT) return null;
   }
-  return t;
+  t = join(t, r.rest);
+  return typeSize(t) > SIZE_LIMIT ? null : t;
 }
 
 // ---- Equality ------------------------------------------------------------------------
@@ -2369,6 +2384,9 @@ function cutRecord(w: CutWriter, r: Rec): void {
 export class PrintKeys {
   private readonly ids = new WeakMap<object, number>();
   private readonly table = new Map<string, number>();
+  /** Unions by the hash of the set of their variants' keys (unionKey). */
+  private readonly unions = new Map<number, Union[]>();
+  private readonly unionHash = new WeakMap<Union, number>();
 
   private intern(k: string): number {
     let n = this.table.get(k);
@@ -2386,7 +2404,7 @@ export class PrintKeys {
     if (t.num) parts.push(t.num);
     if (t.str) parts.push(t.str === "string" ? "string" : "#" + this.lits(t.str));
     if (t.list) parts.push("#" + this.of(t.list) + "[]");
-    if (t.union) for (const v of variantsPrinted(t)) parts.push("#" + this.rec(v));
+    if (t.union) parts.push("#U" + this.unionKey(t.union));
     else if (t.map) parts.push("#" + this.rec(t.map));
     if (t.opaque) for (const n of [...t.opaque].sort(compareText)) parts.push(n.charCodeAt(0) === 0xffff ? n.slice(1) : n);
     if (t.refs) for (const r of t.refs) parts.push(r.name);
@@ -2394,6 +2412,53 @@ export class PrintKeys {
     const n = this.intern(parts.length === 0 ? "never" : parts.join("\u0000"));
     this.ids.set(t, n);
     return n;
+  }
+
+  /**
+   * A union: one number for each set of variants' keys. The text of a union is
+   * its variants' texts in an order fixed by the set (f05 2.4), so two unions
+   * print alike when their sets of keys are one. A union grown from another
+   * (uniteGrow) has the hash of that one's set and its added variants', so a
+   * chain of unions each one variant larger is keyed in constant work each.
+   */
+  private unionKey(u: Union): number {
+    const m = this.ids.get(u);
+    if (m !== undefined) return m;
+    const g = grownFrom.get(u);
+    const from = g === undefined ? undefined : this.unionHash.get(g.from);
+    let h = from ?? 0;
+    for (const v of from === undefined ? u.variants : g!.added) {
+      tick();
+      h = (h + mix(0x55, this.rec(v))) | 0;
+    }
+    this.unionHash.set(u, h);
+    const same = this.unions.get(h);
+    if (same !== undefined) {
+      for (const w of same) if (this.sameKeys(u, w)) {
+        const n = this.ids.get(w)!;
+        this.ids.set(u, n);
+        return n;
+      }
+    }
+    const n = this.intern("\u0002" + this.table.size);
+    if (same === undefined) this.unions.set(h, [u]);
+    else same.push(u);
+    this.ids.set(u, n);
+    return n;
+  }
+
+  private sameKeys(a: Union, b: Union): boolean {
+    if (a.variants.length !== b.variants.length) return false;
+    const keys = new Set<number>();
+    for (const v of b.variants) {
+      tick();
+      keys.add(this.rec(v));
+    }
+    for (const v of a.variants) {
+      tick();
+      if (!keys.has(this.rec(v))) return false;
+    }
+    return true;
   }
 
   /** A literal set: its strings in printing order. */
@@ -2473,6 +2538,7 @@ export function unionParts(xs: Type[]): Type[] {
     for (const k of ks) count.set(k, (count.get(k) ?? 0) + 1);
   };
   for (const x of xs) {
+    tick();
     if (isAny(x)) continue;
     add(kindsOf(withoutRefs(x)));
     for (const r of x.refs ?? []) if (r.def !== undefined) add(kindsOf(r.def));
@@ -2786,6 +2852,57 @@ function withoutByTag(x: Alts & { union: Union; map: Rec }, tm: Alts, facts: boo
 
 // ---- tagged unions (package F5, f05 2) ----------------------------------------------
 
+const ownersMemo = new WeakMap<Union, ReadonlyMap<string, Rec> | null>();
+
+/** The variant of each tag string of a union; null when a variant's tag is not a literal set it requires. */
+function tagOwners(u: Union): ReadonlyMap<string, Rec> | null {
+  const known = ownersMemo.get(u);
+  if (known !== undefined) return known;
+  let out: Map<string, Rec> | null = new Map();
+  for (const v of u.variants) {
+    tick();
+    const f = v.fields.get(u.tag);
+    const set = f === undefined || f.optional || f.fill !== undefined ? null : litSetOnly(f.type);
+    if (set === null) {
+      out = null;
+      break;
+    }
+    for (const x of set) {
+      tick();
+      if (out.has(x)) {
+        out = null;
+        break;
+      }
+      out.set(x, v);
+    }
+    if (out === null) break;
+  }
+  ownersMemo.set(u, out);
+  return out;
+}
+
+/**
+ * The variants of a union that a record may fit (fitsRec), found by its tag;
+ * null when they are not found so. Each variant requires its tag with a
+ * literal set: a record that lacks the key or has it optional fits none, and
+ * a record whose tag is a literal set S fits only a variant whose set holds
+ * all of S, which is the one variant that owns S's strings, if one does.
+ */
+function tagCandidates(r: Rec, tag: string, owners: ReadonlyMap<string, Rec>): readonly Rec[] | null {
+  const f = r.fields.get(tag);
+  if (f === undefined || f.optional) return [];
+  const set = litSetOnly(f.type);
+  if (set === null || set.size === 0) return null;
+  let w: Rec | undefined;
+  for (const x of set) {
+    tick();
+    const o = owners.get(x);
+    if (o === undefined || (w !== undefined && o !== w)) return [];
+    w = o;
+  }
+  return [w!];
+}
+
 /** The variants of a map alternative: of a union, its variants; of a record, that record. */
 export function variantsOf(t: Alts): readonly Rec[] {
   if (t.union) return t.union.variants;
@@ -2812,6 +2929,7 @@ function litSetOnly(t: Type): ReadonlySet<string> | null {
  */
 export function findTag(recs: readonly Rec[]): string | null {
   if (recs.length < 2) return null;
+  ticks(recs[0].fields.size);
   const keys = [...recs[0].fields.keys()].sort(compareText);
   for (const k of keys) {
     const seen = new Set<string>();

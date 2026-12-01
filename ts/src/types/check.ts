@@ -25,7 +25,7 @@ import {
 } from "./type.ts";
 import type { Alts, Field, Fit, Rec, Type, Union } from "./type.ts";
 import { CATALOG } from "../generated/messages.ts";
-import { CheckStop, tick, ticks } from "./budget.ts";
+import { CheckStop, tick, tickNode, ticks } from "./budget.ts";
 import type { StopTemplate } from "./budget.ts";
 
 /** A signature the checker calls (13.1). */
@@ -75,11 +75,11 @@ export interface CheckResult {
   sites: Site[];
   diagnostics: Diagnostic[];
   /** Spans of nodes at a `dynamic` site, for the class of a run failure (18.3). */
-  dynamicSpans: Set<number>;
+  dynamicSpans: Set<SpanKey>;
   /** Spans of the nodes that hold a `host` site (18.3, 18.5: `function-error`). */
-  hostSpans: Set<number>;
+  hostSpans: Set<SpanKey>;
   /** Spans of the nodes that hold a `value` site (f04 6.6: a failed `as`). */
-  valueSpans: Set<number>;
+  valueSpans: Set<SpanKey>;
   /** Package F12: the type of each node checked, and of each slot, for assist (f12 3). */
   types: ReadonlyMap<object, Type>;
   slotTypes: readonly (Type | undefined)[];
@@ -244,9 +244,23 @@ class FirstTypes implements ReadonlyMap<object, Type> {
   }
 }
 
-/** A span as one number: offsets are below 2^22 (01 2.1 item 4), so start and end fit a safe integer. */
-export function spanKey(s: Span): number {
-  return s.start * 4194304 + s.end;
+/** A span as one value, equal for equal spans (spanKey). */
+export type SpanKey = number | string;
+
+const SPAN_PACK = 67_108_864;
+
+/**
+ * A span as one value: two spans have one key when their starts and ends are
+ * equal. Offsets of a parsed source are at most 1,048,576 (01 2.1 item 4; the
+ * source limit cannot be raised, 03 3.6.1), but a host may compile a tree it
+ * built, with any offsets. Offsets from 0 to 2^26 - 1 are packed into one
+ * number, exactly, since 2^52 is below 2^53; any other span has a text key.
+ */
+export function spanKey(s: Span): SpanKey {
+  const { start, end } = s;
+  return start >= 0 && start < SPAN_PACK && end >= 0 && end < SPAN_PACK && Number.isInteger(start) && Number.isInteger(end)
+    ? start * SPAN_PACK + end
+    : `${start}:${end}`;
 }
 
 /** The type of the error value (14.2). */
@@ -322,6 +336,9 @@ export function check(program: A.Program, res: Resolution, env: CheckEnv, expect
     // 05 20.8 item 5: the first test is made before any node, so a deadline of zero fails every check.
     tick();
     t = c.program(program, expected, entryExpected);
+    // The result is made inside the stop's bounds, each loop tested, and the last test is made after it: a
+    // stop that comes while it is made still fails the check (05 20.8 item 4).
+    return finish(c, t, staticDiags, source);
   } catch (e) {
     if (e instanceof CheckStop) {
       // 05 20.8 item 4: the check ends; its diagnostics are this one alone, with no span.
@@ -343,9 +360,15 @@ export function check(program: A.Program, res: Resolution, env: CheckEnv, expect
     diags.sort((a, b) => a.span!.start - b.span!.start || a.span!.end - b.span!.end || cmp(a.code, b.code));
     return { type: NEVER, sites: [], diagnostics: diags, dynamicSpans: new Set(), hostSpans: new Set(), valueSpans: new Set(), types: c.typesOf(), slotTypes: c.slotTypesOf(), entryTypes: c.entryTypesOf() };
   }
+}
+
+/** The result of a check that ended: its diagnostics and sites, each listed once, in order. */
+function finish(c: Checker, t: Type, staticDiags: Diagnostic[], source: Source | undefined): CheckResult {
   const diags: Diagnostic[] = [...staticDiags];
+  ticks(staticDiags.length);
   const seen = new Set(staticDiags.map((d) => `${d.code}:${d.span!.start}:${d.span!.end}`));
   for (const d of c.diags) {
+    tick();
     const k = `${d.code}:${d.span.start}:${d.span.end}`;
     if (seen.has(k)) continue;
     seen.add(k);
@@ -353,14 +376,16 @@ export function check(program: A.Program, res: Resolution, env: CheckEnv, expect
     if (d.class !== undefined) out.class = d.class;
     diags.push(out);
   }
+  ticks(diags.length);
   diags.sort((a, b) => a.span!.start - b.span!.start || a.span!.end - b.span!.end || cmp(a.code, b.code));
   // The sites seen, by class: a site of a class at a span is listed once.
-  const siteSeen = new Map<string, Set<number>>();
+  const siteSeen = new Map<string, Set<SpanKey>>();
   const sites: Site[] = [];
-  const dynamicSpans = new Set<number>();
-  const hostSpans = new Set<number>();
-  const valueSpans = new Set<number>();
+  const dynamicSpans = new Set<SpanKey>();
+  const hostSpans = new Set<SpanKey>();
+  const valueSpans = new Set<SpanKey>();
   for (const s of c.sites) {
+    tick();
     const k = spanKey(s.span);
     if (s.class === "dynamic") {
       dynamicSpans.add(k);
@@ -376,11 +401,16 @@ export function check(program: A.Program, res: Resolution, env: CheckEnv, expect
     s.owners = NO_OWNERS;
     sites.push(s);
   }
+  ticks(sites.length);
   sites.sort((a, b) => a.span.start - b.span.start || a.span.end - b.span.end || cmp(a.class, b.class));
   // A callback's result is at a `dynamic` site on the lambda's body (18.3).
-  const extra: number[] = [];
-  for (const { body, call } of c.callbacks) if (dynamicSpans.has(spanKey(body))) extra.push(spanKey(call));
+  const extra: SpanKey[] = [];
+  for (const { body, call } of c.callbacks) {
+    tick();
+    if (dynamicSpans.has(spanKey(body))) extra.push(spanKey(call));
+  }
   for (const k of extra) dynamicSpans.add(k);
+  tickNode();
   return { type: t, sites, diagnostics: diags, dynamicSpans, hostSpans, valueSpans, types: c.typesOf(), slotTypes: c.slotTypesOf(), entryTypes: c.entryTypesOf() };
 }
 
@@ -1183,7 +1213,7 @@ class Checker {
 
   synth(e: A.Expr, f: Facts): Type {
     // 05 20.8 item 3: the deadline and the signal are tested at each node.
-    tick();
+    tickNode();
     // f17 12.5 item 7: a computation past the bound is on the innermost node whose check is in progress.
     const t = at(e.span, () => this.synth0(e, f));
     this.setType(e, t);
@@ -1213,6 +1243,7 @@ class Checker {
         return this.ident(e, f);
       case "Template":
         for (const part of e.parts) {
+          tick();
           if (typeof part === "string") continue;
           this.rendered(part, this.synth(part, f), [e.span]);
         }
@@ -1425,7 +1456,7 @@ class Checker {
     }
     let t = this.synth(x, f);
     for (let i = spine.length - 1; i >= 0; i--) {
-      tick();
+      tickNode();
       const n = spine[i];
       const a = t;
       t = at(n.span, () => (n.kind === "As" ? this.asOp(n, a) : this.binaryOp(n, a, f)));
@@ -1598,7 +1629,7 @@ class Checker {
     let acc = new TypeAcc();
     acc.add(this.synth(c, facts));
     for (let k = conds.length - 1; k >= 0; k--) {
-      tick();
+      tickNode();
       // `c ? a : b` is Join(A, B) (11.1): the branch is the left operand.
       // A computation past the bound is on the innermost Cond whose Join it is (f17 12.5 item 7).
       at(conds[k].span, () => acc.add(thens[k], true));
@@ -1791,7 +1822,7 @@ class Checker {
       let path: string | null = x.kind === "Ident" ? this.pathOf(x) : null;
       let recvSpan: Span = x.span;
       for (const s of fr.steps) {
-        tick();
+        tickNode();
         const optional = (s as A.Member | A.Index | A.MethodCall).optional;
         if (hasNull(cur)) {
           if (optional) skipped = true;
@@ -1877,7 +1908,7 @@ class Checker {
       cur = elem;
       let recvSpan = p.starSpan;
       for (const s of p.reads) {
-        tick();
+        tickNode();
         if (s.kind === "Each") {
           if (isNever(cur) && !failed) {
             // A later star on never: its elements are never, nothing is reported.
@@ -2368,6 +2399,8 @@ class Checker {
 
   /** e must fit T through its form (15.1). */
   private fitForm(e: A.Expr, want: Type, code: (place: Type, want: Type) => string, span?: Span, owners: Span[] = [], given?: Type): void {
+    // 05 20.8 item 3: a node fitted to what is wanted is a node checked.
+    tickNode();
     const place = span ?? e.span;
     const t = given ?? this.types.get(e) ?? NEVER;
     const fit = fits(t, want);
@@ -2423,6 +2456,7 @@ class Checker {
     type Contributor = { span: Span; type: Type; sure: boolean };
     const cs: Contributor[] = [];
     for (const en of e.entries) {
+      tick();
       if (en.kind === "Entry") {
         const key = en.key.kind === "word" ? en.key.text : (en.key as { value: string }).value;
         if (key !== tag) continue;
@@ -2439,6 +2473,7 @@ class Checker {
     }
     let first = -1;
     for (let i = cs.length - 1; i >= 0; i--) {
+      tick();
       if (cs[i].sure) {
         first = i;
         break;
@@ -2451,10 +2486,20 @@ class Checker {
     const contributors = cs.slice(first);
     const j = joinAll(contributors.map((c) => c.type));
     const v = !isAny(j) && j.str !== undefined && j.str !== "string" && kindCount(j) === 1
-      ? u.variants.find((x) => [...(j.str as ReadonlySet<string>)].every((y) => tagSetOf(x, tag).has(y)))
+      ? u.variants.find((x) => {
+        const set = tagSetOf(x, tag);
+        ticks(1 + (j.str as ReadonlySet<string>).size);
+        return [...(j.str as ReadonlySet<string>)].every((y) => set.has(y));
+      })
       : undefined;
     if (v === undefined) {
-      const tagType: Alts = { str: new Set(u.variants.flatMap((x) => [...tagSetOf(x, tag)])) };
+      const tagType: Alts = {
+        str: new Set(u.variants.flatMap((x) => {
+          const set = tagSetOf(x, tag);
+          ticks(1 + set.size);
+          return [...set];
+        })),
+      };
       for (const c of contributors) this.fitFail(code(c.type, tagType), c.span, c.type, tagType);
       return;
     }
@@ -2465,6 +2510,7 @@ class Checker {
   private fitMap(e: A.MapLit, t: Type, want: Type, r: Rec, code: (place: Type, want: Type) => string, place: Span, owners: Span[]): void {
     type Item = { written: A.Entry; key: string } | { spread: A.Spread; m: Rec | "any" | null };
     const items: Item[] = e.entries.map((en): Item => {
+      tick();
       if (en.kind === "Entry") return { written: en, key: en.key.kind === "word" ? en.key.text : (en.key as { value: string }).value };
       const m = unfold(nonnull(this.types.get(en.value) ?? NEVER));
       if (isAny(m)) return { spread: en, m: "any" };
@@ -2480,23 +2526,75 @@ class Checker {
       if (fl !== undefined) return { sure: !fl.optional, type: fl.type };
       return isNever(it.m.rest) ? null : { sure: false, type: it.m.rest };
     };
-    const keys = new Set<string>(r.fields.keys());
-    for (const it of items) {
-      if ("written" in it) keys.add(it.key);
-      else if (it.m !== null && it.m !== "any") for (const k of it.m.fields.keys()) keys.add(k);
+    // The entries that can give a key, in order: the written entries of that key and every spread. An
+    // entry written with another key gives nothing for it, so each key is found without a scan of all.
+    const writtenAt = new Map<string, number[]>();
+    const spreadAt: number[] = [];
+    const keys = new Set<string>();
+    for (const k of r.fields.keys()) {
+      tick();
+      keys.add(k);
     }
+    for (let i = 0; i < items.length; i++) {
+      tick();
+      const it = items[i];
+      if ("written" in it) {
+        keys.add(it.key);
+        const at = writtenAt.get(it.key);
+        if (at === undefined) writtenAt.set(it.key, [i]);
+        else at.push(i);
+        continue;
+      }
+      spreadAt.push(i);
+      if (it.m !== null && it.m !== "any") for (const k of it.m.fields.keys()) {
+        tick();
+        keys.add(k);
+      }
+    }
+    const givers = (k: string | null): number[] => {
+      const w = k === null ? undefined : writtenAt.get(k);
+      if (w === undefined) return spreadAt;
+      if (spreadAt.length === 0) return w;
+      const out: number[] = [];
+      let a = 0;
+      let b = 0;
+      while (a < w.length || b < spreadAt.length) {
+        tick();
+        if (b >= spreadAt.length || (a < w.length && w[a] < spreadAt[b])) out.push(w[a++]);
+        else out.push(spreadAt[b++]);
+      }
+      return out;
+    };
     // Each required field of R is surely given by some entry: else the whole of e, once.
     // f08 3.5 item 2: the least key by code point of the required fields with no entry.
-    const missing = [...r.fields].filter(([k, fl]) => !fl.optional && !items.some((it) => gives(it, k)?.sure === true)).map(([k]) => k).sort(compareText);
+    const missing: string[] = [];
+    for (const [k, fl] of r.fields) {
+      tick();
+      if (fl.optional) continue;
+      if (!givers(k).some((i) => {
+        tick();
+        return gives(items[i], k)?.sure === true;
+      })) missing.push(k);
+    }
+    ticks(missing.length);
+    missing.sort(compareText);
     if (missing.length > 0) this.say(code(t, want) === "maybe-null" ? "arg-mismatch" : code(t, want), place, "missing", { key: missing[0] });
     const reported = new Set<A.Spread>();
     const dynSpreads = new Set<A.Spread>();
+    ticks(keys.size);
     for (const k of [...[...keys].sort(compareText), null]) {
-      const gs = items.map((it) => gives(it, k));
+      tick();
+      const at = givers(k);
+      const gs = at.map((i) => {
+        tick();
+        return gives(items[i], k);
+      });
+      // The last entry that surely gives the key, as a position in `at`; the entries from it on are tested.
       let first = 0;
-      for (let i = gs.length - 1; i >= 0; i--) {
-        if (gs[i]?.sure === true) {
-          first = i;
+      for (let j = gs.length - 1; j >= 0; j--) {
+        tick();
+        if (gs[j]?.sure === true) {
+          first = j;
           break;
         }
       }
@@ -2508,10 +2606,11 @@ class Checker {
         const owner = isAny(want) ? undefined : want.refs?.find((x) => x.def !== undefined && !isAny(x.def) && x.def.map === r);
         return owner !== undefined ? refType(owner) : { map: r };
       };
-      for (let i = first; i < items.length; i++) {
-        const g = gs[i];
+      for (let j = first; j < at.length; j++) {
+        tick();
+        const g = gs[j];
         if (g === null) continue;
-        const it = items[i];
+        const it = items[at[j]];
         if ("written" in it) {
           const en = it.written;
           if (fl === undefined && isNever(r.rest)) {

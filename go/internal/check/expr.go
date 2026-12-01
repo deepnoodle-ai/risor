@@ -117,6 +117,7 @@ func (c *checker) synth0(n syntax.Node, fs facts) *types.Type {
 func (c *checker) pathOf(n syntax.Node) (path, bool) {
 	var keys []string
 	for {
+		c.mt.Tick()
 		switch t := n.(type) {
 		case *syntax.OptChain:
 			n = t.X
@@ -426,6 +427,7 @@ func (c *checker) binary(n *syntax.Binary, fs facts) *types.Type {
 	var spine []*syntax.Binary
 	var x syntax.Node = n
 	for {
+		c.mt.Tick() // the nodes of the spine; each is tested again as it is checked
 		b, ok := x.(*syntax.Binary)
 		if !ok || b.Op == "**" {
 			break
@@ -863,7 +865,7 @@ func (c *checker) cond(n *syntax.Cond, fs facts) *types.Type {
 // together (types.HasDeepRest) and no deeper than the deeper part, with t
 // within the depth limit.
 func (c *checker) plainJoin(t *types.Type) bool {
-	return !types.HasDeepRefs(t) && !types.HasDeepRest(t) && c.mt.Depth(t) <= types.MaxDepth
+	return !c.mt.HasDeepRefs(t) && !c.mt.HasDeepRest(t) && c.mt.Depth(t) <= types.MaxDepth
 }
 
 // joinAt is the Join of a and b made by the check of node n: past the pair

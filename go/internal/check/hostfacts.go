@@ -79,6 +79,7 @@ func (c *checker) someNotNull(v int, fs facts) bool {
 	}
 	nulls := fs.nullCount()
 	for i, f := range c.env.Facts {
+		c.mt.Tick() // before the filter, which may skip every fact
 		// The other members are the distinct members less v, when v is one.
 		if nulls < c.factSizes[i]-1 {
 			continue

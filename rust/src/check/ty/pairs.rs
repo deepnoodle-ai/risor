@@ -17,6 +17,7 @@ use super::refs::{add_alts, Kinds};
 use super::{Cache, Field, Fields, Num, Rec, Strs, Ty};
 use crate::check::clock::tick;
 use std::cell::Cell;
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -715,9 +716,10 @@ impl Cx {
         let fields = match self.join_onto(a, b, &mut fills)? {
             Some(f) => f,
             None => {
+                // The keys of both in code point order, merged as they are
+                // walked, so a stop ends the walk (20.8 item 3).
                 let mut fields = Fields::new();
-                let keys: BTreeSet<&String> = a.fields.keys().chain(b.fields.keys()).collect();
-                for k in keys {
+                for (k, _, _) in merged(&a.fields, &b.fields) {
                     if tick() {
                         break;
                     }
@@ -760,17 +762,27 @@ impl Cx {
         } else {
             (b, a)
         };
-        if small.fields.len() * 2 > big.fields.len()
-            || !small.rest.is_never()
-            || !big.fills.keys().all(|k| small.fields.contains_key(k))
-        {
+        if small.fields.len() * 2 > big.fields.len() || !small.rest.is_never() {
             return Ok(None);
         }
-        let shared = small
-            .fields
-            .keys()
-            .filter(|k| big.fields.is_strict(k))
-            .count();
+        // 20.8 item 3: the scans that test the shortcut test the clock too.
+        // Past the deadline the larger record's fields stand for the Join,
+        // whose result no one reads, and the full walk is not taken.
+        let mut shared = 0;
+        for k in big.fills.keys() {
+            if tick() {
+                return Ok(Some(big.fields.clone()));
+            }
+            if !small.fields.contains_key(k) {
+                return Ok(None);
+            }
+        }
+        for k in small.fields.keys() {
+            if tick() {
+                return Ok(Some(big.fields.clone()));
+            }
+            shared += usize::from(big.fields.is_strict(k));
+        }
         if shared != big.fields.strict() {
             return Ok(None);
         }
@@ -1018,22 +1030,46 @@ impl Cx {
     /// The record row of disjoint (F4 6.2): disjoint when a key that either
     /// requires, in code point order, has disjoint types in the two.
     fn disjoint_rec(&mut self, x: &Rec, y: &Rec) -> Step<bool> {
-        let field = |r: &Rec, k: &str| r.fields.get(k).map_or(r.rest.clone(), |f| f.ty.clone());
-        let keys: BTreeSet<&String> = x
-            .fields
-            .iter()
-            .chain(y.fields.iter())
-            .filter(|(_, f)| !f.optional)
-            .map(|(k, _)| k)
-            .collect();
-        for k in keys {
+        // The keys of both in code point order, merged as they are walked:
+        // the first required key with disjoint types settles it, and the
+        // clock is tested at each key before its test (20.8 item 3).
+        for (_, fx, fy) in merged(&x.fields, &y.fields) {
             if tick() {
                 return Ok(false);
             }
-            if self.disjoint(&field(x, k), &field(y, k))? {
+            let required = |f: Option<&Field>| f.is_some_and(|f| !f.optional);
+            if !required(fx) && !required(fy) {
+                continue;
+            }
+            let tx = fx.map_or_else(|| x.rest.clone(), |f| f.ty.clone());
+            let ty = fy.map_or_else(|| y.rest.clone(), |f| f.ty.clone());
+            if self.disjoint(&tx, &ty)? {
                 return Ok(true);
             }
         }
         Ok(false)
     }
+}
+
+/// The keys of two sets of fields in code point order, each once, with the
+/// field each set has at it.
+fn merged<'a>(
+    a: &'a Fields,
+    b: &'a Fields,
+) -> impl Iterator<Item = (&'a String, Option<&'a Field>, Option<&'a Field>)> {
+    let (mut a, mut b) = (a.iter().peekable(), b.iter().peekable());
+    std::iter::from_fn(move || match (a.peek(), b.peek()) {
+        (Some((ka, _)), Some((kb, _))) => match ka.cmp(kb) {
+            Ordering::Less => a.next().map(|(k, f)| (k, Some(f), None)),
+            Ordering::Greater => b.next().map(|(k, f)| (k, None, Some(f))),
+            Ordering::Equal => {
+                let (k, fa) = a.next()?;
+                let (_, fb) = b.next()?;
+                Some((k, Some(fa), Some(fb)))
+            }
+        },
+        (Some(_), None) => a.next().map(|(k, f)| (k, Some(f), None)),
+        (None, Some(_)) => b.next().map(|(k, f)| (k, None, Some(f))),
+        (None, None) => None,
+    })
 }

@@ -99,6 +99,20 @@ describe("the check deadline (05 20.8)", () => {
     assert.equal(plain.check(parse("n")).type.toString(), "int");
   });
 
+  test("a child inherits the limits the parent was made with, not a later change to the caller's object", () => {
+    const options = { vars: { n: "int" }, limits: { checkDeadlineMs: 0 as number | null, steps: 5 } };
+    const parent = createEnv(options);
+    options.limits.checkDeadlineMs = null;
+    options.limits.steps = 1_000;
+    assert.deepEqual(diagnostics(() => parent.check(parse("n"))), [PASSED]);
+    const child = parent.with({});
+    assert.deepEqual(diagnostics(() => child.check(parse("n"))), [PASSED]);
+    // A child's own null still turns it off; the parent's steps stand.
+    const off = parent.with({ limits: { checkDeadlineMs: null } });
+    assert.equal(off.check(parse("n")).type.toString(), "int");
+    assert.throws(() => off.compile(parse("[1, 2, 3, 4, 5, 6].map(x => x + 1)")).run({ n: 1 }), (e: unknown) => e instanceof RisorError && e.diagnostics[0].code === "steps-exceeded");
+  });
+
   test("a bad deadline is bad-limit", () => {
     for (const ms of [-1, Number.NaN, Infinity, "5" as unknown as number]) {
       assert.deepEqual(diagnostics(() => createEnv({ limits: { checkDeadlineMs: ms } })), [
@@ -122,6 +136,10 @@ describe("the check deadline (05 20.8)", () => {
     const env = createEnv({ vars: { n: "int", x: "any" }, limits: { checkDeadlineMs: 0 } });
     assert.deepEqual(env.complete("n + ", { line: 1, column: 5 }), { span: { start: { line: 1, column: 5 }, end: { line: 1, column: 5 } }, items: [] });
     assert.equal(env.hover("n + 1", { line: 1, column: 1 }), null);
+    // A path that checks nothing: the repair fails on the leading `)`, and the names of the library are
+    // offered without a check. Before: `len` past a deadline of zero.
+    assert.deepEqual(env.complete(") le", { line: 1, column: 5 }), { span: { start: { line: 1, column: 5 }, end: { line: 1, column: 5 } }, items: [] });
+    assert.ok(createEnv().complete(") le", { line: 1, column: 5 }).items.some((i) => i.label === "len"));
     // A slow program, with a deadline it passes.
     const slow = env.with({ limits: { checkDeadlineMs: 50 } });
     const src = SLOW.or_tag;
@@ -165,6 +183,21 @@ describe("cancelling a check (05 20.8)", () => {
     assert.deepEqual(diagnostics(() => env.compile(x, { signal: s.signal })), [CANCELLED]);
     assert.equal(s.reads(), 4);
     assert.ok(performance.now() - t0 < 1000);
+  });
+
+  test("a short program reads the signal at each node it checks, and once more after the last", () => {
+    // Before: the signal was read once in 1,024 tests, so a short program finished unread.
+    const env = createEnv({ vars: { n: "int" } });
+    const x = parse("[n, n + 1, n * 2, [n]]");
+    // A signal that is never set: count the reads of one check.
+    const count = abortedAtRead(Infinity);
+    assert.equal(env.check(x, undefined, undefined, { signal: count.signal }).type.toString(), "(int | int[])[]");
+    const reads = count.reads();
+    assert.ok(reads >= 9, `${reads} reads for 8 nodes`);
+    // Set at any read from the second to the last, the check is cancelled.
+    for (let k = 2; k <= reads; k++) {
+      assert.deepEqual(diagnostics(() => env.check(x, undefined, undefined, { signal: abortedAtRead(k).signal })), [CANCELLED], `set at read ${k}`);
+    }
   });
 
   test("the deadline and the signal: the first to stop the check names it", () => {

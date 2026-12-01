@@ -24,6 +24,7 @@ func (c *checker) chain(n syntax.Node, fs facts) *types.Type {
 	x := n
 loop:
 	for {
+		c.mt.Tick() // the steps are nodes; each is tested again as it is checked
 		switch t := x.(type) {
 		case *syntax.Member:
 			if _, ok := c.res.Consts[t]; ok {
@@ -181,24 +182,7 @@ func (c *checker) index(s *syntax.Index, cur, idx *types.Type, recvSpan syntax.S
 			return types.Never // one mistake, one diagnostic
 		}
 		r := cur.Record()
-		// V, the Join of every field type and the rest, is tested at the
-		// Index (20.7). It is built one field at a time in the order of the
-		// keys, the rest last, and tested after each Join: one that passes
-		// the limit makes the read check-limit, whatever comes after it, and
-		// no work goes on past it.
-		v := types.Never
-		limited := func() bool { return c.mt.Size(v) > types.MaxSize || c.mt.Depth(v) > types.MaxDepth }
-		over := false
-		for _, f := range r.Fields {
-			if v = c.mt.Join(v, f.Type); limited() {
-				over = true
-				break
-			}
-		}
-		if !over {
-			v = c.mt.Join(v, r.Rest)
-			over = limited()
-		}
+		v, over := c.keyRead(r)
 		if over {
 			c.limitAt(s.Span(), v)
 		}
@@ -238,6 +222,74 @@ func (c *checker) index(s *syntax.Index, cur, idx *types.Type, recvSpan syntax.S
 
 // lambdaArg reports whether an argument is a lambda argument (13.2), and
 // gives its lambda.
+// PlainIndex turns the batches of keyRead off, for the test that compares
+// them with the plain rule.
+var PlainIndex bool
+
+// keyRead is V of a read of record r by a key that is not a literal
+// (05-types.md 20.7): the Join of every field type, in the code point
+// order of the keys, the rest last, with the size tested after each Join.
+// One that passes the limit makes the read check-limit, whatever comes
+// after it, and no work goes on past it: over reports it, and V is that
+// Join. The depth is not tested, as the rule tests none here, and a Join
+// is never deeper than its inputs (20.4).
+//
+// Joined one at a time, a wide record of literal types would merge the set
+// so far once for each field. So the parts are joined in batches, each at
+// once (JoinAll), which gives the Join one at a time would, as neither V
+// before a batch nor a part of it has a reference at any depth. No test
+// inside a batch can fail, so none is made: the sizes of V before it and of
+// its parts add up to at most the limit, and each Join in it is no larger
+// than its two types together. A Join is not, with no reference and no
+// rest at any depth (types.HasDeepRest), or with a part of no list, record
+// or reference, whatever the rest of V. A part that fits neither is joined
+// alone and tested, as the rule writes it.
+func (c *checker) keyRead(r *types.Record) (v *types.Type, over bool) {
+	parts := make([]*types.Type, 0, len(r.Fields)+1)
+	for _, f := range r.Fields {
+		c.mt.Tick()
+		parts = append(parts, f.Type)
+	}
+	parts = append(parts, r.Rest)
+	v = types.Never
+	for i := 0; i < len(parts); {
+		c.mt.Tick()
+		if j := c.batch(v, parts, i); j-i >= 2 {
+			v = c.mt.JoinAll(append([]*types.Type{v}, parts[i:j]...))
+			i = j
+			continue
+		}
+		v = c.mt.Join(v, parts[i])
+		i++
+		if c.mt.Size(v) > types.MaxSize {
+			return v, true
+		}
+	}
+	return v, false
+}
+
+// batch is the end of the batch of keyRead that starts at parts[i] with V
+// so far v: i when none can start there.
+func (c *checker) batch(v *types.Type, parts []*types.Type, i int) int {
+	if PlainIndex || c.mt.HasDeepRefs(v) {
+		return i
+	}
+	open := c.mt.HasDeepRest(v)
+	sum := c.mt.Size(v)
+	j := i
+	for ; j < len(parts); j++ {
+		c.mt.Tick()
+		p := parts[j]
+		if c.mt.HasDeepRefs(p) || ((p.Elem() != nil || p.Record() != nil) && (open || c.mt.HasDeepRest(p))) {
+			break
+		}
+		if sum += c.mt.Size(p); sum > types.MaxSize {
+			break
+		}
+	}
+	return j
+}
+
 func (c *checker) lambdaArg(a syntax.Node) (*syntax.Lambda, bool) {
 	switch a := a.(type) {
 	case *syntax.Lambda:
@@ -1207,6 +1259,7 @@ func (c *checker) fitForm(e syntax.Node, t, want *types.Type, k formKind) {
 		}
 	case *syntax.Cond:
 		for {
+			c.mt.Tick()
 			c.fitForm(e.Then, tyOf(e.Then), want, k)
 			next, ok := e.Else.(*syntax.Cond)
 			if !ok {

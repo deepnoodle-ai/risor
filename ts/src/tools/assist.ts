@@ -7,7 +7,7 @@
 import type * as A from "../syntax/ast.ts";
 import type { Env, Expected } from "../host/api.ts";
 import { envAssistCheck, envCheckDeadlineMs, envDocOf, envExpectedType, envOf, printSignature } from "../host/api.ts";
-import { CheckStop, withCheckBudget } from "../types/budget.ts";
+import { CheckStop, tickNode, withCheckBudget } from "../types/budget.ts";
 import { ParseError } from "../syntax/diagnostic.ts";
 import { lexCut } from "../syntax/lexer.ts";
 import { parse, parseTokens } from "../syntax/parser.ts";
@@ -114,6 +114,8 @@ function repair(tokens: Token[], src: Source): A.Program | null {
   }
   let next = FAR - 100000;
   for (let step = 0; step < 400; step++) {
+    // Each attempt parses the whole text again: past the deadline, no more (05 20.8 item 6).
+    tickNode();
     let err: ParseError;
     try {
       return parseTokens(tokens, src);
@@ -150,6 +152,7 @@ function repair(tokens: Token[], src: Source): A.Program | null {
       const pos = next++;
       const tok: Token = { kind, start: pos, end: pos, text, gap: true, cut: true };
       list.splice(idx, 0, tok);
+      tickNode();
       try {
         parseTokens(tokens, src);
         accepted = true;
@@ -439,7 +442,14 @@ function recordDoc(r: { [k: string]: unknown }): string | null {
  */
 function bounded<T>(env: Env, empty: T, f: () => T): T {
   try {
-    return withCheckBudget(envCheckDeadlineMs(env), undefined, f);
+    // Tested when it starts and before it gives its result: a path that checks nothing, as the names of
+    // the library after a failed repair, still gives nothing past the deadline.
+    return withCheckBudget(envCheckDeadlineMs(env), undefined, () => {
+      tickNode();
+      const r = f();
+      tickNode();
+      return r;
+    });
   } catch (e) {
     if (e instanceof CheckStop) return empty;
     throw e;

@@ -7,6 +7,7 @@
 package types
 
 import (
+	"slices"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -138,11 +139,33 @@ var (
 )
 
 // Lit is the literal set of the given strings.
-func Lit(ss ...string) *Type {
+func Lit(ss ...string) *Type { return (*Meter)(nil).lit(ss) }
+
+// lit is Lit, metered: the sort and the pass that drops repeats test the
+// meter, so a set of many strings is not built past a stop.
+func (m *Meter) lit(ss []string) *Type {
 	l := append([]string(nil), ss...)
-	sort.Strings(l)
-	l = uniq(l)
-	return &Type{str: strLits, lits: l}
+	sortStrings(m, l)
+	return &Type{str: strLits, lits: uniq(m, l)}
+}
+
+// sortStrings sorts ss in code point order, testing the meter at each
+// comparison.
+func sortStrings(m *Meter, ss []string) {
+	if m == nil {
+		sort.Strings(ss)
+		return
+	}
+	slices.SortFunc(ss, func(a, b string) int { m.Tick(); return strings.Compare(a, b) })
+}
+
+// SortStrings sorts ss in code point order, testing the meter at each
+// comparison.
+func (m *Meter) SortStrings(ss []string) { sortStrings(m, ss) }
+
+// sortKeys sorts fields by key, testing the meter at each comparison.
+func sortKeys(m *Meter, fs []Field) {
+	slices.SortFunc(fs, func(a, b Field) int { m.Tick(); return strings.Compare(a.Key, b.Key) })
 }
 
 // List is T[].
@@ -167,9 +190,12 @@ func Rec(fields []Field, rest *Type) *Type {
 // MapOf is map<T>: the record with no fields and rest T.
 func MapOf(t *Type) *Type { return Rec(nil, t) }
 
-func uniq(s []string) []string {
+func uniq(m *Meter, s []string) []string {
 	out := s[:0]
 	for i, x := range s {
+		if i&1023 == 0 {
+			m.Tick()
+		}
 		if i == 0 || x != s[i-1] {
 			out = append(out, x)
 		}
@@ -352,7 +378,7 @@ func JoinAll(ts []*Type) *Type { return (*Meter)(nil).JoinAll(ts) }
 func (m *Meter) JoinAll(ts []*Type) *Type {
 	for _, t := range ts {
 		m.Tick()
-		if hasDeepRefs(t) {
+		if hasDeepRefs(m, t) {
 			// With a reference the types are joined from the left, in order
 			// (F17 12.5 item 4): a Join of references is not associative as
 			// written, and the pairs it enters depend on the order. That
@@ -380,7 +406,7 @@ func (m *Meter) JoinAll(ts []*Type) *Type {
 		}
 		if t.str != strNone {
 			c := t.clone()
-			c.str, c.lits = strNone, nil
+			c.str, c.lits, c.litx = strNone, nil, 0
 			if c.IsNever() {
 				continue
 			}
@@ -393,14 +419,14 @@ func (m *Meter) JoinAll(ts []*Type) *Type {
 	case all:
 		r = m.Join(r, String)
 	case len(lits) > 0:
-		r = m.Join(r, Lit(lits...))
+		r = m.Join(r, m.lit(lits))
 	}
 	return r
 }
 
 // hasDocs reports whether a field of t, at any depth outside references,
 // has a description.
-func hasDocs(t *Type) bool {
+func hasDocs(m *Meter, t *Type) bool {
 	switch atomic.LoadInt32(&t.docs) {
 	case 1:
 		return false
@@ -408,7 +434,7 @@ func hasDocs(t *Type) bool {
 		return true
 	}
 	found := false
-	if t.list != nil && hasDocs(t.list) {
+	if t.list != nil && hasDocs(m, t.list) {
 		found = true
 	}
 	recs := []*Record{}
@@ -423,12 +449,13 @@ func hasDocs(t *Type) bool {
 			break
 		}
 		for _, f := range r.Fields {
-			if f.Doc != "" || hasDocs(f.Type) {
+			m.Tick()
+			if f.Doc != "" || hasDocs(m, f.Type) {
 				found = true
 				break
 			}
 		}
-		if !found && r.Rest != nil && hasDocs(r.Rest) {
+		if !found && r.Rest != nil && hasDocs(m, r.Rest) {
 			found = true
 		}
 	}
@@ -442,11 +469,14 @@ func hasDocs(t *Type) bool {
 
 // HasDeepRefs reports whether t has a reference at any depth of its parts,
 // not looking into the definitions.
-func HasDeepRefs(t *Type) bool { return hasDeepRefs(t) }
+func HasDeepRefs(t *Type) bool { return hasDeepRefs(nil, t) }
+
+// HasDeepRefs is HasDeepRefs, metered.
+func (m *Meter) HasDeepRefs(t *Type) bool { return hasDeepRefs(m, t) }
 
 // hasDeepRefs reports whether t has a reference at any depth of its parts,
 // not looking into the definitions. It is cached, as Size is.
-func hasDeepRefs(t *Type) bool {
+func hasDeepRefs(m *Meter, t *Type) bool {
 	switch atomic.LoadInt32(&t.deep) {
 	case 1:
 		return false
@@ -455,18 +485,19 @@ func hasDeepRefs(t *Type) bool {
 	}
 	has := len(t.refs) > 0
 	if !has && t.list != nil {
-		has = hasDeepRefs(t.list)
+		has = hasDeepRefs(m, t.list)
 	}
 	if !has && t.rec != nil {
 	recs:
 		for _, r := range ownVariants(t) {
 			for _, f := range r.Fields {
-				if hasDeepRefs(f.Type) {
+				m.Tick()
+				if hasDeepRefs(m, f.Type) {
 					has = true
 					break recs
 				}
 			}
-			if r.Rest != nil && hasDeepRefs(r.Rest) {
+			if r.Rest != nil && hasDeepRefs(m, r.Rest) {
 				has = true
 				break
 			}
@@ -492,14 +523,17 @@ func hasDeepRefs(t *Type) bool {
 // max(Depth(a), Depth(b)). Every part of the Join is one part of a or b,
 // or the Join of a part of each; a flat record is no larger than the
 // variants of its union.
-func HasDeepRest(t *Type) bool {
+func HasDeepRest(t *Type) bool { return (*Meter)(nil).HasDeepRest(t) }
+
+// HasDeepRest is HasDeepRest, metered.
+func (m *Meter) HasDeepRest(t *Type) bool {
 	switch atomic.LoadInt32(&t.open) {
 	case 1:
 		return false
 	case 2:
 		return true
 	}
-	has := t.list != nil && HasDeepRest(t.list)
+	has := t.list != nil && m.HasDeepRest(t.list)
 	if !has && t.rec != nil {
 		recs := ownVariants(t)
 		if t.uni != nil {
@@ -512,7 +546,8 @@ func HasDeepRest(t *Type) bool {
 				break
 			}
 			for _, f := range r.Fields {
-				if HasDeepRest(f.Type) || (f.Base != nil && HasDeepRest(f.Base)) || (f.Fill != nil && HasDeepRest(f.Fill)) {
+				m.Tick()
+				if m.HasDeepRest(f.Type) || (f.Base != nil && m.HasDeepRest(f.Base)) || (f.Fill != nil && m.HasDeepRest(f.Fill)) {
 					has = true
 					break recs
 				}
@@ -555,7 +590,7 @@ func (c *rctx) join(a, b *Type) *Type {
 	if a.any || b.any {
 		return Any
 	}
-	if a == b && !hasDocs(a) {
+	if a == b && !hasDocs(c.m, a) {
 		// A type with descriptions is joined by the rules below, so that
 		// the records Core's Join builds have none, as for two types that
 		// are not one (F16 11.4).
@@ -570,7 +605,7 @@ func (c *rctx) join(a, b *Type) *Type {
 	if len(a.refs) > 0 || len(b.refs) > 0 {
 		return c.joinRefs(a, b)
 	}
-	if !memoOK(a, b) || c.memoFirst() {
+	if !memoOK(c.m, a, b) || c.memoFirst() {
 		return c.joinPlain(a, b)
 	}
 	k := pairT{a, b}
@@ -722,7 +757,7 @@ func joinKeyText(m *Meter, a, b *Record, shared int) int32 {
 	if ta > MaxSize || tb > MaxSize {
 		return 0
 	}
-	return int32(ta+tb-shared) + 1
+	return int32(sat(ta+tb-shared)) + 1
 }
 
 func orNever(t *Type) *Type {
@@ -760,7 +795,7 @@ func (f *fitter) fits(s, t *Type) bool {
 		return true
 	}
 	if len(s.refs) == 0 && len(t.refs) == 0 {
-		if memoOK(s, t) {
+		if memoOK(f.c.m, s, t) {
 			return f.memoPlain(s, t)
 		}
 		return f.plain(s, t)
@@ -882,7 +917,7 @@ func (f *fitter) fitsMap(s, t *Type) bool {
 		return f.fitsRec(s.rec, t.rec)
 	}
 	sub := &fitter{c: f.c} // one for each pair in turn
-	if tu := t.uni; tu != nil && tu.ordered && !plainOnly && !hasDeepRefs(s) && !hasDeepRefs(t) {
+	if tu := t.uni; tu != nil && tu.ordered && !plainOnly && !hasDeepRefs(f.c.m, s) && !hasDeepRefs(f.c.m, t) {
 		// A variant of S that requires T's tag with a set of strings can
 		// fit only the variant of T whose tag set holds them all: any
 		// other fails the fit at the tag. With no reference no fit enters
@@ -1011,7 +1046,7 @@ func (me *Meter) Merge(r *Record, m *Type) *Record {
 			fs = append(fs, Field{Key: rf.Key, Type: me.Join(rf.Type, mr.Rest), Optional: rf.Optional})
 		}
 	}
-	sort.Slice(fs, func(i, j int) bool { return fs[i].Key < fs[j].Key })
+	sortKeys(me, fs)
 	return &Record{Fields: fs, Rest: me.Join(r.Rest, mr.Rest)}
 }
 
@@ -1060,7 +1095,7 @@ func (m *Meter) SetFields(r *Record, set []Field) *Record {
 			fs = append(fs, Field{Key: f.Key, Type: f.Type, Doc: f.Doc})
 		}
 	}
-	sort.Slice(fs, func(i, j int) bool { return fs[i].Key < fs[j].Key })
+	sortKeys(m, fs)
 	return &Record{Fields: fs, Rest: r.Rest}
 }
 
@@ -1108,7 +1143,7 @@ func (m *Meter) Truthy(t *Type) *Type {
 	if len(t.refs) > 0 {
 		// Each reference that Truthy would not keep whole is unfolded; the
 		// others stay by name (F17 12.5 item 8).
-		return unfoldSome(m, t, func(d *Type) bool { return !truthyWhole(d) }, m.Truthy)
+		return unfoldSome(m, t, func(d *Type) bool { return !truthyWhole(m, d) }, m.Truthy)
 	}
 	if t.any || t.IsNever() {
 		return t
@@ -1158,7 +1193,7 @@ func TruthyKeeps(t *Type) bool {
 // 12.5 item 8): its definition has no null, no literal set with "", no
 // never[] and no record that can be empty, one with no required field. A
 // union cannot be empty: each variant requires its tag.
-func truthyWhole(d *Type) bool {
+func truthyWhole(m *Meter, d *Type) bool {
 	if d.any || d.null || (d.str == strLits && contains(d.lits, "")) || (d.list != nil && d.list.IsNever()) {
 		return false
 	}
@@ -1166,6 +1201,7 @@ func truthyWhole(d *Type) bool {
 		return true
 	}
 	for _, f := range d.rec.Fields {
+		m.Tick()
 		if !f.Optional {
 			return true
 		}
@@ -1304,6 +1340,7 @@ func hasOpaque(t *Type, seen *walkSeen) bool {
 	}
 	for _, r := range variants(t.plain()) {
 		for _, f := range r.Fields {
+			seen.m.Tick() // a field of a kind with no part is not entered
 			if hasOpaque(f.Type, seen) {
 				return true
 			}
@@ -1342,6 +1379,7 @@ func hasAny(t *Type, seen *walkSeen) bool {
 	}
 	for _, r := range variants(t.plain()) {
 		for _, f := range r.Fields {
+			seen.m.Tick() // a field of any is not entered
 			if hasAny(f.Type, seen) {
 				return true
 			}
@@ -1379,6 +1417,7 @@ func (m *Meter) Depth(t *Type) int {
 	}
 	if t.rec != nil {
 		for _, f := range t.rec.Fields {
+			m.Tick() // a field's depth may be known already
 			d = max(d, m.Depth(f.Type))
 		}
 		d = max(d, m.Depth(t.rec.Rest))
@@ -1438,6 +1477,7 @@ func (m *Meter) Size(t *Type) int {
 				m.Tick()
 				add(1 + keyText(m, r))
 				for _, f := range r.Fields {
+					m.Tick() // a field's size may be known already
 					add(m.Size(f.Type))
 				}
 				if !r.Rest.IsNever() {
@@ -1477,8 +1517,12 @@ func StrSize(s string) int {
 func sat(n int) int { return min(n, MaxSize+1) }
 
 // litText is the text the strings of t's literal set add to its size,
-// saturated at MaxSize + 1, kept with t.
+// saturated at MaxSize + 1, kept with t. A type with no literal set has
+// none, whatever a clone it was made from kept.
 func litText(m *Meter, t *Type) int {
+	if t.str != strLits {
+		return 0
+	}
 	if x := atomic.LoadInt32(&t.litx); x > 0 {
 		return int(x - 1)
 	}
@@ -1536,7 +1580,7 @@ func (m *Meter) Equal(a, b *Type) bool {
 // differs, so a list or map compared before a null that differs still
 // counts its pairs.
 func (c *rctx) equalPlain(a, b *Type) bool {
-	if a.any != b.any || a.boolean != b.boolean || a.num != b.num || a.str != b.str || !eqStrings(a.lits, b.lits) {
+	if a.any != b.any || a.boolean != b.boolean || a.num != b.num || a.str != b.str || !eqStrings(c.m, a.lits, b.lits) {
 		return false
 	}
 	if (a.list == nil) != (b.list == nil) || (a.list != nil && !c.equal(a.list, b.list)) {
@@ -1555,14 +1599,18 @@ func (c *rctx) equalPlain(a, b *Type) bool {
 			return false
 		}
 	}
-	return eqStrings(a.opaque, b.opaque) && eqStrings(a.vars, b.vars) && a.null == b.null
+	return eqStrings(c.m, a.opaque, b.opaque) && eqStrings(c.m, a.vars, b.vars) && a.null == b.null
 }
 
-func eqStrings(a, b []string) bool {
+func eqStrings(m *Meter, a, b []string) bool {
 	if len(a) != len(b) {
 		return false
 	}
+	if len(a) == 0 || &a[0] == &b[0] {
+		return true // one set, shared
+	}
 	for i := range a {
+		m.Tick()
 		if a[i] != b[i] {
 			return false
 		}
@@ -1744,7 +1792,7 @@ func (t *Type) writeText(w *textBuf) {
 		}
 	}
 	if t.list != nil && sep() {
-		paren := t.list.listParen()
+		paren := t.list.listParen(w.m)
 		if paren {
 			w.byte('(')
 		}
@@ -1797,9 +1845,9 @@ func (t *Type) writeText(w *textBuf) {
 // (03-host.md 3.3.3 item 4, type text), that is when t has two parts or
 // more, each part's own text having brackets that match; otherwise the text
 // itself is looked at.
-func (t *Type) listParen() bool {
-	if oddNames(t) {
-		return strings.Contains(topLevel(t.String()), " | ")
+func (t *Type) listParen(m *Meter) bool {
+	if oddNames(m, t) {
+		return strings.Contains(topLevel(m.String(t)), " | ")
 	}
 	if t.any {
 		return false
@@ -1822,7 +1870,7 @@ func (t *Type) listParen() bool {
 // oddNames reports whether a name printed bare in t, at any depth, has a
 // character that topLevel reads: a quote, a bracket, a bar, a backslash or
 // a space. It is cached, as hasDeepRefs is.
-func oddNames(t *Type) bool {
+func oddNames(m *Meter, t *Type) bool {
 	switch atomic.LoadInt32(&t.odd) {
 	case 1:
 		return false
@@ -1832,16 +1880,19 @@ func oddNames(t *Type) bool {
 	odd := func(s string) bool { return strings.ContainsAny(s, "\"(){}<>[]|\\ ") }
 	has := false
 	for _, s := range t.opaque {
+		m.Tick()
 		has = has || odd(s)
 	}
 	for _, s := range t.vars {
+		m.Tick()
 		has = has || odd(s)
 	}
 	for _, r := range t.refs {
+		m.Tick()
 		has = has || odd(r.Name)
 	}
 	if !has && t.list != nil {
-		has = oddNames(t.list)
+		has = oddNames(m, t.list)
 	}
 	recs := ownVariants(t)
 	if t.rec != nil {
@@ -1849,10 +1900,11 @@ func oddNames(t *Type) bool {
 	}
 	for _, r := range recs {
 		for _, f := range r.Fields {
-			has = has || oddNames(f.Type)
+			m.Tick()
+			has = has || oddNames(m, f.Type)
 		}
 		if r.Rest != nil {
-			has = has || oddNames(r.Rest)
+			has = has || oddNames(m, r.Rest)
 		}
 	}
 	v := int32(1)

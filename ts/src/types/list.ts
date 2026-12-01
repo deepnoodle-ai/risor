@@ -10,6 +10,7 @@ import type { TypeNode } from "./typetext.ts";
 import { isAny, kindsOf, newRef, refType, sortedKeys, unfold, variantsPrinted, withoutRefs } from "./type.ts";
 import type { FromContext, Ref, Type } from "./type.ts";
 import { resolveText } from "./resolve.ts";
+import { tick } from "./budget.ts";
 import type { TypeDiag } from "./resolve.ts";
 
 export interface ListItem {
@@ -223,6 +224,7 @@ function components(n: number, edges: readonly (readonly number[])[]): number[][
   const out: number[][] = [];
   let counter = 0;
   for (let s = 0; s < n; s++) {
+    tick();
     if (index[s] !== -1) continue;
     const work: { v: number; k: number }[] = [{ v: s, k: 0 }];
     index[s] = low[s] = counter++;
@@ -282,6 +284,7 @@ export function besideRef(t: Type): { ref: Ref; template: "union" | "field" } | 
     seen.add(x);
     if (x.refs !== undefined) {
       for (const r of x.refs) {
+        tick();
         if (r.def === undefined) continue;
         const others = kindsOf(withoutRefs(x));
         for (const o of x.refs) if (o !== r && o.def !== undefined) for (const k of kindsOf(o.def)) others.add(k);

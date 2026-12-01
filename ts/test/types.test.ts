@@ -193,3 +193,30 @@ describe("the check stage of the host API (03 3.2)", () => {
     assert.equal(unchecked.diagnostic.class, "dynamic");
   });
 });
+
+describe("a chain of Joins shares a line of fields (05 20.7)", () => {
+  test("a Join run by a signal's getter in the middle of another does not leak into it", async () => {
+    const { record, join, INT, printType } = await import("../src/types/type.ts");
+    const { withCheckBudget } = await import("../src/types/budget.ts");
+    const rec = (keys: string[]) => record(keys.map((k) => [k, { type: INT, optional: false }]));
+    const keys = (from: number, n: number) => Array.from({ length: n }, (_, i) => `k${from + i}`);
+    // a1's fields are a line (a record of 32 fields or more, extended by a Join), and a1 is at its end.
+    const a1Of = () => join(join(rec(keys(0, 40)), rec(["k40"])), rec(["k41"]));
+    const bOf = () => rec(keys(1000, 3000));
+    const want = printType(join(a1Of(), bOf()));
+    // A host's getter, read at the kth test, joins a1 with a record of another key: the line grows. At some
+    // k the read falls inside the loop of the outer Join, after its first look at the line's end.
+    for (let k = 1; k <= 12; k++) {
+      const a1 = a1Of();
+      let reads = 0;
+      const signal = {
+        get aborted() {
+          if (++reads === k) join(a1, rec([`q${k}`]));
+          return false;
+        },
+      } as unknown as AbortSignal;
+      const got = withCheckBudget(null, signal, () => join(a1, bOf()));
+      assert.equal(printType(got), want, `the getter's Join at read ${k}`);
+    }
+  });
+});

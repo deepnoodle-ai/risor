@@ -32,6 +32,9 @@ struct Entry {
     /// Required, or with a description: a Join with a record that lacks
     /// the key changes the field.
     strict: bool,
+    /// Of type `any`, with no description: a Merge with `any` leaves the
+    /// field as it is.
+    loose: bool,
 }
 
 impl Entry {
@@ -44,6 +47,7 @@ impl Entry {
             depth: field.ty.depth(),
             plain: field.ty.plain(),
             strict: !field.optional || field.doc.0.is_some(),
+            loose: field.ty.any && field.doc.0.is_none(),
             key,
             field,
         })
@@ -64,6 +68,8 @@ struct Node {
     plain: bool,
     /// The number of strict entries.
     strict: usize,
+    /// Whether every entry is loose.
+    loose: bool,
 }
 
 /// A node of two subtrees whose heights differ by one at most.
@@ -82,6 +88,7 @@ fn node(entry: Arc<Entry>, left: Fields, right: Fields) -> Fields {
         .max(r.map_or(0, |n| n.depth));
     let plain = entry.plain && l.is_none_or(|n| n.plain) && r.is_none_or(|n| n.plain);
     let strict = entry.strict as usize + l.map_or(0, |n| n.strict) + r.map_or(0, |n| n.strict);
+    let loose = entry.loose && l.is_none_or(|n| n.loose) && r.is_none_or(|n| n.loose);
     Fields(Some(Arc::new(Node {
         entry,
         left,
@@ -92,6 +99,7 @@ fn node(entry: Arc<Entry>, left: Fields, right: Fields) -> Fields {
         depth,
         plain,
         strict,
+        loose,
     })))
 }
 
@@ -310,20 +318,53 @@ impl Fields {
         self.iter().map(|(_, f)| f)
     }
 
-    /// The fields with each type replaced by what `g` makes of it, in key
-    /// order; marks and descriptions stay.
-    pub fn map_types(&self, mut g: impl FnMut(&Ty) -> Ty) -> Fields {
-        let es: Vec<Arc<Entry>> = self
-            .iter()
-            .map(|(k, f)| {
-                let field = Field {
-                    ty: g(&f.ty),
+    /// The fields of a Merge with `any` (F1 4.3): each of type `any`, with
+    /// no description, required or optional as it was. A subtree whose
+    /// fields are all so already is shared, so the work follows the fields
+    /// that change, not all of them: a literal of n spreads of `any`, each
+    /// with a key after it, costs n log n, not n squared (review of #766).
+    /// Past the check deadline (`05-types.md` 20.8) it gives the fields as
+    /// they are.
+    pub fn loosened(&self) -> Fields {
+        let Some(n) = &self.0 else {
+            return Fields::new();
+        };
+        if n.loose || crate::check::clock::tick() {
+            return self.clone();
+        }
+        let entry = if n.entry.loose {
+            n.entry.clone()
+        } else {
+            let f = &n.entry.field;
+            Entry::new(
+                n.entry.key.clone(),
+                Field {
+                    ty: Ty::any(),
                     optional: f.optional,
-                    doc: f.doc.clone(),
-                };
-                Entry::new(k.clone(), field)
-            })
-            .collect();
+                    doc: Default::default(),
+                },
+            )
+        };
+        node(entry, n.left.loosened(), n.right.loosened())
+    }
+
+    /// The fields with each type replaced by what `g` makes of it, in key
+    /// order; marks and descriptions stay. Past the check deadline
+    /// (`05-types.md` 20.8) it gives the fields as they are, whose result no
+    /// one reads, and `g` is not called again.
+    pub fn map_types(&self, mut g: impl FnMut(&Ty) -> Ty) -> Fields {
+        let mut es: Vec<Arc<Entry>> = Vec::with_capacity(self.len());
+        for (k, f) in self.iter() {
+            if crate::check::clock::tick() {
+                return self.clone();
+            }
+            let field = Field {
+                ty: g(&f.ty),
+                optional: f.optional,
+                doc: f.doc.clone(),
+            };
+            es.push(Entry::new(k.clone(), field));
+        }
         build(&es)
     }
 }
@@ -429,6 +470,12 @@ mod tests {
                 assert_eq!(n.height, lh.max(rh) + 1);
                 let s = ls + rs + n.entry.strict as usize;
                 assert_eq!(n.strict, s);
+                let f = &n.entry.field;
+                assert_eq!(n.entry.loose, f.ty.any && f.doc.0.is_none());
+                let loose = n.entry.loose
+                    && n.left.0.as_ref().is_none_or(|l| l.loose)
+                    && n.right.0.as_ref().is_none_or(|r| r.loose);
+                assert_eq!(n.loose, loose);
                 (n.len, n.height, s)
             }
         }
@@ -437,6 +484,8 @@ mod tests {
     fn field(n: u64, optional: bool) -> Field {
         let ty = if n.is_multiple_of(3) {
             Ty::int()
+        } else if n.is_multiple_of(5) {
+            Ty::any()
         } else {
             Ty::list(Ty::string())
         };
@@ -490,5 +539,34 @@ mod tests {
             assert_eq!(got.is_strict(k), !want[k].optional);
         }
         assert!(got.get("none").is_none());
+        // Loosened: each field `any` with no description, its mark kept,
+        // and a loosened map loosened again is itself (review of #766).
+        let loose = got.loosened();
+        check(&loose);
+        assert!(loose
+            .iter()
+            .zip(want.iter())
+            .all(|((k, f), (wk, wf))| k == wk
+                && f.ty.any
+                && f.doc.0.is_none()
+                && f.optional == wf.optional));
+        assert!(loose.loosened().same(&loose));
+    }
+
+    /// A stop in the middle of `map_types` ends it: `g` is not called again
+    /// and the fields stand as they are (review of #766).
+    #[test]
+    fn a_stop_ends_map_types() {
+        let fs: Fields = (0..1000)
+            .map(|i| (format!("k{i}"), field(i, true)))
+            .collect();
+        let mut calls = 0;
+        let _c = crate::check::clock::stop_after(10);
+        let out = fs.map_types(|_| {
+            calls += 1;
+            Ty::boolean()
+        });
+        assert!(out.same(&fs));
+        assert!(calls <= 10, "{calls} calls");
     }
 }

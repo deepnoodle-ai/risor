@@ -1803,8 +1803,9 @@ deadline for that (`02-evaluation.md` 8.3). A check has one too.
 2. **Cancellation.** The check and the compile of a binding take a
    cancellation signal, in the form in which its run takes one.
 3. **Where it is tested.** An implementation tests the deadline and the
-   signal at least once for each node it checks, and in every loop over the
-   parts of a type at least once in each 1,024 turns. So a check that has
+   signal at each node it checks, or at least once in each 256 nodes, and in
+   every loop over the parts of a type at least once in each 1,024 turns. A
+   loop that has seen a stop does no further work. So a check that has
    passed its deadline, or is cancelled, ends within a bounded amount of
    further work.
 4. **The failure.** A check that has passed its deadline at a test is
