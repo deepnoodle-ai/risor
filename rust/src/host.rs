@@ -126,6 +126,9 @@ impl Vars for NoVars {
 }
 
 /// A tree of host values.
+///
+/// `Data` drops recursively; callers should keep host data within the
+/// language's 200-level nesting depth.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Data {
     /// The language's `null`.

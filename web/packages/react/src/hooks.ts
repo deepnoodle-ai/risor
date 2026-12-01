@@ -71,6 +71,60 @@ function isRunResult(r: unknown): r is RunResult {
   return o.ok === true ? typeof o.json === "string" : o.ok === false && Array.isArray(o.problems);
 }
 
+/**
+ * Stable dependency key for `vars` that handles `bigint`, `Map`, `Set`, `Date`,
+ * `RegExp`, non-finite numbers, and cyclic/deep objects without throwing.
+ */
+export function varsKey(v: unknown): string {
+  const seen = new Map<object, number>();
+  const ser = (x: unknown, depth: number): string => {
+    if (x === undefined) return "u";
+    if (x === null) return "n";
+    switch (typeof x) {
+      case "boolean":
+        return x ? "t" : "f";
+      case "number":
+        return Object.is(x, -0) ? "num:-0" : `num:${x}`;
+      case "bigint":
+        return `bi:${x}`;
+      case "string":
+        return `s:${JSON.stringify(x)}`;
+      case "symbol":
+        return `sym:${String(x)}`;
+      case "function":
+        return "fn";
+    }
+    const obj = x as object;
+    const prev = seen.get(obj);
+    if (prev !== undefined) return `ref:${prev}`;
+    if (depth >= 200) return "deep";
+    seen.set(obj, seen.size);
+    if (Array.isArray(obj)) {
+      const parts: string[] = [];
+      for (let i = 0; i < obj.length; i++) parts.push(ser(obj[i], depth + 1));
+      return `[${parts.join(",")}]`;
+    }
+    if (obj instanceof Map) {
+      const parts: string[] = [];
+      for (const [k, val] of obj) parts.push(`${ser(k, depth + 1)}:${ser(val, depth + 1)}`);
+      return `M[${parts.join(",")}]`;
+    }
+    if (obj instanceof Set) {
+      const parts: string[] = [];
+      for (const val of obj) parts.push(ser(val, depth + 1));
+      return `S[${parts.join(",")}]`;
+    }
+    if (obj instanceof Date) return `D:${obj.getTime()}`;
+    if (obj instanceof RegExp) return `R:${obj.toString()}`;
+    const rec = obj as Record<string, unknown>;
+    const keys = Object.keys(rec).sort();
+    const parts: string[] = [];
+    for (const k of keys) parts.push(`${JSON.stringify(k)}:${ser(rec[k], depth + 1)}`);
+    return `O{${parts.join(",")}}`;
+  };
+  return ser(v, 0);
+}
+
 /** The result of running a text, after each pause in typing. Only the newest run's result is kept. */
 export function useRisorRun({ code, environment, vars, expected, debounce = 400, timeoutMs, run, auto = true }: UseRisorRunOptions) {
   const env = useRisorEnvironment(environment);
@@ -79,7 +133,9 @@ export function useRisorRun({ code, environment, vars, expected, debounce = 400,
   const generation = useRef(0);
   const runRef = useRef(run);
   runRef.current = run;
-  const varsKey = JSON.stringify(vars ?? {});
+  const varsRef = useRef(vars);
+  varsRef.current = vars;
+  const key = varsKey(vars ?? {});
 
   const rerun = useCallback(async () => {
     const g = ++generation.current;
@@ -87,9 +143,10 @@ export function useRisorRun({ code, environment, vars, expected, debounce = 400,
     setRunning(true);
     let r: RunResult;
     try {
+      const currentVars = varsRef.current ?? {};
       r = runRef.current
-        ? await runRef.current(code, JSON.parse(varsKey))
-        : await env!.run(code, JSON.parse(varsKey), { expected, timeoutMs });
+        ? await runRef.current(code, currentVars)
+        : await env!.run(code, currentVars, { expected, timeoutMs });
       if (!isRunResult(r)) throw new Error("the run callback did not return a RunResult");
     } catch (e) {
       r = { ok: false, stage: "run", problems: [{ phase: "service", code: "run-callback", message: String((e as Error)?.message ?? e) }] };
@@ -98,7 +155,7 @@ export function useRisorRun({ code, environment, vars, expected, debounce = 400,
     setResult(r);
     setRunning(false);
     return r;
-  }, [env, code, varsKey, expected, timeoutMs]);
+  }, [env, code, key, expected, timeoutMs]);
 
   useEffect(() => {
     if (!auto) return;

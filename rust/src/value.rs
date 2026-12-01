@@ -560,6 +560,9 @@ impl<'h> Value<'h> {
     }
 
     /// A host value tree, as a run's value (a host function's result).
+    ///
+    /// Walks `d` recursively; callers should keep host data within the
+    /// language's 200-level nesting depth.
     pub fn from_data(d: &Data) -> Value<'static> {
         match d {
             Data::Null => Value(ValueInner::Null),
@@ -603,23 +606,95 @@ impl<'h> Value<'h> {
     /// An owned copy with no limit, for a copy whose count was charged or
     /// whose value is known to be small.
     pub(crate) fn copy(&self) -> Data {
-        self.to_data_at(0, None)
+        self.to_data_at(0)
     }
 
-    /// An owned copy bounded by a total emitted node and container-slot budget,
-    /// so shared DAGs and wide host containers cannot expand unboundedly when
-    /// building run diagnostics (e.g., `fail`). Any container whose length
-    /// exceeds the remaining slot budget collapses as a whole subtree to
-    /// `Data::Null`, rather than returning a truncated list or partial map.
-    pub(crate) fn to_data_bounded(&self, max_nodes: usize) -> Data {
-        if max_nodes == 0 {
-            return Data::Null;
+    /// An owned copy bounded by a total unit budget, so shared DAGs, large
+    /// strings, and wide host containers cannot expand unboundedly when
+    /// building run diagnostics (e.g., `fail`). Counts container slots plus
+    /// `1 + floor(utf16_len / 64)` per string and per map key. Returns `None`
+    /// when over budget or past [`COPY_DEPTH`], dropping the whole value
+    /// rather than replacing inner subtrees with `Data::Null`.
+    pub(crate) fn to_data_bounded(&self, max_units: usize) -> Option<Data> {
+        let mut budget = max_units.checked_sub(1)?;
+        self.to_data_bounded_at(0, &mut budget)
+    }
+
+    fn charge_bounded_str(s: &Str<'_>, budget: &mut usize) -> Option<()> {
+        let rem = budget.checked_sub(1)?;
+        let cap = (rem as u64)
+            .saturating_add(1)
+            .saturating_mul(64)
+            .saturating_sub(1);
+        let extra = usize::try_from(s.weight_upto(cap) / 64).ok()?;
+        *budget = rem.checked_sub(extra)?;
+        Some(())
+    }
+
+    fn to_data_bounded_at(&self, depth: usize, budget: &mut usize) -> Option<Data> {
+        if depth > COPY_DEPTH {
+            return None;
         }
-        let mut budget = max_nodes - 1;
-        self.to_data_at(0, Some(&mut budget))
+        match &self.0 {
+            ValueInner::Null | ValueInner::BadNum => Some(Data::Null),
+            ValueInner::Bool(b) => Some(Data::Bool(*b)),
+            ValueInner::Num(n) => Some(Data::Float(*n)),
+            ValueInner::Str(s) => {
+                Self::charge_bounded_str(s, budget)?;
+                Some(Data::Str(s.as_str().to_string()))
+            }
+            ValueInner::List(l) => {
+                let n = l.0.len();
+                *budget = budget.checked_sub(n)?;
+                let mut out = Vec::with_capacity(n.min(256));
+                for item in &l.0 {
+                    out.push(item.to_data_bounded_at(depth + 1, budget)?);
+                }
+                Some(Data::List(out))
+            }
+            ValueInner::HList(l) => {
+                let n = l.len();
+                *budget = budget.checked_sub(n)?;
+                let mut out = Vec::with_capacity(n.min(256));
+                for i in 0..n {
+                    out.push(self.elem(i).to_data_bounded_at(depth + 1, budget)?);
+                }
+                Some(Data::List(out))
+            }
+            ValueInner::Map(m) => {
+                let n = m.0.len();
+                *budget = budget.checked_sub(n)?;
+                let mut out = std::collections::BTreeMap::new();
+                for (k, v) in &m.0 {
+                    Self::charge_bounded_str(k, budget)?;
+                    out.insert(
+                        k.as_str().to_string(),
+                        v.to_data_bounded_at(depth + 1, budget)?,
+                    );
+                }
+                Some(Data::Map(out))
+            }
+            ValueInner::HMap(m) => {
+                let n = m.len();
+                // Each map entry costs 1 container slot plus at least 1 for its key.
+                if n.saturating_mul(2) > *budget {
+                    return None;
+                }
+                let keys = m.keys();
+                *budget = budget.checked_sub(keys.len())?;
+                let mut out = std::collections::BTreeMap::new();
+                for k in keys {
+                    Self::charge_bounded_str(&Str::Lent(k), budget)?;
+                    let v = m.get(k).map(from_view).unwrap_or(Value(ValueInner::Null));
+                    out.insert(k.to_string(), v.to_data_bounded_at(depth + 1, budget)?);
+                }
+                Some(Data::Map(out))
+            }
+            ValueInner::Opaque(o) => Some(Data::Opaque(OpaqueRef::clone(o))),
+        }
     }
 
-    fn to_data_at(&self, depth: usize, mut budget: Option<&mut usize>) -> Data {
+    fn to_data_at(&self, depth: usize) -> Data {
         if depth > COPY_DEPTH {
             return Data::Null;
         }
@@ -630,38 +705,16 @@ impl<'h> Value<'h> {
             ValueInner::Str(s) => Data::Str(s.as_str().to_string()),
             ValueInner::List(_) | ValueInner::HList(_) => {
                 let n = self.len().unwrap_or(0);
-                if let Some(b) = budget.as_deref_mut() {
-                    if n > *b {
-                        return Data::Null;
-                    }
-                    *b -= n;
-                }
                 let mut out = Vec::with_capacity(n.min(256));
                 for i in 0..n {
-                    out.push(self.elem(i).to_data_at(depth + 1, budget.as_deref_mut()));
+                    out.push(self.elem(i).to_data_at(depth + 1));
                 }
                 Data::List(out)
             }
             ValueInner::Map(_) | ValueInner::HMap(_) => {
-                let n = self.len().unwrap_or(0);
-                if let Some(b) = budget.as_deref_mut() {
-                    if n > *b {
-                        return Data::Null;
-                    }
-                }
-                let entries = self.entries();
-                if let Some(b) = budget.as_deref_mut() {
-                    if entries.len() > *b {
-                        return Data::Null;
-                    }
-                    *b -= entries.len();
-                }
                 let mut out = std::collections::BTreeMap::new();
-                for (k, v) in entries {
-                    out.insert(
-                        k.as_str().to_string(),
-                        v.to_data_at(depth + 1, budget.as_deref_mut()),
-                    );
+                for (k, v) in self.entries() {
+                    out.insert(k.as_str().to_string(), v.to_data_at(depth + 1));
                 }
                 Data::Map(out)
             }
@@ -830,6 +883,65 @@ mod tests {
         ] {
             assert_eq!(log2_ceil(n), l, "{n}");
         }
+    }
+
+    #[test]
+    fn fail_data_drops_whole_value_when_over_budget() {
+        let env = crate::env::Env::default();
+        let run = |src: &str| {
+            let p = env
+                .compile(
+                    &crate::syntax::parse(src).unwrap(),
+                    crate::api::CompileOptions::default(),
+                )
+                .unwrap();
+            p.run(&crate::host::NoVars).unwrap_err()
+        };
+        // (a) A large string shared across a 14-level DAG: fewer than 100,000
+        // list slots, but string budget (1 + floor(utf16_len / 64)) exceeds
+        // 100,000 and must drop `data` without OOMing.
+        let mut src = String::from("const s = \"a\".repeat(65536); const a0 = [s, s];");
+        for i in 1..=14 {
+            src.push_str(&format!(" const a{i} = [a{}, a{}];", i - 1, i - 1));
+        }
+        src.push_str(" fail(\"x\", a14)");
+        let err = run(&src);
+        assert_eq!(err.first().code, "failed");
+        assert!(
+            err.first().data.is_none(),
+            "expected oversized shared-string fail data to be dropped"
+        );
+
+        // (b) A 15-level [1, 1] DAG: exceeds container slot budget; must drop
+        // `data` as a whole rather than returning a half-Null tree.
+        let mut src = String::from("const a0 = [1, 1];");
+        for i in 1..=15 {
+            src.push_str(&format!(" const a{i} = [a{}, a{}];", i - 1, i - 1));
+        }
+        src.push_str(" fail(\"x\", a15)");
+        let err = run(&src);
+        assert_eq!(err.first().code, "failed");
+        assert!(
+            err.first().data.is_none(),
+            "expected oversized DAG fail data to be dropped, not half-Null"
+        );
+
+        // (c) Map key budget: a map with a long key shared across a DAG drops
+        // `data`, while a small value keeps its data intact.
+        let long_key = "k".repeat(640);
+        let mut m = std::collections::BTreeMap::new();
+        m.insert(long_key, Data::Int(1));
+        let v_map = Value::from_data(&Data::Map(m));
+        // Root(1) + 1 map slot + key(1 + 10) = 13 units.
+        assert!(v_map.to_data_bounded(13).is_some());
+        assert!(v_map.to_data_bounded(12).is_none());
+
+        let err = run("fail(\"x\", {a: \"ok\"})");
+        assert_eq!(err.first().code, "failed");
+        assert_eq!(
+            err.first().data.as_deref(),
+            Some(&Data::Map([("a".into(), Data::Str("ok".into()))].into()))
+        );
     }
 }
 

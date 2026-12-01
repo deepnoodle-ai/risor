@@ -694,6 +694,16 @@ func LoadProgram(text []byte, path string, o casefile.Options) (*casefile.File, 
 	if err != nil {
 		return nil, invalid(err)
 	}
+	// F9 5.2 item 4 (R437): bound the value by the JSONText default text limit
+	// (1,000,000 units = 64,000,063 UTF-16 code units) before expanding any
+	// shared structure in toData.
+	lw := &lineWriter{room: defaultRoom, maxDepth: casefile.MaxDepth, memo: map[shared]weighed{}}
+	if !lw.value(v) {
+		if lw.depthExceeded {
+			return nil, &casefile.InvalidError{Path: path, Reason: fmt.Sprintf("the value nests deeper than %d levels", casefile.MaxDepth)}
+		}
+		return nil, &casefile.InvalidError{Path: path, Reason: "the value exceeds the text limit"}
+	}
 	raw, err := toData(v, 1)
 	if err != nil {
 		return nil, &casefile.InvalidError{Path: path, Reason: err.Error()}

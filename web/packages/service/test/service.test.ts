@@ -56,6 +56,20 @@ describe("describeSample", () => {
     assert.throws(() => describeSample({ "not a name": 1 }), RangeError);
     assert.throws(() => describeSample({ if: 1 }), RangeError);
   });
+
+  test("skips undefined property values and handles non-plain prototypes", () => {
+    assert.equal(typeOfJSON({ a: 1, b: undefined }), "{a: int}");
+    assert.equal(typeOfJSON([{ a: 1, b: undefined }, { a: 2, b: "x" }]), "{a: int, b?: string}[]");
+    assert.equal(typeOfJSON(new Map<string, unknown>([["a", 1], ["b", undefined]])), "{a: int}");
+    const nullProto = Object.assign(Object.create(null), { a: 1, b: undefined });
+    assert.equal(typeOfJSON(nullProto), "{a: int}");
+    assert.equal(typeOfJSON(new Date(0)), "any");
+    assert.equal(typeOfJSON(/abc/), "any");
+    class Box { value = 1; }
+    assert.equal(typeOfJSON(new Box()), "any");
+    assert.equal(typeOfJSON({ d: new Date(0), n: 1 }), "{d: any, n: int}");
+    assert.deepEqual(describeSample({ user: { name: "a", note: undefined }, absent: undefined }).variables, { user: "{name: string}" });
+  });
 });
 
 describe("the JSON tree", () => {
@@ -97,6 +111,13 @@ describe("the JSON tree", () => {
     const deep = "[".repeat(50) + "1,2,3,4" + "]".repeat(50);
     assert.throws(() => prettyJSON(deep, "  ", 10), RangeError);
     assert.ok(prettyJSON(deep, "  ", 100).length > 64 * 10 + 63);
+  });
+
+  test("prettyJSON clamps depth at 0 on unbalanced closing brackets", () => {
+    assert.equal(prettyJSON("}"), "\n}");
+    assert.equal(prettyJSON("]]"), "\n]\n]");
+    assert.equal(prettyJSON("[1]]]"), "[\n  1\n]\n]\n]");
+    assert.equal(prettyJSON('{"a":1}}'), '{\n  "a": 1\n}\n}');
   });
 });
 

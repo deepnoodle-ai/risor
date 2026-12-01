@@ -236,7 +236,8 @@ impl Fail<'_> {
         d.data = self
             .data
             .as_ref()
-            .map(|v| Box::new(v.to_data_bounded(100_000)));
+            .and_then(|v| v.to_data_bounded(100_000))
+            .map(Box::new);
         d.path = self.path.clone().map(Box::new);
         d.cause = self.cause.clone();
         if !self.trace.is_empty() {

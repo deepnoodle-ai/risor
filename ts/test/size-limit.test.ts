@@ -6,7 +6,7 @@
 
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
-import { createEnv, decode, jsonText, loadValue, LoadError, parse, RisorError, tryLoad } from "../src/host/api.ts";
+import { createEnv, decode, jsonText, loadValue, LoadError, parse, renderJSON, RisorError, tryLoad } from "../src/host/api.ts";
 import { typeAny } from "../src/host/type.ts";
 
 function thrown(f: () => unknown): RisorError {
@@ -235,6 +235,38 @@ describe("host data is read only as far as the limit (03 3.2.4 item 2, f10 6.1 i
     const r = typeAny["~standard"].validate(n) as { issues?: { message: string; path?: unknown }[] };
     assert.equal(r.issues?.length, 1);
     assert.ok(n.reads <= 1_000_000, `${n.reads} entries read`);
+  });
+  test("plainOf enforces the depth cap of 200 and preserves paths in place", () => {
+    const nest = (n: number) => {
+      let x: unknown = 1;
+      for (let i = 0; i < n; i++) x = [x];
+      return x;
+    };
+    assert.ok("value" in (typeAny["~standard"].validate(nest(200)) as object));
+    const over = typeAny["~standard"].validate(nest(201)) as { issues?: { message: string; path?: unknown }[] };
+    assert.deepEqual(over.issues, [{ message: "calls and nested values went deeper than the depth limit of 200" }]);
+    const veryDeep = typeAny["~standard"].validate(nest(15_000)) as { issues?: { message: string; path?: unknown }[] };
+    assert.deepEqual(veryDeep.issues, [{ message: "calls and nested values went deeper than the depth limit of 200" }]);
+    const multi = typeAny["~standard"].validate([{ a: NaN }, { b: [1, Infinity] }]) as { issues?: { message: string; path?: unknown }[] };
+    assert.deepEqual(multi.issues?.map((i) => i.path), [[0, "a"], [1, "b", 1]]);
+  });
+  test("renderJSON stops at the 10,000-code-point cap without escaping huge strings or sorting huge maps", () => {
+    const diag = (data: unknown) => ({ phase: "run" as const, code: "failed", message: "boom", data, trace: [] });
+    const parsed = (data: unknown) => JSON.parse(renderJSON([diag(data)])) as { data: unknown };
+    // Exact 10,000-code-point boundaries for ASCII, non-BMP surrogate pairs, and control escapes.
+    assert.equal(parsed("a".repeat(9_998)).data, "a".repeat(9_998));
+    assert.equal(parsed("a".repeat(9_999)).data, null);
+    assert.equal(parsed("😀".repeat(9_998)).data, "😀".repeat(9_998));
+    assert.equal(parsed("😀".repeat(9_999)).data, null);
+    assert.equal(parsed("\u0000".repeat(1_666)).data, "\u0000".repeat(1_666));
+    assert.equal(parsed("\u0000".repeat(1_667)).data, null);
+    // Huge host string is rejected before isWellFormed is called.
+    const hugeStr = "\\".repeat(1_000_000);
+    assert.deepEqual(checked(() => assert.equal(parsed(hugeStr).data, null)), []);
+    // Massive host Map stops reading entries before sorting.
+    const m = big(100_000);
+    assert.equal(parsed(m).data, null);
+    assert.ok(m.reads <= 2_000, `${m.reads} entries read`);
   });
   test("a host string is tested by its length before it is read", () => {
     const s = "a".repeat(100_000) + "\ud800";

@@ -16,7 +16,7 @@
 use crate::diag::{Diagnostic, Error, PathStep, Phase};
 use crate::host::Data;
 use crate::hosttype::{HostType, Opaque, OpaqueType};
-use crate::value::{Kind, Value};
+use crate::value::{Kind, Value, ValueInner};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -157,7 +157,7 @@ pub(crate) fn decode_max<T: Decode + HostType>(
     // The decode counts no steps (R324).
     let all = crate::conform::all(v, &ty, max.max(1), None);
     if !all.is_empty() {
-        return Err(all.iter().map(|f| f.diagnostic()).collect());
+        return Err(all.iter().map(|f| f.decode_diagnostic()).collect());
     }
     if depth(v, 0) > MAX_DEPTH {
         let mut d = Diagnostic::bare(
@@ -367,22 +367,81 @@ impl<T: Decode> Decode for Arc<T> {
     }
 }
 
+/// Bounded conversion of a value to owned [`Data`] (`f10-config.md` 6.1 item 8),
+/// enforcing the 200-level nesting limit, refusing opaque values with
+/// `not-conforming`, and refusing out-of-range host numbers with `number-range`.
+/// Callers count the copy against the copy limit before calling this.
+pub(crate) fn value_to_data(
+    v: &Value<'_>,
+    path: &mut Vec<PathStep>,
+    depth: usize,
+) -> Result<Data, Diagnostic> {
+    match &v.0 {
+        ValueInner::Null => Ok(Data::Null),
+        ValueInner::Bool(b) => Ok(Data::Bool(*b)),
+        ValueInner::Num(n) => Ok(Data::Float(*n)),
+        ValueInner::Str(s) => Ok(Data::Str(s.as_str().to_string())),
+        ValueInner::BadNum => {
+            let msg = crate::messages::build("number-range", "host", &[]);
+            let mut d = Diagnostic::bare(Phase::Run, "number-range", msg);
+            d.class = Some("environment");
+            d.path = Some(Box::new(path.clone()));
+            Err(d)
+        }
+        ValueInner::Opaque(_) => {
+            let mut d = Diagnostic::bare(
+                Phase::Run,
+                "not-conforming",
+                "an opaque value is not decoded",
+            );
+            d.class = Some("value");
+            d.path = Some(Box::new(path.clone()));
+            Err(d)
+        }
+        ValueInner::List(_) | ValueInner::HList(_) => {
+            if depth + 1 > MAX_DEPTH {
+                return Err(crate::conform::too_deep());
+            }
+            let n = v.len().unwrap_or(0);
+            let mut out = Vec::with_capacity(n.min(256));
+            for i in 0..n {
+                path.push(PathStep::Index(i));
+                let item = value_to_data(&v.elem(i), path, depth + 1);
+                path.pop();
+                out.push(item?);
+            }
+            Ok(Data::List(out))
+        }
+        ValueInner::Map(_) | ValueInner::HMap(_) => {
+            if depth + 1 > MAX_DEPTH {
+                return Err(crate::conform::too_deep());
+            }
+            let mut out = BTreeMap::new();
+            for (k, x) in v.entries() {
+                let key = k.as_str().to_string();
+                path.push(PathStep::Key(key.clone()));
+                let val = value_to_data(&x, path, depth + 1);
+                path.pop();
+                out.insert(key, val?);
+            }
+            Ok(Data::Map(out))
+        }
+    }
+}
+
 impl Decode for Data {
     fn decode(v: &Value<'_>, cx: &mut DecodeCx) -> Option<Self> {
-        // 6.1 item 8: an opaque value is not data.
-        fn opaque(v: &Value<'_>) -> bool {
-            match v.kind() {
-                Kind::List => (0..v.len().unwrap_or(0)).any(|i| opaque(&v.elem(i))),
-                Kind::Map => v.entries().iter().any(|(_, x)| opaque(x)),
-                _ => v.as_opaque().is_some(),
+        // 6.1 item 8: bounded depth (200), opaque refused as `not-conforming`,
+        // out-of-range host numbers refused as `number-range`. The decode
+        // counted the copy before calling this.
+        let depth = cx.path.len();
+        match value_to_data(v, &mut cx.path, depth) {
+            Ok(d) => Some(d),
+            Err(d) => {
+                cx.failures.push(d);
+                None
             }
         }
-        if opaque(v) {
-            cx.fail("an opaque value is not decoded");
-            return None;
-        }
-        // The decode counted the copy before it called this.
-        Some(v.copy())
     }
 }
 
@@ -572,5 +631,48 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn decode_rejects_bad_num_with_number_range_and_bounds_data() {
+        let bad_nan = v(Data::Float(f64::NAN));
+        let bad_int = v(Data::Int(i64::MAX));
+        let bad_list = v(Data::List(vec![Data::Float(f64::INFINITY)]));
+
+        // decode_max into typed targets returns number-range (not not-conforming).
+        let e = decode::<f64>(&bad_nan).unwrap_err();
+        assert_eq!(e.first().code, "number-range");
+        let e = decode::<i64>(&bad_int).unwrap_err();
+        assert_eq!(e.first().code, "number-range");
+        let e = decode::<Vec<f64>>(&bad_list).unwrap_err();
+        assert_eq!(e.first().code, "number-range");
+        assert_eq!(
+            e.first().path.as_deref().map(Vec::as_slice),
+            Some(&[PathStep::Index(0)][..])
+        );
+
+        // Decode for Data rejects BadNum with number-range, Opaque with
+        // not-conforming, and depth > 200 with depth-exceeded.
+        let e = decode::<Data>(&bad_nan).unwrap_err();
+        assert_eq!(e.first().code, "number-range");
+        let e = decode::<Data>(&bad_list).unwrap_err();
+        assert_eq!(e.first().code, "number-range");
+        assert_eq!(
+            e.first().path.as_deref().map(Vec::as_slice),
+            Some(&[PathStep::Index(0)][..])
+        );
+
+        let op = v(Data::Opaque(crate::host::OpaqueRef::new("Tok", 1u64)));
+        let e = decode::<Data>(&op).unwrap_err();
+        assert_eq!(e.first().code, "not-conforming");
+
+        let mut d200 = Data::Int(1);
+        for _ in 0..200 {
+            d200 = Data::List(vec![d200]);
+        }
+        assert!(decode::<Data>(&v(d200.clone())).is_ok());
+        let d201 = Data::List(vec![d200]);
+        let e = decode::<Data>(&v(d201)).unwrap_err();
+        assert_eq!(e.first().code, "depth-exceeded");
     }
 }

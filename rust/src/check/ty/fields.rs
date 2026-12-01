@@ -25,7 +25,8 @@ pub struct Fields(Option<Arc<Node>>);
 struct Entry {
     key: String,
     field: Field,
-    /// The size of the key as a string and of the field's type.
+    /// The size of the key as a string, the description as a string, and of
+    /// the field's type.
     size: u64,
     depth: usize,
     plain: bool,
@@ -41,7 +42,9 @@ struct Entry {
 
 impl Entry {
     fn new(key: String, field: Field) -> Arc<Entry> {
+        let doc_size = field.doc.0.as_deref().map_or(0, crate::value::size);
         let size = crate::value::size(&key)
+            .saturating_add(doc_size)
             .saturating_add(field.ty.size())
             .min(SIZE_LIMIT + 1);
         Arc::new(Entry {
@@ -246,9 +249,9 @@ impl Fields {
         }
     }
 
-    /// The sum, over the fields, of the size of the key as a string and the
-    /// size of the type (`05-types.md` 20.7), saturating just above the
-    /// limit.
+    /// The sum, over the fields, of the size of the key as a string, the
+    /// size of the description as a string (R436), and the size of the type
+    /// (`05-types.md` 20.7), saturating just above the limit.
     pub fn size(&self) -> u64 {
         self.0.as_ref().map_or(0, |n| n.size)
     }
@@ -532,7 +535,11 @@ mod tests {
         assert_eq!(Fields::from(want.clone()), got);
         let size: u64 = want
             .iter()
-            .map(|(k, f)| crate::value::size(k) + f.ty.size())
+            .map(|(k, f)| {
+                crate::value::size(k)
+                    + f.doc.0.as_deref().map_or(0, crate::value::size)
+                    + f.ty.size()
+            })
             .sum();
         assert_eq!(got.size(), size);
         assert_eq!(
@@ -581,5 +588,33 @@ mod tests {
         });
         assert!(out.same(&fs));
         assert!(calls <= 10, "{calls} calls");
+    }
+
+    #[test]
+    fn field_doc_counts_toward_size_and_drops_on_loosened() {
+        let mut fs = Fields::new();
+        fs.insert(
+            "a".into(),
+            Field {
+                ty: Ty::int(),
+                optional: false,
+                doc: super::super::Doc(Some(Arc::from("x".repeat(63)))),
+            },
+        );
+        // Under 64 UTF-16 code units: doc adds 0, int adds 1.
+        assert_eq!(fs.size(), 1);
+        fs.insert(
+            "b".into(),
+            Field {
+                ty: Ty::int(),
+                optional: true,
+                doc: super::super::Doc(Some(Arc::from("x".repeat(256)))),
+            },
+        );
+        // 256 / 64 = 4 for doc + 1 for int = 5; total = 6.
+        assert_eq!(fs.size(), 6);
+        let loose = fs.loosened();
+        // Loosening drops descriptions, leaving 1 + 1 = 2.
+        assert_eq!(loose.size(), 2);
     }
 }

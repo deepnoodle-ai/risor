@@ -181,7 +181,8 @@ function readOptions(options: CaseOptions, update: boolean, dir: string): ReadOp
 export function loadCaseFile(path: string, options: CaseOptions = {}): CaseFile {
   const text = readFileSync(path, "utf8");
   if (path.endsWith(".test.risor")) {
-    const f = programCaseFile(text, dirname(path));
+    const dir = dirname(path);
+    const f = programCaseFile(text, dir, readOptions(options, false, dir));
     invalid(f);
     return new File(f, null, false, options, false, null);
   }
@@ -218,7 +219,7 @@ export function caseFile(data: unknown, options: CaseOptions = {}): CaseFile {
 /** A case file from text: a program when `program` is true, else JSON (f09 7.3). */
 export function caseFileText(text: string, program: boolean, options: CaseOptions = {}): CaseFile {
   if (program) {
-    const f = programCaseFile(text, ".");
+    const f = programCaseFile(text, ".", readOptions(options, false, "."));
     invalid(f);
     return new File(f, null, false, options, false, null);
   }

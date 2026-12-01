@@ -137,6 +137,10 @@ pub struct Failure {
     pub path: Vec<PathStep>,
     pub template: &'static str,
     pub params: Vec<(&'static str, String)>,
+    /// True when this failure was caused by an out-of-range host number
+    /// (`ValueInner::BadNum`): conformance reports `not-conforming`, while
+    /// decode reports `number-range` (`f10-config.md` 6.1 item 8).
+    pub bad_num: bool,
 }
 
 impl Failure {
@@ -160,6 +164,20 @@ impl Failure {
         d.class = Some("value");
         d.path = Some(Box::new(self.path.clone()));
         d
+    }
+
+    /// The diagnostic a decode gives (`f10-config.md` 6.1 item 8):
+    /// `number-range` with class `environment` at the path for an out-of-range
+    /// host number; otherwise [`Failure::diagnostic`].
+    pub fn decode_diagnostic(&self) -> Diagnostic {
+        if self.bad_num {
+            let msg = crate::messages::build("number-range", "host", &[]);
+            let mut d = Diagnostic::bare(Phase::Run, "number-range", msg);
+            d.class = Some("environment");
+            d.path = Some(Box::new(self.path.clone()));
+            return d;
+        }
+        self.diagnostic()
     }
 }
 
@@ -202,6 +220,7 @@ fn wrong(path: &[PathStep], t: &Ty, v: &Value<'_>) -> Failure {
         path: path.to_vec(),
         template: "wrong",
         params: vec![("expected", print_short(t)), ("found", found)],
+        bad_num: matches!(v, Value(ValueInner::BadNum)),
     }
 }
 
@@ -317,6 +336,7 @@ impl<M: WalkMeter> Walk<'_, M> {
                 path,
                 template: "missing",
                 params: vec![("key", json_string(&tag))],
+                bad_num: false,
             }));
         };
         let tag_ty = flat
@@ -365,6 +385,7 @@ impl<M: WalkMeter> Walk<'_, M> {
                             path,
                             template: "missing",
                             params: vec![("key", json_string(k))],
+                            bad_num: false,
                         }));
                     }
                 }
@@ -401,6 +422,7 @@ impl<M: WalkMeter> Walk<'_, M> {
                 path,
                 template: "extra",
                 params: vec![("key", json_string(&k))],
+                bad_num: false,
             }));
         }
         // 5. Another rest: every other key is tested.
@@ -434,6 +456,7 @@ pub fn all(v: &Value<'_>, t: &Ty, max: usize, limit: Option<u64>) -> Vec<Failure
         } else {
             Vec::new()
         },
+        bad_num: false,
     };
     // 6.4 step 1. A value that conforms within the limit has no failure,
     // and All would charge the same steps (6.4 item 2): the list is empty.
@@ -608,6 +631,7 @@ impl All {
                 path: self.at(&tag),
                 template: "missing",
                 params: vec![("key", json_string(&tag))],
+                bad_num: false,
             });
             return;
         };
@@ -652,6 +676,7 @@ impl All {
                     path: self.at(k),
                     template: "missing",
                     params: vec![("key", json_string(k))],
+                    bad_num: false,
                 }),
                 None => {}
                 Some(x) => {
@@ -693,6 +718,7 @@ impl All {
                     path: self.at(k),
                     template: "extra",
                     params: vec![("key", json_string(k))],
+                    bad_num: false,
                 });
             } else {
                 let x = v.field(k).unwrap_or(Value(ValueInner::Null));

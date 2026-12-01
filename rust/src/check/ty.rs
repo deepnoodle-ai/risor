@@ -245,9 +245,9 @@ impl std::fmt::Debug for Cache {
 
 impl Rec {
     /// The size of the record: 1, plus for each field the size of its key as
-    /// a string and the size of its type, plus the rest (a rest of `never`
-    /// counts 0). Saturates just above the limit. The fields keep their
-    /// sum, so this is constant work.
+    /// a string, the size of its description as a string (R436), and the size
+    /// of its type, plus the rest (a rest of `never` counts 0). Saturates just
+    /// above the limit. The fields keep their sum, so this is constant work.
     pub fn size(&self) -> u64 {
         *self.cache.size.get_or_init(|| {
             let mut n: u64 = 1u64.saturating_add(self.fields.size());
@@ -2954,7 +2954,9 @@ mod tests {
     fn rec_size_by_rule(r: &Rec) -> u64 {
         let mut n = 1;
         for (k, f) in r.fields.iter() {
-            n += crate::value::size(k) + size_by_rule(&f.ty);
+            n += crate::value::size(k)
+                + f.doc.0.as_deref().map_or(0, crate::value::size)
+                + size_by_rule(&f.ty);
         }
         if !r.rest.is_never() {
             n += size_by_rule(&r.rest);
@@ -2972,7 +2974,11 @@ mod tests {
             let fields: u64 = r
                 .fields
                 .iter()
-                .map(|(k, f)| crate::value::size(k) + size_by_rule(&f.ty))
+                .map(|(k, f)| {
+                    crate::value::size(k)
+                        + f.doc.0.as_deref().map_or(0, crate::value::size)
+                        + size_by_rule(&f.ty)
+                })
                 .sum();
             assert_eq!(r.fields.size(), fields);
             for f in r.fields.values() {

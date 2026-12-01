@@ -111,9 +111,11 @@ fn fail(step: u8, diagnostics: Vec<Diagnostic>, usage: Option<Usage>) -> LoadErr
 }
 
 /// Load a config file into a value (`f10-config.md` 5): steps 0 to 4. The
-/// value is copied into [`Data`], an opaque value as its handle. The copy
-/// counts against the copy limit of 6.1 item 12, 1,000,000 units, before it
-/// copies: past it the load fails at [`STEP_DECODE`] with
+/// value is copied into [`Data`] with the 200-level nesting bound: opaque
+/// values fail at [`STEP_DECODE`] with `not-conforming`, out-of-range host
+/// numbers with `number-range`, and deeper nesting with `depth-exceeded`.
+/// The copy counts against the copy limit of 6.1 item 12, 1,000,000 units,
+/// before it copies: past it the load fails at [`STEP_DECODE`] with
 /// `allocation-exceeded`, of class `limit`, with no path and no span.
 pub fn load_value(
     env: &Env,
@@ -149,7 +151,7 @@ pub fn load_value(
     };
     run_steps(env, text, parse, ty, vars, opts.max, opts.run, |v| {
         crate::bounded::charge_copy(v, COPY_LIMIT).map_err(|d| vec![d])?;
-        Ok(v.copy())
+        crate::decode::value_to_data(v, &mut Vec::new(), 0).map_err(|d| vec![d])
     })
 }
 
@@ -438,5 +440,46 @@ mod tests {
         assert_eq!(err.step, STEP_DECLARE);
         assert_eq!(err.diagnostics[0].phase, crate::Phase::Declare);
         assert_eq!(err.diagnostics[0].code, "no-result");
+    }
+
+    #[test]
+    fn load_value_rejects_bad_num_opaque_and_deep_nesting() {
+        let e = Env::builder()
+            .var("x", "any")
+            .opaque("Tok")
+            .build()
+            .unwrap();
+
+        // Out-of-range host number inside a container (not read during run).
+        let mut v_bad = BTreeMap::new();
+        v_bad.insert("x".to_string(), Data::List(vec![Data::Float(f64::NAN)]));
+        let err = load_value(&e, "x", &v_bad, LoadOptions::default()).unwrap_err();
+        assert_eq!(err.step, STEP_DECODE);
+        assert_eq!(err.diagnostics[0].code, "number-range");
+
+        // Opaque value.
+        let mut v_op = BTreeMap::new();
+        v_op.insert(
+            "x".to_string(),
+            Data::Opaque(crate::host::OpaqueRef::new("Tok", 1u64)),
+        );
+        let err = load_value(&e, "x", &v_op, LoadOptions::default()).unwrap_err();
+        assert_eq!(err.step, STEP_DECODE);
+        assert_eq!(err.diagnostics[0].code, "not-conforming");
+
+        // Nesting past 200 levels (200 ok, 201 fails with depth-exceeded).
+        let mut d200 = Data::Int(1);
+        for _ in 0..200 {
+            d200 = Data::List(vec![d200]);
+        }
+        let mut v200 = BTreeMap::new();
+        v200.insert("x".to_string(), d200.clone());
+        assert!(load_value(&e, "x", &v200, LoadOptions::default()).is_ok());
+
+        let mut v201 = BTreeMap::new();
+        v201.insert("x".to_string(), Data::List(vec![d200]));
+        let err = load_value(&e, "x", &v201, LoadOptions::default()).unwrap_err();
+        assert_eq!(err.step, STEP_DECODE);
+        assert_eq!(err.diagnostics[0].code, "depth-exceeded");
     }
 }

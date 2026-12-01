@@ -2,6 +2,7 @@ package runner
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/rand"
 	"runtime"
@@ -170,4 +171,53 @@ func TestWeighingMakesNoText(t *testing.T) {
 	// One allocation is reading the value raw; making the JSON form, as the
 	// writing pass does, took three more.
 	assert.True(t, allocs <= 1, allocs)
+}
+
+// F9 5.2 item 4 (R437): LoadProgram bounds a .test.risor program's value by
+// the JSONText default text limit (1,000,000 units = 64,000,063 UTF-16 code
+// units) before toData expands shared structure. A large shared DAG makes the
+// program case file invalid immediately without OOMing.
+func TestLoadProgramSharedDAG(t *testing.T) {
+	// 30-level shared list DAG: 2^31 leaves, multi-GB expanded JSON.
+	var b strings.Builder
+	b.WriteString("const a0 = [1, 2];\n")
+	for k := 1; k <= 30; k++ {
+		fmt.Fprintf(&b, "const a%d = [a%d, a%d];\n", k, k-1, k-1)
+	}
+	b.WriteString(`{cases: [{name: "a", source: "1", expect: {value: a30}}]}`)
+
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	t0 := time.Now()
+	_, err := LoadProgram([]byte(b.String()), "dag.test.risor", casefile.Options{})
+	d := time.Since(t0)
+	runtime.ReadMemStats(&after)
+	alloc := after.TotalAlloc - before.TotalAlloc
+
+	var inv *casefile.InvalidError
+	assert.True(t, errors.As(err, &inv), err)
+	assert.True(t, alloc < 16<<20, alloc)
+	assert.True(t, d < 2*time.Second, d)
+
+	// Exact defaultRoom boundary (64,000,063 vs 64,000,064 UTF-16 code units).
+	// Wrapper: [{"expect":{"value":[]},"name":"a","source":"1"}] = 49 chars.
+	// 1000 copies of a 63,997-char string: 1000*(63997+2) + 999 commas = 63,999,999.
+	// Plus one trailing string of length 12: 1 comma + 14 quoted = 15.
+	// Total: 49 + 63,999,999 + 15 = 64,000,063 (valid). Length 13 -> 64,000,064 (invalid).
+	makeBoundary := func(tailLen int) string {
+		return fmt.Sprintf(`
+const s = "a".repeat(63997);
+const g = [s, s, s, s, s, s, s, s, s, s];
+const h = g.flatMap(_ => g);
+const k = h.flatMap(_ => g);
+[{name: "a", source: "1", expect: {value: [...k, %q]}}]
+`, strings.Repeat("b", tailLen))
+	}
+	f, err := LoadProgram([]byte(makeBoundary(12)), "exact.test.risor", casefile.Options{})
+	assert.NoError(t, err)
+	assert.Equal(t, len(f.Cases), 1)
+
+	_, err = LoadProgram([]byte(makeBoundary(13)), "over.test.risor", casefile.Options{})
+	assert.True(t, errors.As(err, &inv), err)
 }

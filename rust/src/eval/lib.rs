@@ -18,7 +18,7 @@ use crate::messages::json_string;
 use crate::number::{self, from_text, NumErr};
 use crate::source::Range;
 use crate::types::text::{Bound, ParamType, Type};
-use crate::value::{is_whole, release, weight, Kind, MapVal, Str, Value, ValueInner};
+use crate::value::{is_whole, release, weight, weight_upto, Kind, MapVal, Str, Value, ValueInner};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -228,6 +228,22 @@ fn text<'a>(v: &'a Option<Value<'_>>) -> &'a str {
 /// A string an entry made, with the weight its charge found.
 fn made<'h>(s: &str, w: u128) -> Value<'h> {
     Value(ValueInner::Str(Str::weighed(s, u64::try_from(w).ok())))
+}
+
+/// Append `count` copies of `chunk` into `buf` (already reserved) by doubling.
+fn push_repeated(buf: &mut Vec<u8>, chunk: &[u8], count: u64) {
+    if count == 0 || chunk.is_empty() {
+        return;
+    }
+    let start = buf.len();
+    buf.extend_from_slice(chunk);
+    let mut done = 1u64;
+    while done < count {
+        let add = done.min(count - done);
+        let end = start + (add as usize) * chunk.len();
+        buf.extend_from_within(start..end);
+        done += add;
+    }
 }
 
 /// Whether a value fits a parameter type by kind (2.6 item 3), and whether
@@ -780,14 +796,24 @@ impl<'h> Run<'h> {
                     Some(b) => (num(&x), num(&b)),
                     None => (0.0, num(&x)),
                 };
-                let k = if b > a { (b - a) as u64 } else { 0 };
+                let k: u64 = if b > a {
+                    ((b as i64 as i128) - (a as i64 as i128)) as u64
+                } else {
+                    0
+                };
                 self.charge(k)?;
-                self.alloc(1 + k)?;
-                Ok(Value::list(
-                    (0..k)
-                        .map(|i| Value(ValueInner::Num(a + i as f64)))
-                        .collect(),
-                ))
+                self.alloc(k.saturating_add(1))?;
+                let Ok(cap) = usize::try_from(k) else {
+                    return Err(self.internal(span));
+                };
+                let mut out = Vec::new();
+                if out.try_reserve_exact(cap).is_err() {
+                    return Err(self.internal(span));
+                }
+                for i in 0..k {
+                    out.push(Value(ValueInner::Num(a + i as f64)));
+                }
+                Ok(Value::list(out))
             }
             "fixed" => {
                 let d = num(&self.val(args, 1).unwrap_or(Value(ValueInner::Null)));
@@ -1003,10 +1029,34 @@ impl<'h> Run<'h> {
                 })
             }
             "slice" => {
+                // Charge receiver steps before scanning or slicing.
+                self.charge(sz_s(self))?;
                 let n = s.chars().count();
                 let (a, b) = positions(num(&a0).unwrap_or(0.0), num(&a1), n);
-                let r: String = s.chars().skip(a).take(b - a).collect();
-                by_s(self, &r)
+                let slice = if a >= b {
+                    ""
+                } else {
+                    let mut start_byte = s.len();
+                    let mut end_byte = s.len();
+                    for (ci, (bi, _)) in s.char_indices().enumerate() {
+                        if ci == a {
+                            start_byte = bi;
+                        }
+                        if ci == b {
+                            end_byte = bi;
+                            break;
+                        }
+                    }
+                    &s[start_byte..end_byte]
+                };
+                let w = (slice.len() >= 64).then(|| {
+                    let cap = self.m.limits.allocation.map_or(u64::MAX, |l| {
+                        l.saturating_sub(self.m.units).saturating_mul(64)
+                    });
+                    weight_upto(slice, cap)
+                });
+                self.alloc(1 + w.map_or(0, |w| w / 64))?;
+                Ok(Value(ValueInner::Str(Str::weighed(slice, w))))
             }
             "repeat" => {
                 let count = num(&a0).unwrap_or(0.0);
@@ -1018,20 +1068,31 @@ impl<'h> Run<'h> {
                         vec![("count", number::to_text(count))],
                     ));
                 }
+                let count_u64 = count as u64;
                 // The receiver is measured only when the count uses it.
-                let w = if count == 0.0 {
+                let w = if count_u64 == 0 {
                     0
                 } else {
-                    count as u128 * w_s(self) as u128
+                    count_u64 as u128 * w_s(self) as u128
                 };
                 let sz_r = (w / 64).min(u64::MAX as u128) as u64;
                 self.charge(sz_r)?;
                 self.alloc(sz_r.saturating_add(1))?;
-                let r = if s.is_empty() {
-                    String::new()
-                } else {
-                    s.repeat(count as usize)
+                if s.is_empty() || count_u64 == 0 {
+                    return Ok(made("", 0));
+                }
+                let Some(total_bytes) = (s.len() as u128)
+                    .checked_mul(count_u64 as u128)
+                    .and_then(|b| usize::try_from(b).ok())
+                else {
+                    return Err(self.internal(span));
                 };
+                let mut buf = Vec::new();
+                if buf.try_reserve_exact(total_bytes).is_err() {
+                    return Err(self.internal(span));
+                }
+                push_repeated(&mut buf, s.as_bytes(), count_u64);
+                let r = String::from_utf8(buf).expect("repeated UTF-8 string");
                 Ok(made(&r, w))
             }
             "padStart" | "padEnd" => {
@@ -1040,15 +1101,15 @@ impl<'h> Run<'h> {
                     Some(_) => text(&a1),
                     None => " ",
                 };
-                let n = s.chars().count();
-                let missing = if fill.is_empty() || length <= n as f64 {
-                    0usize
+                let n = s.chars().count() as u64;
+                let missing: u64 = if fill.is_empty() || length <= n as f64 {
+                    0
                 } else {
-                    (length - n as f64) as usize
+                    (length as u64).saturating_sub(n)
                 };
                 // Read at most `missing` code points of `fill` without
                 // allocating (02-evaluation.md 6.2 item 3).
-                let mut fill_cps = 0usize;
+                let mut fill_cps = 0u64;
                 let mut fill_w = 0u128;
                 let mut prefix_bytes = fill.len();
                 for (bi, ch) in fill.char_indices() {
@@ -1060,13 +1121,13 @@ impl<'h> Run<'h> {
                     fill_w += if ch as u32 > 0xFFFF { 2 } else { 1 };
                 }
                 let (copies, rem_bytes, rem_w) = if fill_cps == missing {
-                    (0usize, prefix_bytes, fill_w)
+                    (0u64, prefix_bytes, fill_w)
                 } else {
                     let rem_cps = missing % fill_cps;
                     let mut rb = 0usize;
                     let mut rw = 0u128;
                     for (ci, (bi, ch)) in fill.char_indices().enumerate() {
-                        if ci == rem_cps {
+                        if ci as u64 == rem_cps {
                             rb = bi;
                             break;
                         }
@@ -1081,17 +1142,28 @@ impl<'h> Run<'h> {
                 let sz_r = (w / 64).min(u64::MAX as u128) as u64;
                 self.charge(sz_r)?;
                 self.alloc(sz_r.saturating_add(1))?;
-                let mut pad = if copies > 0 {
-                    fill.repeat(copies)
-                } else {
-                    String::new()
+                let Some(total_bytes) = (copies as u128)
+                    .checked_mul(fill.len() as u128)
+                    .and_then(|b| b.checked_add(rem_bytes as u128))
+                    .and_then(|b| b.checked_add(s.len() as u128))
+                    .and_then(|b| usize::try_from(b).ok())
+                else {
+                    return Err(self.internal(span));
                 };
-                pad.push_str(&fill[..rem_bytes]);
-                let r = if rec.name == "padStart" {
-                    pad + s
+                let mut buf = Vec::new();
+                if buf.try_reserve_exact(total_bytes).is_err() {
+                    return Err(self.internal(span));
+                }
+                if rec.name == "padStart" {
+                    push_repeated(&mut buf, fill.as_bytes(), copies);
+                    buf.extend_from_slice(&fill.as_bytes()[..rem_bytes]);
+                    buf.extend_from_slice(s.as_bytes());
                 } else {
-                    s.to_string() + &pad
-                };
+                    buf.extend_from_slice(s.as_bytes());
+                    push_repeated(&mut buf, fill.as_bytes(), copies);
+                    buf.extend_from_slice(&fill.as_bytes()[..rem_bytes]);
+                }
+                let r = String::from_utf8(buf).expect("padded UTF-8 string");
                 Ok(made(&r, w))
             }
             _ => Err(self.internal(span)),
@@ -1964,5 +2036,85 @@ mod tests {
         ] {
             assert_eq!(fixed_text(x, d), t, "{x} {d}");
         }
+    }
+
+    #[test]
+    fn huge_allocations_without_limits_return_internal_error() {
+        let env = crate::env::Env::builder()
+            .limits(crate::Limits {
+                steps: None,
+                allocation: None,
+                ..crate::Limits::default()
+            })
+            .build()
+            .unwrap();
+        for src in [
+            r#""a".repeat(9007199254740991)"#,
+            r#""a".padStart(9007199254740991, "b")"#,
+            r#""a".padEnd(9007199254740991, "b")"#,
+            r#"range(0, 9007199254740991)"#,
+        ] {
+            let p = env
+                .compile(
+                    &crate::syntax::parse(src).unwrap(),
+                    crate::api::CompileOptions::default(),
+                )
+                .unwrap();
+            let err = p.run(&crate::host::NoVars).unwrap_err();
+            assert_eq!(err.first().code, "internal-error", "{src}");
+        }
+    }
+
+    #[test]
+    fn string_slice_charges_before_allocating() {
+        use std::collections::BTreeMap;
+        // A 16 MB host string sliced under tiny step and allocation limits
+        // must fail quickly without copying the full string.
+        let big = "a".repeat(16 * 1024 * 1024);
+        let mut vars = BTreeMap::new();
+        vars.insert("s".to_string(), crate::Data::Str(big));
+
+        let env_steps = crate::env::Env::builder()
+            .var("s", "string")
+            .limits(crate::Limits {
+                steps: Some(10),
+                ..crate::Limits::default()
+            })
+            .build()
+            .unwrap();
+        let p_steps = env_steps
+            .compile(
+                &crate::syntax::parse("s.slice(0)").unwrap(),
+                crate::api::CompileOptions::default(),
+            )
+            .unwrap();
+        let start = std::time::Instant::now();
+        for _ in 0..50 {
+            let err = p_steps.run(&vars).unwrap_err();
+            assert_eq!(err.first().code, "steps-exceeded");
+        }
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(500),
+            "string.slice scanned/allocated too much under tiny step limit: {:?}",
+            start.elapsed()
+        );
+
+        let env_alloc = crate::env::Env::builder()
+            .var("s", "string")
+            .limits(crate::Limits {
+                steps: None,
+                allocation: Some(10),
+                ..crate::Limits::default()
+            })
+            .build()
+            .unwrap();
+        let p_alloc = env_alloc
+            .compile(
+                &crate::syntax::parse("s.slice(0)").unwrap(),
+                crate::api::CompileOptions::default(),
+            )
+            .unwrap();
+        let err = p_alloc.run(&vars).unwrap_err();
+        assert_eq!(err.first().code, "allocation-exceeded");
     }
 }

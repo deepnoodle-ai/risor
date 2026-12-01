@@ -148,7 +148,7 @@ export function prettyJSON(text: string, indent = "  ", limit: number | null = D
     const ch = text[i];
     if (inString) {
       out += ch;
-      if (ch === "\\") out += text[++i];
+      if (ch === "\\" && i + 1 < text.length) out += text[++i];
       else if (ch === '"') inString = false;
       continue;
     }
@@ -171,7 +171,7 @@ export function prettyJSON(text: string, indent = "  ", limit: number | null = D
       }
       case "}":
       case "]":
-        depth--;
+        if (depth > 0) depth--;
         out += "\n" + indent.repeat(depth) + ch;
         break;
       case ",":

@@ -677,7 +677,7 @@ function filledSettled(f: Field): boolean {
 
 /** Counts kept for each field of a line, summed over a range at once. */
 interface Measure {
-  /** The field's part of the size of its record (recSize): its key's text and its type. */
+  /** The field's part of the size of its record (recSize): its key's text, its description's text (R436) and its type. */
   size: number;
   /**
    * 1 when the field is not settled by the Joins of a program. A line outlives
@@ -714,7 +714,8 @@ class Sums {
 
 function measure(k: string, f: Field): Measure {
   const program = f.desc === undefined && f.fill === undefined && f.optional;
-  return { size: textSize(k) + typeSize(f.type), open: program ? 0 : 1, filled: filledSettled(f) ? 1 : 0, required: f.optional ? 0 : 1, ref: hasRefDeep(f.type) ? 1 : 0 };
+  const desc = f.desc !== undefined ? textSize(f.desc) : 0;
+  return { size: textSize(k) + desc + typeSize(f.type), open: program ? 0 : 1, filled: filledSettled(f) ? 1 : 0, required: f.optional ? 0 : 1, ref: hasRefDeep(f.type) ? 1 : 0 };
 }
 
 /**
@@ -1594,7 +1595,7 @@ function recSize(r: Rec): number {
   }
   for (const [k, f] of r.fields) {
     tick();
-    n = sat(n + textSize(k) + typeSize(f.type));
+    n = sat(n + textSize(k) + (f.desc !== undefined ? textSize(f.desc) : 0) + typeSize(f.type));
     if (n > SIZE_LIMIT) break;
   }
   n = sat(n);

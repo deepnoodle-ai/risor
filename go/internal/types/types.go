@@ -114,6 +114,9 @@ type Record struct {
 	// known), as litx does for a literal set. A record is not changed once
 	// built.
 	keyx int32
+	// docx caches the text the field descriptions add to the size, plus one
+	// (0: not yet known), as keyx does for keys (05-types.md 20.7, R436).
+	docx int32
 	// alt caches the type of the record alone, made when first asked for
 	// (alts): a narrowing that takes the variants of a union one at a time
 	// then makes no type for each.
@@ -762,7 +765,7 @@ func (c *rctx) joinRec(a, b *Record) *Record {
 	// or exact.
 	exact := func(r *Record) bool { return r.Rest.IsNever() && !r.Closable }
 	cl := (a.Closable && (b.Closable || exact(b))) || (b.Closable && exact(a))
-	return &Record{Fields: fs, Rest: c.join(a.Rest, b.Rest), Closable: cl, keyx: joinKeyText(c.m, a, b, shared)}
+	return &Record{Fields: fs, Rest: c.join(a.Rest, b.Rest), Closable: cl, keyx: joinKeyText(c.m, a, b, shared), docx: 1}
 }
 
 // joinKeyText is the text of the keys of the Join of two records, from the
@@ -1612,7 +1615,7 @@ func (m *Meter) Size(t *Type) int {
 			// F5 2.6: a union is the sum of its variants; flat is not counted.
 			for _, r := range ownVariants(t) {
 				m.Tick()
-				add(1 + keyText(m, r))
+				add(1 + keyText(m, r) + docText(m, r))
 				for _, f := range r.Fields {
 					m.Tick() // a field's size may be known already
 					add(m.Size(f.Type))
@@ -1685,6 +1688,21 @@ func keyText(m *Meter, r *Record) int {
 		n = sat(n + StrSize(f.Key))
 	}
 	atomic.StoreInt32(&r.keyx, int32(n+1))
+	return n
+}
+
+// docText is the text the field descriptions of r add to its size,
+// saturated at MaxSize + 1, kept with r (05-types.md 20.7, R436).
+func docText(m *Meter, r *Record) int {
+	if x := atomic.LoadInt32(&r.docx); x > 0 {
+		return int(x - 1)
+	}
+	n := 0
+	for _, f := range r.Fields {
+		m.Tick()
+		n = sat(n + StrSize(f.Doc))
+	}
+	atomic.StoreInt32(&r.docx, int32(n+1))
 	return n
 }
 

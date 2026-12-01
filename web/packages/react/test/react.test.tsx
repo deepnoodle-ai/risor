@@ -2,7 +2,8 @@ import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { renderToString } from "react-dom/server";
 import { localService } from "@deepnoodle/risor-service";
-import { RisorEditor, RisorProvider, RisorResult, RisorValue } from "../src/index.ts";
+import { RisorEditor, RisorProvider, RisorResult, RisorValue, useRisorRun } from "../src/index.ts";
+import { varsKey } from "../src/hooks.ts";
 
 describe("server rendering", () => {
   test("the editor renders its text in a <pre> before it mounts", () => {
@@ -60,5 +61,38 @@ describe("server rendering", () => {
     assert.match(html, /Does not compile/);
     assert.match(html, /unexpected-end/);
     assert.match(html, /a \+\n {3}\^/);
+  });
+});
+
+describe("varsKey and useRisorRun", () => {
+  test("varsKey handles bigint, Map, and cyclic objects cleanly", () => {
+    assert.notEqual(varsKey({ n: 1n }), varsKey({ n: 1 }));
+    assert.notEqual(varsKey({ n: 1n }), varsKey({ n: "1" }));
+    assert.equal(varsKey({ n: 42n }), varsKey({ n: 42n }));
+    assert.notEqual(varsKey({ m: new Map([["a", 1]]) }), varsKey({ m: new Map([["a", 2]]) }));
+    assert.notEqual(varsKey({ m: new Map([["a", 1]]) }), varsKey({ m: new Map() }));
+    assert.equal(varsKey({ m: new Map([["a", 1]]) }), varsKey({ m: new Map([["a", 1]]) }));
+    const cyc: Record<string, unknown> = { a: 1 };
+    cyc.self = cyc;
+    const cyc2: Record<string, unknown> = { a: 1 };
+    cyc2.self = cyc2;
+    assert.equal(varsKey({ cyc }), varsKey({ cyc: cyc2 }));
+  });
+
+  test("useRisorRun renders without throwing for bigint, Map, and cyclic vars", () => {
+    function Harness({ vars }: { vars: Record<string, unknown> }) {
+      const { running } = useRisorRun({ code: "1", vars });
+      return <span>{String(running)}</span>;
+    }
+    const cyc: Record<string, unknown> = {};
+    cyc.self = cyc;
+    for (const vars of [{ n: 1n }, { m: new Map([["a", 1]]) }, { cyc }]) {
+      const html = renderToString(
+        <RisorProvider service={localService()}>
+          <Harness vars={vars} />
+        </RisorProvider>,
+      );
+      assert.equal(html, "<span>false</span>");
+    }
   });
 });

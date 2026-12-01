@@ -739,10 +739,14 @@ fn stub_impl(
                 return r.answer.clone();
             }
         }
-        // An argument too large to write is written as 6.2 item 4 writes
-        // a value.
-        let args: Vec<String> = args.iter().map(|a| value_text(a, limit)).collect();
-        unmatched.store(format!("no row of {name} matches [{}]", args.join(",")));
+        // Test the whole argument list against the JSON text limit: an
+        // oversized call writes `a value too large to write` without
+        // surrounding brackets (`f09-testing.md` 6.2 item 4).
+        let args_list = Value::list(args.to_vec());
+        unmatched.store(format!(
+            "no row of {name} matches {}",
+            value_text(&args_list, limit)
+        ));
         Err(HostError::from(format!(
             "no row of the stub {name} matches the call"
         )))

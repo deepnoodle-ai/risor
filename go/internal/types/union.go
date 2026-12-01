@@ -471,7 +471,7 @@ func (s *fillStripper) rec(r *Record) *Record {
 			s.m.Tick()
 			fs[i] = Field{Key: f.Key, Type: s.typ(f.Type), Optional: f.Optional, Doc: f.Doc}
 		}
-		out = &Record{Fields: fs, Rest: s.typ(r.Rest), Closable: r.Closable, keyx: r.keyx}
+		out = &Record{Fields: fs, Rest: s.typ(r.Rest), Closable: r.Closable, keyx: atomic.LoadInt32(&r.keyx), docx: atomic.LoadInt32(&r.docx)}
 	}
 	if s.memoR == nil {
 		s.memoR = map[*Record]*Record{}

@@ -17,6 +17,7 @@ export function isName(k: string): boolean {
 
 /** A type built from JSON values: at most one alternative of each kind (05 2.1). */
 interface JType {
+  any?: true;
   null?: true;
   bool?: true;
   number?: "int" | "float";
@@ -36,13 +37,30 @@ function fromJSON(v: unknown): JType {
       return { number: "int" };
     case "string":
       return { string: true };
+    case "object":
+      break;
+    default:
+      return { any: true };
   }
   if (Array.isArray(v)) {
     if (v.length === 0) return { list: "empty" };
-    return { list: v.map(fromJSON).reduce(join) };
+    let acc = fromJSON(v[0]);
+    for (let i = 1; i < v.length; i++) acc = join(acc, fromJSON(v[i]));
+    return { list: acc };
   }
+  if (v instanceof Map) {
+    const fields = new Map<string, JType>();
+    for (const [k, x] of v) {
+      if (typeof k === "string" && x !== undefined) fields.set(k, fromJSON(x));
+    }
+    return { record: { fields, optional: new Set() } };
+  }
+  const proto = Object.getPrototypeOf(v);
+  if (proto !== Object.prototype && proto !== null) return { any: true };
   const fields = new Map<string, JType>();
-  for (const [k, x] of Object.entries(v as Record<string, unknown>)) fields.set(k, fromJSON(x));
+  for (const [k, x] of Object.entries(v as Record<string, unknown>)) {
+    if (x !== undefined) fields.set(k, fromJSON(x));
+  }
   return { record: { fields, optional: new Set() } };
 }
 
@@ -51,6 +69,7 @@ function fromJSON(v: unknown): JType {
  * into one: a field that some values lack becomes optional.
  */
 function join(a: JType, b: JType): JType {
+  if (a.any || b.any) return { any: true };
   const t: JType = {};
   if (a.null || b.null) t.null = true;
   if (a.bool || b.bool) t.bool = true;
@@ -79,6 +98,7 @@ function join(a: JType, b: JType): JType {
 }
 
 function print(t: JType): string {
+  if (t.any) return "any";
   const alts: string[] = [];
   if (t.bool) alts.push("bool");
   if (t.number) alts.push(t.number);
@@ -118,6 +138,7 @@ export function typeOfJSON(v: unknown): string {
 export function describeSample(sample: Record<string, unknown>, options: { groups?: string[] } = {}): Description {
   const variables: Record<string, string> = {};
   for (const k of Object.keys(sample).sort(compareCodePoints)) {
+    if (sample[k] === undefined) continue;
     if (!isName(k)) throw new RangeError(`"${k}" cannot be a variable name: a name is a word that is not reserved`);
     variables[k] = typeOfJSON(sample[k]);
   }

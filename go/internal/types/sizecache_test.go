@@ -36,7 +36,7 @@ func scratchSize(t *Type, memo map[*Type]int) int {
 			for _, r := range ownVariants(t) {
 				add(1)
 				for _, f := range r.Fields {
-					add(StrSize(f.Key) + scratchSize(f.Type, memo))
+					add(StrSize(f.Key) + StrSize(f.Doc) + scratchSize(f.Type, memo))
 				}
 				if !r.Rest.IsNever() {
 					add(scratchSize(r.Rest, memo))
@@ -77,10 +77,10 @@ func TestKeptSizesMatchStructure(t *testing.T) {
 	}
 	for _, x := range []*Type{Int, String, Null, Bool, Lit("a"), Lit(long('x')), Lit(long('y'), "b"),
 		Join(Int, Lit(long('z'))), Join(Null, Lit(long('w'), long('v'))),
-		Rec([]Field{{Key: long('k'), Type: Int}}, nil), Rec([]Field{{Key: "k", Type: Lit(long('q'))}}, Any),
+		Rec([]Field{{Key: long('k'), Type: Int, Doc: long('d')}}, nil), Rec([]Field{{Key: "k", Type: Lit(long('q')), Doc: long('e')}}, Any),
 		MapOfVariants([]*Record{
-			Rec([]Field{{Key: "t", Type: Lit("a")}, {Key: long('p'), Type: Lit(long('r'))}}, nil).rec,
-			Rec([]Field{{Key: "t", Type: Lit("b", long('s'))}, {Key: "n", Type: Int}}, nil).rec,
+			Rec([]Field{{Key: "t", Type: Lit("a")}, {Key: long('p'), Type: Lit(long('r')), Doc: long('d')}}, nil).rec,
+			Rec([]Field{{Key: "t", Type: Lit("b", long('s'))}, {Key: "n", Type: Int, Doc: long('e')}}, nil).rec,
 			Rec([]Field{{Key: "t", Type: Lit("c")}}, nil).rec,
 		})} {
 		add(x)
@@ -105,7 +105,11 @@ func TestKeptSizesMatchStructure(t *testing.T) {
 		func() (string, *Type) { return "MarkTested", MarkTested(pick()) },
 		func() (string, *Type) {
 			x := pick()
-			return "record", Rec([]Field{{Key: long('f'), Type: x}, {Key: "g", Type: pick()}}, nil)
+			doc := ""
+			if rng.Intn(2) == 0 {
+				doc = long('d')
+			}
+			return "record", Rec([]Field{{Key: long('f'), Type: x, Doc: doc}, {Key: "g", Type: pick()}}, nil)
 		},
 		func() (string, *Type) {
 			x := pick()
@@ -162,11 +166,16 @@ func TestKeptSizesMatchStructure(t *testing.T) {
 		if x.rec != nil {
 			for _, r := range append(ownVariants(x), x.rec) {
 				text := 0
+				dtext := 0
 				for _, f := range r.Fields {
 					text = sat(text + StrSize(f.Key))
+					dtext = sat(dtext + StrSize(f.Doc))
 				}
 				if got := keyText(nil, r); got != text {
 					t.Fatalf("step %d, %s: kept key text %d, structure %d", step, name, got, text)
+				}
+				if got := docText(nil, r); got != dtext {
+					t.Fatalf("step %d, %s: kept doc text %d, structure %d", step, name, got, dtext)
 				}
 			}
 		}

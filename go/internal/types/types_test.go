@@ -262,6 +262,21 @@ func TestSizeCountsText(t *testing.T) {
 	j := Join(ra, rb)
 	assert.Equal(t, Size(j), Size(Rec(j.Record().Fields, nil)))
 	assert.Equal(t, Size(j), 1+(1+2+10)+3)
+	// A field description adds StrSize(Doc) (20.7, R436), in a record and in
+	// each variant of a union; a Join of two records drops descriptions.
+	assert.Equal(t, Size(Rec([]Field{{Key: "f", Type: Int, Doc: long("d", 63)}}, nil)), 2)
+	assert.Equal(t, Size(Rec([]Field{{Key: "f", Type: Int, Doc: long("d", 64)}}, nil)), 3)
+	assert.Equal(t, Size(Rec([]Field{{Key: "f", Type: Int, Doc: long("😀", 32)}}, nil)), 3)
+	assert.Equal(t, Size(Rec([]Field{{Key: "f", Type: Int, Doc: long("😀", 31) + "x"}}, nil)), 2)
+	ud := MapOfVariants([]*Record{
+		{Fields: []Field{{Key: "k", Type: Lit("a")}, {Key: "v", Type: Int, Doc: long("d", 256)}}, Rest: Never},
+		{Fields: []Field{{Key: "k", Type: Lit("b"), Doc: long("d", 128)}}, Rest: Never},
+	})
+	assert.True(t, ud.Union() != nil)
+	assert.Equal(t, Size(ud), (1+1+1+4)+(1+1+2))
+	da := Rec([]Field{{Key: "f", Type: Int, Doc: long("d", 256)}}, nil)
+	assert.Equal(t, Size(da), 6)
+	assert.Equal(t, Size(Join(da, da)), 2) // Join drops Doc
 	// A type variable counts 1.
 	assert.Equal(t, Size(Var(long("T", 640))), 1)
 }

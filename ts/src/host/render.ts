@@ -5,7 +5,7 @@
 import { visible } from "../eval/failure.ts";
 import type { LineSpan } from "../syntax/source.ts";
 import { numberToText } from "../value/number.ts";
-import { BAD_NUMBER, Classifier, compareText, jsonString, mapGet, mapKeys, readHost } from "../value/value.ts";
+import { BAD_NUMBER, Classifier, compareText, jsonString, mapGet, mapKeysWithin, readHost } from "../value/value.ts";
 
 export interface RenderTrace {
   span: LineSpan;
@@ -109,40 +109,117 @@ export function renderDetail(ds: readonly RenderDiagnostic[], source: string | n
 function dataJSON(v: unknown, cls: Classifier): string {
   const LIMIT = 10000;
   let out = "";
+  let cps = 0;
   let over = false;
+  const pushAscii = (s: string): void => {
+    cps += s.length;
+    if (cps > LIMIT) {
+      over = true;
+      return;
+    }
+    out += s;
+  };
+  const pushString = (s: string): void => {
+    // Escapes only add code points, and each UTF-16 surrogate pair is one code point.
+    if (cps + 2 + Math.ceil(s.length / 2) > LIMIT) {
+      over = true;
+      return;
+    }
+    cps++;
+    if (cps > LIMIT) {
+      over = true;
+      return;
+    }
+    let chunk = '"';
+    let from = 0;
+    for (let i = 0; i < s.length; i++) {
+      const c = s.charCodeAt(i);
+      if (c >= 0xd800 && c <= 0xdbff && i + 1 < s.length && (s.charCodeAt(i + 1) & 0xfc00) === 0xdc00) {
+        cps++;
+        if (cps > LIMIT) {
+          over = true;
+          return;
+        }
+        i++;
+        continue;
+      }
+      let e: string | null = null;
+      if (c === 0x22) e = '\\"';
+      else if (c === 0x5c) e = "\\\\";
+      else if (c < 0x20) {
+        switch (c) {
+          case 0x08: e = "\\b"; break;
+          case 0x0c: e = "\\f"; break;
+          case 0x0a: e = "\\n"; break;
+          case 0x0d: e = "\\r"; break;
+          case 0x09: e = "\\t"; break;
+          default: e = "\\u00" + c.toString(16).padStart(2, "0");
+        }
+      }
+      if (e !== null) {
+        cps += e.length;
+        if (cps > LIMIT) {
+          over = true;
+          return;
+        }
+        chunk += s.slice(from, i) + e;
+        from = i + 1;
+      } else {
+        cps++;
+        if (cps > LIMIT) {
+          over = true;
+          return;
+        }
+      }
+    }
+    cps++;
+    if (cps > LIMIT) {
+      over = true;
+      return;
+    }
+    out += chunk + s.slice(from) + '"';
+  };
   const walk = (x: unknown, depth: number): void => {
     if (over) return;
+    // Making a host string well formed keeps its UTF-16 length: check the lower bound before reading.
+    if (typeof x === "string" && cps + 2 + Math.ceil(x.length / 2) > LIMIT) {
+      over = true;
+      return;
+    }
     x = readHost(x);
     if (x === BAD_NUMBER) {
-      out += "null";
+      pushAscii("null");
       return;
     }
     switch (cls.kind(x)) {
       case "null":
-        out += "null";
+        pushAscii("null");
         break;
       case "bool":
-        out += String(x);
+        pushAscii(x ? "true" : "false");
         break;
       case "number":
-        out += numberToText(x as number);
+        pushAscii(numberToText(x as number));
         break;
       case "string":
-        out += jsonString(x as string);
+        pushString(x as string);
         break;
       case "list": {
         if (depth + 1 > 200) {
           over = true;
           return;
         }
-        out += "[";
         const xs = x as unknown[];
-        for (let i = 0; i < xs.length && !over; i++) {
-          if (i > 0) out += ",";
-          walk(xs[i], depth + 1);
-          if (out.length > LIMIT * 2) over = Array.from(out).length > LIMIT;
+        if (xs.length > 0 && cps + 2 * xs.length + 1 > LIMIT) {
+          over = true;
+          return;
         }
-        out += "]";
+        pushAscii("[");
+        for (let i = 0; i < xs.length && !over; i++) {
+          if (i > 0) pushAscii(",");
+          walk(xs[i], depth + 1);
+        }
+        if (!over) pushAscii("]");
         break;
       }
       case "map": {
@@ -150,21 +227,27 @@ function dataJSON(v: unknown, cls: Classifier): string {
           over = true;
           return;
         }
-        out += "{";
-        const keys = mapKeys(x as object).sort(compareText);
-        for (let i = 0; i < keys.length && !over; i++) {
-          if (i > 0) out += ",";
-          out += jsonString(keys[i]) + ":";
-          walk(mapGet(x as object, keys[i]), depth + 1);
-          if (out.length > LIMIT * 2) over = Array.from(out).length > LIMIT;
+        // Each entry takes at least `""` + ceil(k.length/2) + `:` + 1-cp value + `,` (or `}`), plus `{`.
+        const keys = mapKeysWithin(x as object, LIMIT - cps - 1, (k) => Math.ceil(k.length / 2) + 5);
+        if (keys === null) {
+          over = true;
+          return;
         }
-        out += "}";
+        keys.sort(compareText);
+        pushAscii("{");
+        for (let i = 0; i < keys.length && !over; i++) {
+          if (i > 0) pushAscii(",");
+          pushString(keys[i]);
+          if (over) return;
+          pushAscii(":");
+          walk(mapGet(x as object, keys[i]), depth + 1);
+        }
+        if (!over) pushAscii("}");
         break;
       }
       default:
-        out += "null";
+        pushAscii("null");
     }
-    if (!over && out.length > LIMIT && Array.from(out).length > LIMIT) over = true;
   };
   walk(v, 0);
   return over ? "null" : out;
