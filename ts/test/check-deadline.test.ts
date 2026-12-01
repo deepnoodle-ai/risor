@@ -6,8 +6,10 @@
 
 import { describe, mock, test } from "node:test";
 import assert from "node:assert/strict";
-import { createEnv, Env, loadValue, LoadError, parse, parseTemplate, RisorError } from "../src/index.ts";
-import { DEFAULT_CHECK_DEADLINE_MS, envCheckDeadlineMs } from "../src/host/api.ts";
+import {
+  createEnv, DEFAULT_CHECK_DEADLINE_MS, Env, loadValue, LoadError, parse, parseTemplate, RisorError,
+} from "../src/index.ts";
+import { envCheckDeadlineMs } from "../src/host/api.ts";
 import type { Case } from "../src/suite/casefile.ts";
 import { assistOutcome, executeCase } from "../src/suite/runner.ts";
 import { caseFile, caseFileText } from "../src/testing.ts";
