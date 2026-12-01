@@ -3555,8 +3555,9 @@ impl Rendering {
     }
 
     /// The JSON form of `s`. Its escapes can take `buf` past `keep_to` by at
-    /// most 5 times the length of `s`. As `push_str`, it is not measured
-    /// once the weight measured passes `cap`.
+    /// most 5 times the length of `s`. As `push_str`, its weight is measured
+    /// only up to `cap`, and its escapes are not counted once the weight
+    /// measured passes it.
     fn quote(&mut self, text: &Str<'_>, cap: u64) {
         let s = text.as_str();
         if self.keep(s.len() + 2) {
@@ -3570,6 +3571,10 @@ impl Rendering {
         if self.w > cap {
             return;
         }
+        self.w += text.weight_upto(cap - self.w);
+        if self.w > cap {
+            return;
+        }
         // The quotes and escapes are ASCII.
         let x = 2 + s
             .bytes()
@@ -3579,7 +3584,7 @@ impl Rendering {
                 _ => 0,
             })
             .sum::<usize>();
-        self.w += text.weight() + x as u64;
+        self.w += x as u64;
         self.n += s.len() + x;
     }
 
@@ -3962,5 +3967,26 @@ mod tests {
             assert_eq!(measured.n, kept.buf.len(), "{s:?}");
             assert_eq!(measured.weight(), kept.weight(), "{s:?}");
         }
+    }
+
+    /// A quoted string not kept is measured only up to the cap: the weight
+    /// found is above the cap and at most the whole weight, and its escapes
+    /// are not counted, since the charge of that size fails.
+    #[test]
+    fn a_measured_quote_stops_at_the_cap() {
+        let s = "a\n".repeat(1 << 20);
+        let text = Str::Lent(&s);
+        let cap = 1000;
+        let mut r = Rendering::new(String::new());
+        r.keep_to = 0;
+        r.quote(&text, cap);
+        assert!(r.w > cap && r.w < weight(&s), "{}", r.w);
+        assert_eq!(r.n, 0);
+        // Under the cap, the measure is whole, escapes included.
+        let mut r = Rendering::new(String::new());
+        r.keep_to = 0;
+        r.quote(&text, u64::MAX);
+        assert_eq!(r.w, weight(&s) + 2 + (1 << 20));
+        assert_eq!(r.n, s.len() + 2 + (1 << 20));
     }
 }
