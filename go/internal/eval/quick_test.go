@@ -32,7 +32,8 @@ func TestQuickFormulaMatchesTree(t *testing.T) {
 						args[i] = txt
 					}
 					c := &libCall{e: e, info: in, recv: txt, args: args}
-					f := fenv{c: c, n: n, k: n / 2, v: n}
+					// No limit: no weight is cut at the cap (weight.go).
+					f := fenv{c: c, r: &run{maxSteps: NoLimit, maxUnits: NoLimit}, n: n, k: n / 2, v: n}
 					want := pair.f.Eval(&f)
 					got := pair.q.eval(c, &f)
 					assert.Equal(t, got, want, Key(e)+" "+pair.f.String())

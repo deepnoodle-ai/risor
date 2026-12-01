@@ -18,9 +18,7 @@ use crate::messages::json_string;
 use crate::number::{self, from_text, NumErr};
 use crate::source::Range;
 use crate::types::text::{Bound, ParamType, Type};
-use crate::value::{
-    is_whole, log2_ceil, release, size, weight, Kind, MapVal, Str, Value, ValueInner,
-};
+use crate::value::{is_whole, release, weight, Kind, MapVal, Str, Value, ValueInner};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -227,9 +225,9 @@ fn text<'a>(v: &'a Option<Value<'_>>) -> &'a str {
     v.as_ref().and_then(|v| v.as_str()).unwrap_or_default()
 }
 
-/// The weight of several strings taken together, divided by 64.
-fn sz_all<'a>(ss: impl Iterator<Item = &'a str>) -> u64 {
-    ss.map(weight).sum::<u64>() / 64
+/// A string an entry made, with the weight its charge found.
+fn made<'h>(s: &str, w: u128) -> Value<'h> {
+    Value(ValueInner::Str(Str::weighed(s, u64::try_from(w).ok())))
 }
 
 /// Whether a value fits a parameter type by kind (2.6 item 3), and whether
@@ -688,7 +686,7 @@ impl<'h> Run<'h> {
             "len" => {
                 let n = match &x {
                     Value(ValueInner::Str(s)) => {
-                        self.charge(size(s.as_str()))?;
+                        self.charge(self.str_size(s))?;
                         s.as_str().chars().count()
                     }
                     _ => x.len().unwrap_or(0),
@@ -701,16 +699,16 @@ impl<'h> Run<'h> {
                 }
                 let mut out = super::Rendering::new(String::new());
                 self.render(&x, &mut out, true, span)?;
-                let sz = out.weight() / 64;
-                self.charge(sz)?;
-                self.alloc(1 + sz)?;
+                let w = out.weight();
+                self.charge(w / 64)?;
+                self.alloc(1 + w / 64)?;
                 let s = self.rendered(out, |r, o| r.render(&x, o, true, span))?;
-                Ok(Value::str(s))
+                Ok(Value::str_w(&s, w))
             }
             "int" | "float" => {
                 let n = match &x {
                     Value(ValueInner::Str(s)) => {
-                        self.charge(size(s.as_str()))?;
+                        self.charge(self.str_size(s))?;
                         let text = s.as_str().trim_matches(is_space);
                         let p = |form: &'static str| {
                             fail(
@@ -762,7 +760,7 @@ impl<'h> Run<'h> {
             "min" | "max" => {
                 let vals: Vec<Value<'h>> =
                     (0..args.len()).filter_map(|i| self.val(args, i)).collect();
-                let s = sz_all(vals.iter().filter_map(|v| v.as_str()));
+                let s = self.sz_all(vals.iter().filter_map(|v| v.as_text()));
                 self.charge(vals.len() as u64 - 1 + s)?;
                 let want = if name == "min" {
                     Ordering::Less
@@ -883,9 +881,16 @@ impl<'h> Run<'h> {
         span: Range,
     ) -> R<'h, Value<'h>> {
         // Nothing is copied before it is charged: the receiver and the
-        // arguments are read where they are.
+        // arguments are read where they are. The receiver's weight is found
+        // only by an entry whose charge holds it, and from the weight kept
+        // with it when it has one (`Run::weigh`).
         let s = recv.as_str().unwrap_or_default();
-        let sz_s = size(s);
+        let text_s = match recv {
+            Value(ValueInner::Str(t)) => Some(t),
+            _ => None,
+        };
+        let w_s = |run: &Self| text_s.map_or(0, |t| run.weigh(t));
+        let sz_s = |run: &Self| text_s.map_or(0, |t| run.str_size(t));
         let a0 = self.val(args, 0);
         let a1 = self.val(args, 1);
         let num = |v: &Option<Value<'h>>| match v {
@@ -895,19 +900,26 @@ impl<'h> Run<'h> {
         // Steps, units, then the result, for an entry that charges by
         // `sz(s)` and `1 + sz(result)`.
         let by_s = |run: &mut Self, result: &str| -> R<'h, Value<'h>> {
-            run.charge(sz_s)?;
-            run.alloc(1 + size(result))?;
-            Ok(Value::str(result.to_string()))
+            run.charge(sz_s(run))?;
+            // Fewer than 64 bytes have size 0, found with no scan.
+            let w = (result.len() >= 64).then(|| weight(result));
+            run.alloc(1 + w.map_or(0, |w| w / 64))?;
+            Ok(Value(ValueInner::Str(Str::weighed(result, w))))
         };
         match rec.name.as_str() {
             "toUpperCase" | "toLowerCase" => {
-                self.charge(sz_s)?;
-                self.alloc(1 + sz_s)?;
-                Ok(Value::str(if rec.name == "toUpperCase" {
+                // The result has the receiver's weight, found where the
+                // size needs it.
+                let w = (s.len() >= 64).then(|| w_s(self));
+                let sz = w.map_or(0, |w| w / 64);
+                self.charge(sz)?;
+                self.alloc(1 + sz)?;
+                let r = if rec.name == "toUpperCase" {
                     casemap::upper(s)
                 } else {
                     casemap::lower(s)
-                }))
+                };
+                Ok(Value(ValueInner::Str(Str::weighed(&r, w))))
             }
             "trim" => by_s(self, s.trim_matches(is_space)),
             "removePrefix" => by_s(self, s.strip_prefix(text(&a0)).unwrap_or(s)),
@@ -921,7 +933,8 @@ impl<'h> Run<'h> {
                     } else {
                         s.ends_with(p)
                     };
-                self.charge(size(p))?;
+                // The charge is the argument's size alone.
+                self.charge(a0.as_ref().map_or(0, |v| self.value_size(v)))?;
                 Ok(Value(ValueInner::Bool(r)))
             }
             "split" => {
@@ -935,6 +948,7 @@ impl<'h> Run<'h> {
                 } else {
                     s.matches(sep).count() + 1
                 };
+                let sz_s = sz_s(self);
                 self.charge(sz_s + p as u64)?;
                 self.alloc(1 + 2 * p as u64 + sz_s)?;
                 let parts: Vec<Value<'h>> = if sep.is_empty() {
@@ -957,20 +971,28 @@ impl<'h> Run<'h> {
                 } else {
                     s.matches(old).count()
                 } as u128;
-                // `new` is measured only when it is used.
-                let wn = if c == 0 { 0 } else { weight(new) as u128 };
-                let w = (weight(s) as u128 + c * wn).saturating_sub(c * weight(old) as u128);
-                let sz_r = (w / 64).min(u64::MAX as u128) as u64;
-                self.charge(sz_s.saturating_add(sz_r))?;
-                self.alloc(sz_r.saturating_add(1))?;
-                Ok(Value::str(if c == 0 {
-                    s.to_string()
+                // `new` and `old` are measured only when they are used.
+                let ws = w_s(self);
+                let (wn, wo) = if c == 0 {
+                    (0, 0)
                 } else {
-                    s.replace(old, new)
-                }))
+                    (weight(new) as u128, weight(old) as u128)
+                };
+                let w = (ws as u128 + c * wn).saturating_sub(c * wo);
+                let sz_r = (w / 64).min(u64::MAX as u128) as u64;
+                // `ws` holds the charge of `sz(s)`: past the steps that
+                // remain, the charge fails, and when it passes `w` is the
+                // result's weight.
+                self.charge((ws / 64).saturating_add(sz_r))?;
+                self.alloc(sz_r.saturating_add(1))?;
+                Ok(if c == 0 {
+                    made(s, w)
+                } else {
+                    made(&s.replace(old, new), w)
+                })
             }
             "indexOf" => {
-                self.charge(sz_s)?;
+                self.charge(sz_s(self))?;
                 let t = text(&a0);
                 // A text longer than the receiver is answered from the
                 // lengths. `str::find` is linear.
@@ -996,7 +1018,12 @@ impl<'h> Run<'h> {
                         vec![("count", number::to_text(count))],
                     ));
                 }
-                let w = count as u128 * weight(s) as u128;
+                // The receiver is measured only when the count uses it.
+                let w = if count == 0.0 {
+                    0
+                } else {
+                    count as u128 * w_s(self) as u128
+                };
                 let sz_r = (w / 64).min(u64::MAX as u128) as u64;
                 self.charge(sz_r)?;
                 self.alloc(sz_r.saturating_add(1))?;
@@ -1005,7 +1032,7 @@ impl<'h> Run<'h> {
                 } else {
                     s.repeat(count as usize)
                 };
-                Ok(Value::str(r))
+                Ok(made(&r, w))
             }
             "padStart" | "padEnd" => {
                 let length = num(&a0).unwrap_or(0.0);
@@ -1048,7 +1075,7 @@ impl<'h> Run<'h> {
                     }
                     (missing / fill_cps, rb, rw)
                 };
-                let w = (weight(s) as u128)
+                let w = (w_s(self) as u128)
                     .saturating_add((copies as u128).saturating_mul(fill_w))
                     .saturating_add(rem_w);
                 let sz_r = (w / 64).min(u64::MAX as u128) as u64;
@@ -1060,11 +1087,12 @@ impl<'h> Run<'h> {
                     String::new()
                 };
                 pad.push_str(&fill[..rem_bytes]);
-                Ok(Value::str(if rec.name == "padStart" {
+                let r = if rec.name == "padStart" {
                     pad + s
                 } else {
                     s.to_string() + &pad
-                }))
+                };
+                Ok(made(&r, w))
             }
             _ => Err(self.internal(span)),
         }
@@ -1107,8 +1135,7 @@ impl<'h> Run<'h> {
     fn entries_in_order(&mut self, m: &Value<'h>) -> R<'h, Vec<(Str<'h>, Value<'h>)>> {
         let es = m.entries();
         let n = es.len() as u64;
-        let s = sz_all(es.iter().map(|(k, _)| k.as_str()));
-        self.charge(log2_ceil(n) * (n + s))?;
+        self.charge(self.order_cost(n, es.iter().map(|(k, _)| k)))?;
         Ok(es)
     }
 
@@ -1167,7 +1194,7 @@ impl<'h> Run<'h> {
                 return Err(self.unordered(name, k, span));
             }
         }
-        self.charge(sz_all(keys.iter().filter_map(|k| k.as_str())))?;
+        self.charge(self.sz_all(keys.iter().filter_map(|k| k.as_text())))?;
         match name {
             "minBy" | "maxBy" => {
                 let want = if name == "minBy" {
@@ -1245,8 +1272,7 @@ impl<'h> Run<'h> {
     fn map_method(&mut self, rec: &Record, recv: &Value<'h>, _span: Range) -> R<'h, Value<'h>> {
         let es = recv.entries();
         let n = es.len() as u64;
-        let s = sz_all(es.iter().map(|(k, _)| k.as_str()));
-        self.charge(n + log2_ceil(n) * (n + s))?;
+        self.charge(n + self.order_cost(n, es.iter().map(|(k, _)| k)))?;
         match rec.name.as_str() {
             "keys" => {
                 self.alloc(1 + n)?;
@@ -1578,8 +1604,7 @@ impl<'h> Run<'h> {
             return Err(self.unordered(name, k, span));
         }
         let nn = n as u64;
-        let s = sz_all(keys.iter().filter_map(|k| k.as_str()));
-        self.charge(log2_ceil(nn) * (nn + s))?;
+        self.charge(self.order_cost(nn, keys.iter().filter_map(|k| k.as_text())))?;
         self.alloc(1 + nn)?;
         let mut idx: Vec<usize> = (0..n).collect();
         // F7 6.3: `"desc"` is a stable sort in descending
@@ -1602,8 +1627,7 @@ impl<'h> Run<'h> {
         keys: Vec<Value<'h>>,
         out: Vec<Value<'h>>,
     ) -> R<'h, Value<'h>> {
-        let s = sz_all(keys.iter().filter_map(|k| k.as_str()));
-        self.charge(s)?;
+        self.charge(self.sz_all(keys.iter().filter_map(|k| k.as_text())))?;
         let mut seen = Distinct::new();
         let mut groups: Vec<(Str<'h>, Vec<Value<'h>>)> = Vec::new();
         for (k, e) in keys.iter().zip(out.iter()) {
@@ -1692,10 +1716,10 @@ impl<'h> Run<'h> {
             "min" | "max" | "sort" | "unique" => {
                 let xs = self.ordered_scan(name, recv, span)?;
                 let nn = n as u64;
-                let s = sz_all(xs.iter().filter_map(|v| v.as_str()));
+                let strs = || xs.iter().filter_map(|v| v.as_text());
                 match name {
                     "min" | "max" => {
-                        self.charge(nn + s)?;
+                        self.charge(nn + self.sz_all(strs()))?;
                         let want = if name == "min" {
                             Ordering::Less
                         } else {
@@ -1710,14 +1734,14 @@ impl<'h> Run<'h> {
                         Ok(best.unwrap_or(Value(ValueInner::Null)))
                     }
                     "sort" => {
-                        self.charge(nn + log2_ceil(nn) * (nn + s))?;
+                        self.charge(nn + self.order_cost(nn, strs()))?;
                         self.alloc(1 + nn)?;
                         let mut xs = xs;
                         xs.sort_by(cmp);
                         Ok(Value::list(xs))
                     }
                     _ => {
-                        self.charge(nn + s)?;
+                        self.charge(nn + self.sz_all(strs()))?;
                         let mut seen_n: HashSet<u64> = HashSet::new();
                         let mut seen_s = Distinct::new();
                         let keep: Vec<bool> = xs
@@ -1770,7 +1794,7 @@ impl<'h> Run<'h> {
                     };
                     es.push((ks, v));
                 }
-                let s = sz_all(es.iter().map(|(k, _)| k.as_str()));
+                let s = self.sz_all(es.iter().map(|(k, _)| k));
                 self.charge(n as u64 + s)?;
                 self.alloc(1 + 2 * n as u64)?;
                 Ok(Value(ValueInner::Map(Rc::new(MapVal::from_written(es)))))
@@ -1850,10 +1874,9 @@ impl<'h> Run<'h> {
                         }
                     }
                 }
-                let w: u128 = parts
-                    .iter()
-                    .map(|p| weight(p.as_str()) as u128)
-                    .sum::<u128>()
+                // The parts' weights stop past the steps that remain, where
+                // the charge fails; when it passes, `w` is the result's.
+                let w: u128 = self.weigh_all(parts.iter()) as u128
                     + (n.saturating_sub(1) as u128) * weight(&sep) as u128;
                 let sz_r = (w / 64).min(u64::MAX as u128) as u64;
                 self.charge((n as u64).saturating_add(sz_r))?;
@@ -1867,7 +1890,7 @@ impl<'h> Run<'h> {
                     }
                     out.push_str(p.as_str());
                 }
-                Ok(Value::str(out))
+                Ok(made(&out, w))
             }
             _ => Err(self.internal(span)),
         }

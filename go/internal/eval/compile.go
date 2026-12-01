@@ -257,6 +257,7 @@ func (p *Program) putRun(r *run) {
 		*c = libCall{}
 	}
 	r.lcTop = 0
+	r.fe = fenv{} // it holds the last call's elements or keys
 	r.strs = nil
 	r.hasDeepPtr = false
 	r.steps, r.units, r.depth, r.walk = 0, 0, 0, 0

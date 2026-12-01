@@ -538,7 +538,7 @@ function envNames(env: Env, taken: Set<string>): Candidate[] {
   for (const k of [...e.variableTypes.keys()].sort(compareText)) add({ label: k, kind: "variable", detail: printType(e.variableTypes.get(k)!), insert: k });
   const fns: Candidate[] = [];
   for (const [k, f] of FUNCTIONS) if (!e.removed.has(k)) fns.push({ label: k, kind: "function", detail: f.record.signature, insert: k });
-  for (const [k, f] of e.functions) if (f.namespace === null) fns.push({ label: k, kind: "function", detail: printSignature(f.sig, e.opaque, e.named), insert: k });
+  for (const [k, f] of e.functions) if (f.namespace === null) fns.push({ label: k, kind: "function", detail: printSignature(f.sig, (f.scope ?? e).opaque, (f.scope ?? e).named), insert: k });
   fns.sort((a, b) => compareText(a.label, b.label));
   for (const c of fns) add(c);
   const ns = new Set<string>([...e.groups, ...e.namespaces]);
@@ -674,7 +674,7 @@ class Context {
       }
       if (e.namespaces.has(ns)) {
         const out: Candidate[] = [];
-        for (const [k, f] of e.functions) if (f.namespace === ns) out.push({ label: k.slice(ns.length + 1), kind: "function", detail: printSignature(f.sig, e.opaque, e.named), insert: k.slice(ns.length + 1) });
+        for (const [k, f] of e.functions) if (f.namespace === ns) out.push({ label: k.slice(ns.length + 1), kind: "function", detail: printSignature(f.sig, (f.scope ?? e).opaque, (f.scope ?? e).named), insert: k.slice(ns.length + 1) });
         return out.sort((a, b) => compareText(a.label, b.label));
       }
     }
@@ -694,7 +694,7 @@ class Context {
     if (a.list !== undefined) addKind("list");
     if (a.map !== undefined) addKind("map");
     for (const o of [...(a.opaque ?? [])].sort(compareText)) {
-      for (const md of e.methods.values()) if (md.type === o && !methods.has(md.name)) methods.set(md.name, printSignature({ ...md.sig }, e.opaque, e.named));
+      for (const md of e.methods.values()) if (md.type === o && !methods.has(md.name)) methods.set(md.name, printSignature({ ...md.sig }, (md.scope ?? e).opaque, (md.scope ?? e).named));
     }
     for (const k of [...methods.keys()].sort(compareText)) out.push({ label: k, kind: "method", detail: methods.get(k)!, insert: k });
     return out;
@@ -839,7 +839,7 @@ class Context {
             if (f !== undefined && f.sig.params[i] !== undefined) {
               // The parameter's type, when it holds no type variable: a name no environment declares.
               try {
-                pt = fromNode(f.sig.params[i].type as import("../types/typetext.ts").TypeNode, { opaque: e.opaque, named: e.named });
+                pt = fromNode(f.sig.params[i].type as import("../types/typetext.ts").TypeNode, { opaque: (f.scope ?? e).opaque, named: (f.scope ?? e).named });
               } catch {
                 pt = null;
               }
@@ -1112,7 +1112,7 @@ function hoverRecord(env: Env, prog: A.Program, res: Resolution, chk: CheckResul
         }
         const host = e.functions.get(full);
         if (host !== undefined) {
-          out = rec("function", tp(n), printSignature(host.sig, e.opaque, e.named), envDocOf(env, "function", full));
+          out = rec("function", tp(n), printSignature(host.sig, (host.scope ?? e).opaque, (host.scope ?? e).named), envDocOf(env, "function", full));
           break;
         }
         const lib = FUNCTIONS.get(full) ?? GROUP_FUNCTIONS.get(full);
@@ -1130,7 +1130,7 @@ function hoverRecord(env: Env, prog: A.Program, res: Resolution, chk: CheckResul
         if (target !== undefined) {
           const full = `${(n.x as A.Ident).name}.${n.name}`;
           const host = e.functions.get(full);
-          if (host !== undefined) out = rec("function", tp(n), printSignature(host.sig, e.opaque, e.named), envDocOf(env, "function", full));
+          if (host !== undefined) out = rec("function", tp(n), printSignature(host.sig, (host.scope ?? e).opaque, (host.scope ?? e).named), envDocOf(env, "function", full));
           else {
             const lib = GROUP_FUNCTIONS.get(full);
             out = rec("function", tp(n), lib?.record.signature ?? null, lib === undefined ? null : (GROUP_DOCS.get(full) ?? null));
@@ -1158,7 +1158,7 @@ function hoverRecord(env: Env, prog: A.Program, res: Resolution, chk: CheckResul
             for (const o of [...(a.opaque ?? [])].sort(compareText)) {
               const md = e.methods.get(`${o}.${n.name}`);
               if (md !== undefined) {
-                signature = printSignature(md.sig, e.opaque, e.named);
+                signature = printSignature(md.sig, (md.scope ?? e).opaque, (md.scope ?? e).named);
                 doc = envDocOf(env, "method", `${o}.${n.name}`);
                 break;
               }

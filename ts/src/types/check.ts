@@ -39,6 +39,8 @@ export interface CheckSig {
   tested: number[];
   /** Rendered argument positions (05 13.5): an argument the entry renders as text. */
   renders: number[];
+  /** The names the signature's type text is read against, when not the environment's (f04 3.4 item 1). */
+  scope?: { opaque: ReadonlySet<string>; named?: ReadonlyMap<string, Type> };
 }
 
 export interface CheckEnv {
@@ -1786,6 +1788,8 @@ class Checker {
   /** Solve one call of a library entry or a host function or method (13.5). */
   private solve(sig: CheckSig, node: A.Call | A.MethodCall, recv: A.Expr | null, recvType: Type | null, args: A.Arg[], f: Facts, isMethod: boolean, recvSpan?: Span): Type {
     const params = sig.sig.params;
+    // The names the signature is read against: an inherited host signature keeps its parent's (f04 3.4 item 1).
+    const scope = sig.scope ?? this.env;
     const span = node.span;
     // 1. Count.
     let min = 0;
@@ -1865,7 +1869,7 @@ class Checker {
         this.say("cannot-infer", la.span, "default", { name: callName });
         continue;
       }
-      const inst = (n: TypeNode) => fromNode(n, { opaque: this.env.opaque, named: this.env.named, variable: (v) => sol.get(v) ?? NEVER });
+      const inst = (n: TypeNode) => fromNode(n, { opaque: scope.opaque, named: scope.named, variable: (v) => sol.get(v) ?? NEVER });
       const r = fn.result;
       const level = node.level;
       const use = (again: boolean) => (la.fn !== null ? this.fnPassed(la.fn, qs.map(inst)) : this.lambdaUse(la, qs.map(inst), f, level, again, callName));
@@ -1888,7 +1892,7 @@ class Checker {
       // this is the rule as 13.5 states it.
       const qVars = new Set(qs.flatMap(varsOf));
       const seed = varsOf(r).find((v) => qVars.has(v) && before.has(v));
-      const instBefore = (n: TypeNode) => fromNode(n, { opaque: this.env.opaque, named: this.env.named, variable: (v) => before.get(v) ?? NEVER });
+      const instBefore = (n: TypeNode) => fromNode(n, { opaque: scope.opaque, named: scope.named, variable: (v) => before.get(v) ?? NEVER });
       if (seed !== undefined && fits(b.type, instBefore(r)) !== 1) {
         this.rollback(m);
         const got: { t: Type | null } = { t: null };
@@ -1918,7 +1922,7 @@ class Checker {
       else if (fit === 2) this.site("dynamic", span, span);
     }
     // 5. Fit, through the form.
-    const inst = (n: TypeNode) => fromNode(n, { opaque: this.env.opaque, named: this.env.named, variable: (v) => sol.get(v) ?? NEVER });
+    const inst = (n: TypeNode) => fromNode(n, { opaque: scope.opaque, named: scope.named, variable: (v) => sol.get(v) ?? NEVER });
     const argCode = (place: Type, want: Type) => (hasNull(place) && !isNever(nonnull(place)) && fits(nonnull(place), want) !== 0 ? "maybe-null" : "arg-mismatch");
     // The receiver is fitted with its type as the chain gave it, after `?.` and nonnull (9.1).
     if (sig.recv !== null && recv !== null && recvType !== null) {

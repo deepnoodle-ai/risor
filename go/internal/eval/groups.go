@@ -460,7 +460,7 @@ func jsonBuild(s string) any {
 // jsonParse is 6.2.
 func jsonParse(r *run, c *libCall) any {
 	s := c.args[0].(string)
-	r.step(8 * value.Size(s))
+	r.step(8 * r.sizeOf(s))
 	p := &jsonPass{s: s}
 	switch {
 	case !p.run():
@@ -629,7 +629,7 @@ func nearest(w int64, frac string) float64 {
 
 func timeParse(r *run, c *libCall) any {
 	s := c.args[0].(string)
-	r.step(value.Size(s))
+	r.step(r.sizeOf(s))
 	w, frac, ok := parseTime(s)
 	if !ok {
 		r.invalid(c, "not-a-time", messages.Val("text", s))
@@ -817,7 +817,7 @@ func duration(s string) (string, bool) {
 
 func timeDuration(r *run, c *libCall) any {
 	s := c.args[0].(string)
-	r.step(value.Size(s))
+	r.step(r.sizeOf(s))
 	text, ok := duration(s)
 	if !ok {
 		r.invalid(c, "not-a-duration", messages.Val("text", s))
@@ -914,7 +914,7 @@ func decode64(s string) ([]byte, bool) {
 
 func base64Decode(r *run, c *libCall) any {
 	s := c.args[0].(string)
-	r.step(value.Size(s))
+	r.step(r.sizeOf(s))
 	b, ok := decode64(s)
 	if !ok {
 		r.invalid(c, "not-base64")

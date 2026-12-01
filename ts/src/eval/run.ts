@@ -1,7 +1,7 @@
 // The state of one run: usage, the four limits, slots, frames, variables (02 sections 5, 6, 8; f17 11.5).
 
 import type { Span } from "../syntax/source.ts";
-import { BAD_NUMBER, Classifier, readHost } from "../value/value.ts";
+import { BAD_NUMBER, Classifier, LONG, RMap, mapGet, mapIsEmpty, mapKeys, readHost, truthy, wellFormed } from "../value/value.ts";
 import type { Kind } from "../value/value.ts";
 import { RunFailure } from "./failure.ts";
 import type { WalkCtx } from "./conform.ts";
@@ -146,11 +146,136 @@ export class Run {
     return this.cls.kind(v);
   }
 
-  /** Read a value taken out of host data or a container (03 3.4.4). */
+  /** Read a value that enters the run from the host, not out of a container (03 3.4.4). */
   read(v: unknown, span: Span): unknown {
     const r = readHost(v);
     if (r === BAD_NUMBER) throw new RunFailure("number-range", span, "host");
     return r;
+  }
+
+  // ---- reads out of containers ------------------------------------------------
+  //
+  // Host text is made well formed where it is read (03 3.4.5). A container may
+  // be the host's, or the run's own holding copies of host values (`slice`, a
+  // spread), so a read out of one checks the text it finds. The check of a
+  // long string costs time in proportion to its weight, and a read charges one
+  // step, so the run checks each long string once: it keeps the read of each
+  // long string by container and key, and it skips the check for a container
+  // it built from values it holds, whose strings are all well formed already.
+
+  /** Containers this run built that hold no ill-formed string of weight LONG or more. */
+  private wellFormedIn: WeakSet<object> | null = null;
+  /** The reads of long strings out of other containers: by key, the string when it was well formed, else the raw string and its read. */
+  private longReads: WeakMap<object, Map<string | number, string | { raw: string; read: string }>> | null = null;
+  /** The sizes of host maps, kept for the run; -1 for a map known not to be empty. */
+  private sizes: WeakMap<object, number> | null = null;
+
+  /** Read `v`, the value under key `k` of the container `c` (03 3.4.4). */
+  readAt(c: object, k: string | number, v: unknown, span: Span): unknown {
+    if (typeof v === "string") return v.length < LONG ? wellFormed(v) : this.readLong(c, k, v);
+    const r = readHost(v);
+    if (r === BAD_NUMBER) throw new RunFailure("number-range", span, "host");
+    return r;
+  }
+
+  /** Read the long string `s` under key `k` of the container `c`, checking it at most once in the run. */
+  private readLong(c: object, k: string | number, s: string): string {
+    if (this.wellFormedIn !== null && this.wellFormedIn.has(c)) return s;
+    const all = (this.longReads ??= new WeakMap());
+    let reads = all.get(c);
+    if (reads === undefined) {
+      reads = new Map();
+      all.set(c, reads);
+    }
+    const kept = reads.get(k);
+    if (kept !== undefined) {
+      // The same string object as before in all but a host that changed its data during the run.
+      if (kept === s) return s;
+      if (typeof kept !== "string" && kept.raw === s) return kept.read;
+    }
+    const read = wellFormed(s);
+    reads.set(k, read === s ? s : { raw: s, read });
+    return read;
+  }
+
+  /**
+   * What a list `out` the run builds holds, from `xs[from]` to `xs[to - 1]`
+   * copied out of `xs` without being read (a spread, `slice`): 0 for no long
+   * string, 1 for long strings that are all well formed, 2 for an ill-formed
+   * one. Each long string of `xs` is checked as `readAt` checks it, so the
+   * work is the copy's plus the checks the run has not made before.
+   */
+  copied(xs: unknown[], from = 0, to = xs.length): number {
+    if (this.wellFormedIn !== null && this.wellFormedIn.has(xs)) return 1;
+    let found = 0;
+    for (let i = from; i < to; i++) {
+      const v = xs[i];
+      if (typeof v === "string" && v.length >= LONG) {
+        if (this.readLong(xs, i, v) !== v) return 2;
+        found = 1;
+      }
+    }
+    return found;
+  }
+
+  /** As `copied`, for the values under `keys` of a map, copied out of it without being read. */
+  copiedValues(m: object, keys: string[]): number {
+    if (this.wellFormedIn !== null && this.wellFormedIn.has(m)) return 1;
+    let found = 0;
+    for (const k of keys) {
+      const v = mapGet(m, k);
+      if (typeof v === "string" && v.length >= LONG) {
+        if (this.readLong(m, k, v) !== v) return 2;
+        found = 1;
+      }
+    }
+    return found;
+  }
+
+  /** As `copiedValues`, for the value under one key. */
+  copiedValue(m: object, k: string): number {
+    if (this.wellFormedIn !== null && this.wellFormedIn.has(m)) return 1;
+    const v = mapGet(m, k);
+    if (typeof v !== "string" || v.length < LONG) return 0;
+    return this.readLong(m, k, v) === v ? 1 : 2;
+  }
+
+  /** Note the container `c` the run built, given what its values are (`heldLong`, `copied`): with 1, no read of it checks a long string. */
+  built<T extends object>(c: T, what: number): T {
+    if (what === 1) (this.wellFormedIn ??= new WeakSet()).add(c);
+    return c;
+  }
+
+  /** The number of entries of a map, a host map's counted once in the run (03 3.4.3 item 1). */
+  mapSize(m: object): number {
+    if (m instanceof RMap) return m.size;
+    const sizes = (this.sizes ??= new WeakMap());
+    let n = sizes.get(m);
+    if (n === undefined || n < 0) {
+      n = mapKeys(m).length;
+      sizes.set(m, n);
+    }
+    return n;
+  }
+
+  /** Whether a map has no entries: a host map's answer is kept for the run. */
+  mapIsEmpty(m: object): boolean {
+    if (m instanceof RMap) return m.size === 0;
+    const sizes = (this.sizes ??= new WeakMap());
+    let n = sizes.get(m);
+    if (n === undefined) {
+      n = mapIsEmpty(m) ? 0 : -1;
+      sizes.set(m, n);
+    }
+    return n === 0;
+  }
+
+  /** The language's truthiness (01 6.5), with the emptiness of a host map kept for the run. */
+  truthy(v: unknown): boolean {
+    if (typeof v === "boolean") return v;
+    if (typeof v !== "object" || v === null || Array.isArray(v) || v instanceof RMap) return truthy(v, this.cls);
+    // A host map, or an opaque value, which is always truthy (03 3.4.6).
+    return this.cls.kind(v) === "map" ? !this.mapIsEmpty(v) : true;
   }
 
   /** Read variable `i` of the program, named `name`, asking the host at most once (03 3.4.1). */

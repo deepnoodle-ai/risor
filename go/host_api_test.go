@@ -128,3 +128,44 @@ func TestChildEnvironments(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equal(t, v, any([]any{1.0, 2.0, "s", nil}))
 }
+
+// A child that declares a named type again keeps the types its parent gave
+// to what it inherits (F4 3.4 item 1): the new type is the child's only.
+func TestChildRedeclaresNamedType(t *testing.T) {
+	mk := func(c *risor.Call, args []any) (any, error) { return map[string]any{"id": 7.0}, nil }
+	parent, err := risor.NewEnv(risor.NamedType("Order", "{id: int}"),
+		risor.Var("order", "Order"), risor.Var("orders", "Order[]"),
+		risor.Function{Name: "mk", Type: "() => Order", Impl: mk})
+	assert.NoError(t, err)
+	child, err := parent.With(risor.NamedType("Order", "{id: string}"), risor.Var("fresh", "Order"))
+	assert.NoError(t, err)
+	vars := risor.Map{"order": map[string]any{"id": 5.0}, "orders": []any{}, "fresh": map[string]any{"id": " x "}}
+	for src, want := range map[string]any{
+		`mk().id + 1`:           8.0,
+		`order.id + 1`:          6.0,
+		`len(orders)`:           0.0,
+		`fresh.id.trim()`:       "x",
+		`[order.id, fresh.id]`:  []any{5.0, " x "},
+		`mk().id == order.id`:   false,
+		`orders.map(o => o.id)`: []any{},
+	} {
+		x, err := risor.Parse(src)
+		assert.NoError(t, err)
+		p, err := child.Compile(x)
+		assert.NoError(t, err, src)
+		v, err := p.Run(context.Background(), vars)
+		assert.NoError(t, err, src)
+		assert.Equal(t, v, want, src)
+	}
+	// The parent's types: an inherited id is an int, not a string.
+	for _, src := range []string{`mk().id.trim()`, `order.id.trim()`, `orders[0]?.id?.trim()`} {
+		x, err := risor.Parse(src)
+		assert.NoError(t, err)
+		_, err = child.Check(x)
+		assert.Error(t, err, src)
+	}
+	// The description shows the inherited declarations with those types.
+	assert.Equal(t, describe(t, child), `{"functions":{"mk":"() => {id: int}"},`+
+		`"limits":{"allocation":1000000,"depth":200,"steps":1000000},"opaque":{},"reject":["constant-condition"],"removed":[],`+
+		`"types":{"Order":"{id: string}"},"variables":{"fresh":"{id: string}","order":"{id: int}","orders":"{id: int}[]"},"version":"3.0"}`)
+}

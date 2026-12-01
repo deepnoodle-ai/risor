@@ -40,11 +40,26 @@ export const DEFAULT_LIMITS: Limits = { steps: 1_000_000, allocation: 1_000_000,
 /** The largest depth limit a host may set (03 3.6.1). */
 export const MAX_DEPTH = 400;
 
+/**
+ * The names a signature's type text is read against: the opaque type names
+ * and the named types (f04 3.3).
+ */
+export interface TypeScope {
+  opaque: ReadonlySet<string>;
+  named: ReadonlyMap<string, Type>;
+}
+
 export interface FunctionDecl {
   name: string; // with its namespace, as `geo.distance`
   namespace: string | null;
   sig: SigNode;
   signature: string;
+  /**
+   * For a function a child environment inherits, the names of the
+   * environment that declared it: its signature keeps the types it had there
+   * (f04 3.4 item 1). Absent, the environment's own names.
+   */
+  scope?: TypeScope;
 }
 
 export interface MethodDecl {
@@ -52,6 +67,8 @@ export interface MethodDecl {
   name: string;
   sig: SigNode;
   signature: string;
+  /** As FunctionDecl.scope, for a method a child environment inherits. */
+  scope?: TypeScope;
 }
 
 /** What a case or a host declares (03 3.3.1), in its portable form. */
@@ -77,6 +94,10 @@ export interface Declarations {
   inheritedTypes?: ReadonlyMap<string, Type>;
   methods?: Record<string, string>;
   functions?: Record<string, string>; // name -> signature
+  /** The functions a child environment inherits, by name: the names their signatures are read against (f04 3.4). */
+  functionScopes?: ReadonlyMap<string, TypeScope>;
+  /** As functionScopes, for the methods a child inherits, by `Type.method`. */
+  methodScopes?: ReadonlyMap<string, TypeScope>;
   reject?: string[];
   returns?: string;
   limits?: Partial<Limits>;
@@ -375,7 +396,8 @@ export function declare(d: Declarations, library: ReadonlySet<string>): DeclareR
       errs.push(diag("name-clash", `${full} is declared as a variable and a function`));
       continue;
     }
-    env.functions.set(full, { name: full, namespace, sig: s.node, signature });
+    const scope = d.functionScopes?.get(full);
+    env.functions.set(full, { name: full, namespace, sig: s.node, signature, ...(scope !== undefined ? { scope } : {}) });
     if (namespace !== null) env.namespaces.add(namespace);
   }
   for (const ns of env.namespaces) {
@@ -405,7 +427,8 @@ export function declare(d: Declarations, library: ReadonlySet<string>): DeclareR
       errs.push(diag("bad-signature", `the receiver of ${key} is not a declared opaque type`));
       continue;
     }
-    env.methods.set(key, { type, name, sig: s.node, signature });
+    const scope = d.methodScopes?.get(key);
+    env.methods.set(key, { type, name, sig: s.node, signature, ...(scope !== undefined ? { scope } : {}) });
   }
 
   if (d.reject !== undefined) {
@@ -447,6 +470,8 @@ export function declare(d: Declarations, library: ReadonlySet<string>): DeclareR
     }
   }
   for (const fn of [...env.functions.values(), ...env.methods.values()]) {
+    // An inherited signature was read against its own names when the parent was built.
+    if (fn.scope !== undefined) continue;
     for (const n of nodesOf(fn.sig)) {
       try {
         typeOf(n, true);
@@ -469,8 +494,15 @@ export function declare(d: Declarations, library: ReadonlySet<string>): DeclareR
 
   // f17 12.4: the recursive types the declarations reach. Two of one name are one type, or name-clash.
   {
-    // One walk from every root: each type is visited once, however many roots reach it.
-    const reached = refsReached([...env.named.values(), ...env.variableTypes.values()]);
+    // One walk from every root: each type is visited once, however many roots reach it. An
+    // environment's own signatures reach only its named types; an inherited one may reach a
+    // recursive type of its parent that the child's names no longer hold.
+    const inheritedSigs: Type[] = [];
+    for (const fn of [...env.functions.values(), ...env.methods.values()]) {
+      if (fn.scope === undefined) continue;
+      for (const n of nodesOf(fn.sig)) inheritedSigs.push(fromNode(n, { opaque: fn.scope.opaque, named: fn.scope.named, variable: () => ANY }));
+    }
+    const reached = refsReached([...env.named.values(), ...env.variableTypes.values(), ...inheritedSigs]);
     const same = (a: Ref, b: Ref): boolean => {
       if (a === b) return true;
       try {

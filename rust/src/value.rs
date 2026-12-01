@@ -16,20 +16,62 @@ pub const MAX_WHOLE: f64 = 9007199254740991.0;
 /// A string: text the run created, or text lent by the program or the host.
 #[derive(Clone)]
 pub enum Str<'h> {
-    Rc(Rc<str>),
+    /// Text the run created, and its weight where the run found it when it
+    /// made the text (`UNWEIGHED` where it did not). Kept with the text, a
+    /// weight is found once, not at each use. It fills the room beside the
+    /// tag, so a `Str` stays 24 bytes (`layout`).
+    Rc(Rc<str>, u32),
     Lent(&'h str),
 }
+
+/// The weight kept with a string whose weight is not known.
+const UNWEIGHED: u32 = u32::MAX;
 
 impl<'h> Str<'h> {
     pub fn as_str(&self) -> &str {
         match self {
-            Str::Rc(s) => s,
+            Str::Rc(s, _) => s,
             Str::Lent(s) => s,
         }
     }
 
     pub fn new(s: String) -> Str<'h> {
-        Str::Rc(Rc::from(s))
+        Str::Rc(Rc::from(s), UNWEIGHED)
+    }
+
+    /// Text the run created, whose weight is `w` when it is known.
+    #[inline]
+    pub fn weighed(s: &str, w: Option<u64>) -> Str<'h> {
+        let Some(w) = w else {
+            return Str::Rc(Rc::from(s), UNWEIGHED);
+        };
+        debug_assert!(s.len() > 1 << 12 || w == weight(s), "{s:?} {w}");
+        Str::Rc(Rc::from(s), u32::try_from(w).unwrap_or(UNWEIGHED))
+    }
+
+    /// The weight kept with the string, if it has one.
+    #[inline]
+    fn kept(&self) -> Option<u64> {
+        match self {
+            Str::Rc(_, w) if *w != UNWEIGHED => Some(u64::from(*w)),
+            _ => None,
+        }
+    }
+
+    /// The size (`size`), from the weight when it is kept.
+    pub fn size(&self) -> u64 {
+        match self.kept() {
+            Some(w) => w / 64,
+            None => size(self.as_str()),
+        }
+    }
+
+    /// The weight, or when it is above `cap`, a number above `cap` and at
+    /// most the weight (`weight_upto`).
+    #[inline]
+    pub fn weight_upto(&self, cap: u64) -> u64 {
+        self.kept()
+            .unwrap_or_else(|| weight_upto(self.as_str(), cap))
     }
 }
 
@@ -40,11 +82,38 @@ impl PartialEq for Str<'_> {
 }
 
 /// The weight of a string: code points, each above U+FFFF counted twice
-/// (`02-evaluation.md` 4). It is the length in UTF-16 units.
+/// (`02-evaluation.md` 4). It is the length in UTF-16 units: each byte that
+/// begins a code point counts 1, and one that begins four bytes 1 more.
 pub fn weight(s: &str) -> u64 {
-    s.chars()
-        .map(|c| if c as u32 > 0xFFFF { 2 } else { 1 })
+    bytes_weight(s.as_bytes())
+}
+
+/// The weight of a run of UTF-8 bytes, which may begin or end inside a code
+/// point: a continuation byte counts 0.
+fn bytes_weight(b: &[u8]) -> u64 {
+    // A count of bytes, which the compiler turns into wide operations.
+    b.iter()
+        .map(|&x| ((x as i8) >= -0x40) as u64 + (x >= 0xF0) as u64)
         .sum()
+}
+
+/// The weight of a string, or when it is above `cap`, a number above `cap`
+/// and at most the weight: the scan stops once it passes `cap`. A charge
+/// that a weight above `cap` must fail can stop there too.
+#[inline]
+pub fn weight_upto(s: &str, cap: u64) -> u64 {
+    // The weight is at most the count of bytes.
+    if s.len() as u64 <= cap {
+        return weight(s);
+    }
+    let mut w = 0;
+    for b in s.as_bytes().chunks(1 << 16) {
+        w += bytes_weight(b);
+        if w > cap {
+            break;
+        }
+    }
+    w
 }
 
 /// The size of a string: its weight divided by 64, rounded down.
@@ -266,7 +335,7 @@ impl<'h> Value<'h> {
     pub(crate) fn owns(&self) -> bool {
         matches!(
             self.0,
-            ValueInner::Str(Str::Rc(_))
+            ValueInner::Str(Str::Rc(..))
                 | ValueInner::List(_)
                 | ValueInner::Map(_)
                 | ValueInner::Opaque(_)
@@ -290,6 +359,11 @@ impl<'h> Value<'h> {
     /// Wrap an owned string as a [`Value`].
     pub(crate) fn str(s: String) -> Value<'h> {
         Value(ValueInner::Str(Str::new(s)))
+    }
+
+    /// Wrap text the run made, whose weight is `w`, as a [`Value`].
+    pub(crate) fn str_w(s: &str, w: u64) -> Value<'h> {
+        Value(ValueInner::Str(Str::weighed(s, Some(w))))
     }
 
     /// Wrap a vector of values as a list [`Value`].
@@ -379,6 +453,14 @@ impl<'h> Value<'h> {
     pub fn as_str(&self) -> Option<&str> {
         match &self.0 {
             ValueInner::Str(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    /// The string, with the weight kept with it, when this value is one.
+    pub(crate) fn as_text(&self) -> Option<&Str<'h>> {
+        match &self.0 {
+            ValueInner::Str(s) => Some(s),
             _ => None,
         }
     }
@@ -678,6 +760,43 @@ mod tests {
             v = Value::list(vec![v]);
         }
         drop(v);
+    }
+
+    /// The count of bytes is the count of UTF-16 units, and a scan that
+    /// stops past a cap gives a number above it and at most the weight.
+    #[test]
+    fn a_weight_counts_utf16_units_and_stops_past_a_cap() {
+        let text: String = ["a", "é", "\u{20ac}", "\u{1F600}", "\u{10FFFF}", "\u{FFFF}"]
+            .iter()
+            .cycle()
+            .take(60_000)
+            .copied()
+            .collect();
+        for end in [0, 1, 7, 64, 65_536, text.len()] {
+            let end = (end..=text.len())
+                .find(|&e| text.is_char_boundary(e))
+                .unwrap_or(text.len());
+            let s = &text[..end];
+            let w = s.encode_utf16().count() as u64;
+            assert_eq!(weight(s), w, "{end}");
+            assert_eq!(weight_upto(s, u64::MAX), w, "{end}");
+            for cap in [0, 1, w / 2, w.saturating_sub(1), w] {
+                let got = weight_upto(s, cap);
+                assert!(got == w || (got > cap && got <= w), "{end} {cap} {got}");
+                if cap >= w {
+                    assert_eq!(got, w);
+                }
+            }
+        }
+        let kept = Str::weighed("ab", Some(2));
+        assert_eq!(
+            (kept.weight_upto(u64::MAX), kept.weight_upto(0), kept.size()),
+            (2, 2, 0)
+        );
+        let big = "x".repeat(200);
+        let unknown = Str::weighed(&big, None);
+        assert_eq!((unknown.weight_upto(u64::MAX), unknown.size()), (200, 3));
+        assert!(unknown.weight_upto(10) > 10);
     }
 
     #[test]

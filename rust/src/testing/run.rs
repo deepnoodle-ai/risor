@@ -176,9 +176,10 @@ fn fixture_test(case: &Case, env: &Env) -> Option<(Vec<Json>, String)> {
                 kind: &str,
                 name: &str,
                 stub: &Stub,
-                sig: &crate::types::text::Sig|
+                sig: &crate::types::text::Sig,
+                names: &crate::check::ty::Names|
      -> Option<(Vec<Json>, String)> {
-        let result = crate::check::ty::substitute(&sig.result, &data.names, &any);
+        let result = crate::check::ty::substitute(&sig.result, names, &any);
         for (i, r) in stub.calls.iter().enumerate() {
             let place = |last: &str| {
                 vec![
@@ -211,7 +212,8 @@ fn fixture_test(case: &Case, env: &Env) -> Option<(Vec<Json>, String)> {
     fs.sort_by(|a, b| a.0.cmp(&b.0));
     for (name, stub) in fs {
         if let Some(f) = data.functions.iter().find(|f| f.name == *name) {
-            if let Some(r) = rows(&mut interner, "functions", name, stub, &f.sig) {
+            let names = f.names(&data.names);
+            if let Some(r) = rows(&mut interner, "functions", name, stub, &f.sig, names) {
                 return Some(r);
             }
         }
@@ -225,7 +227,8 @@ fn fixture_test(case: &Case, env: &Env) -> Option<(Vec<Json>, String)> {
             .iter()
             .find(|h| h.type_name == t && h.name == m)
         {
-            if let Some(r) = rows(&mut interner, "methods", key, stub, &h.sig) {
+            let names = h.names(&data.names);
+            if let Some(r) = rows(&mut interner, "methods", key, stub, &h.sig, names) {
                 return Some(r);
             }
         }

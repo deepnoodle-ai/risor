@@ -155,6 +155,24 @@ type tOther struct {
 	Name string `json:"name"`
 }
 
+// A NaN or an infinity in a float field does not enter a run, with the layer
+// on as with it off: the read fails with number-range, class environment
+// (03-host.md 3.4.4).
+func TestTypedLayerNonFinite(t *testing.T) {
+	for _, f := range []float64{math.NaN(), math.Inf(1), math.Inf(-1)} {
+		n := tnode()
+		n.Leaf.F = f
+		n.Items[1].F = f
+		for _, src := range []string{`n.leaf.f`, `n.leaf.f == n.leaf.f`, `string(n.leaf.f)`,
+			`n.leaf.f + 1`, `n.items.map(x => x.f)`, `n.items[*].f`} {
+			before := typedPlans
+			o := sameBoth(t, src, n)
+			assert.True(t, typedPlans > before, "no read planned: "+src)
+			assert.True(t, strings.Contains(o.err, "number-range environment"), src+": "+o.err)
+		}
+	}
+}
+
 func TestTypedLayerOtherSlices(t *testing.T) {
 	// A host slice whose elements are of another Go type than declared.
 	for _, items := range []any{[]tOther{{"i1"}, {"x"}}, []any{tLeaf{Name: "i1"}, map[string]any{"name": "i1"}}} {

@@ -254,11 +254,17 @@ func undeclaredOpaque(t *types.Type, declared map[string]bool) (string, bool) {
 }
 
 // TypeOf derives the type of a Go type by the binding rules of F1 6.2: a
-// type that implements Opaque gives its opaque name, asked of the type's
-// zero value; one that implements encoding.TextMarshaler gives string; then
+// pointer type *T gives T or null, since a nil pointer is presented as
+// null, where T is the opaque name when *T implements Opaque, else string
+// when *T implements encoding.TextMarshaler, else T's own type; a type
+// that implements Opaque gives its opaque name, asked of the type's zero
+// value; one that implements encoding.TextMarshaler gives string; then
 // bool, string, the integer and float types, slices and arrays, maps with
-// string keys, pointers (T or null), every interface type (any), and
-// structs (an exact record of the fields encoding/json would write).
+// string keys, every interface type (any), and structs (an exact record
+// of the fields encoding/json would write). So *regexp.Regexp gives
+// string | null, and a *Session whose pointer receiver implements Opaque
+// gives Session | null. A host that never passes a nil pointer declares
+// the variable by type text instead: Var("s", "Session").
 // A struct that contains itself through a slice, an array, a map or a
 // pointer gives a recursive type, named by the Go type's name with its
 // first letter upper-cased (F17 12.4). Anything else, a type that contains
@@ -326,15 +332,14 @@ func (d *deriver) derive(rt reflect.Type) (*types.Type, error) {
 		}
 		return types.Any, nil
 	}
-	if rt.Implements(opaqueIface) {
-		if rt.Kind() == reflect.Pointer && rt.Elem().Implements(opaqueIface) {
-			// *T of an opaque T is T or null.
-		} else {
-			name := reflect.Zero(rt).Interface().(value.Opaque).OpaqueType()
-			return types.Opaque(name), nil
-		}
+	if rt.Kind() == reflect.Pointer {
+		return d.pointer(rt)
 	}
-	if rt.Implements(textIface) && !(rt.Kind() == reflect.Pointer && rt.Elem().Implements(textIface)) {
+	if rt.Implements(opaqueIface) {
+		name := reflect.Zero(rt).Interface().(value.Opaque).OpaqueType()
+		return types.Opaque(name), nil
+	}
+	if rt.Implements(textIface) {
 		return types.String, nil
 	}
 	switch rt.Kind() {
@@ -366,12 +371,6 @@ func (d *deriver) derive(rt reflect.Type) (*types.Type, error) {
 			return nil, err
 		}
 		return types.MapOf(el), nil
-	case reflect.Pointer:
-		el, err := d.nested(rt.Elem())
-		if err != nil {
-			return nil, err
-		}
-		return types.WithNull(el), nil
 	case reflect.Struct:
 		d.guard++
 		defer func() { d.guard-- }()
@@ -386,6 +385,27 @@ func (d *deriver) derive(rt reflect.Type) (*types.Type, error) {
 		return types.Rec(fs, nil), nil
 	}
 	return nil, fmt.Errorf("no rule of the binding covers %v", rt)
+}
+
+// pointer derives *T as T or null (R411): a nil pointer is presented as
+// null, whatever *T implements. When *T implements Opaque and T does not,
+// T is the opaque name, asked of the nil pointer; when *T implements
+// encoding.TextMarshaler and T implements neither interface, T is string.
+// Otherwise T is derived by the rows, from T.
+func (d *deriver) pointer(rt reflect.Type) (*types.Type, error) {
+	el, elem := (*types.Type)(nil), rt.Elem()
+	switch {
+	case rt.Implements(opaqueIface) && !elem.Implements(opaqueIface):
+		el = types.Opaque(reflect.Zero(rt).Interface().(value.Opaque).OpaqueType())
+	case rt.Implements(textIface) && !elem.Implements(textIface) && !elem.Implements(opaqueIface):
+		el = types.String
+	default:
+		var err error
+		if el, err = d.nested(elem); err != nil {
+			return nil, err
+		}
+	}
+	return types.WithNull(el), nil
 }
 
 // nested derives a type inside another. A type met again while it is

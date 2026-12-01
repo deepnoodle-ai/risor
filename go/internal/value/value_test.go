@@ -58,6 +58,23 @@ func TestWeight(t *testing.T) {
 	assert.Equal(t, Cut(string(make([]rune, 65))) != "", true)
 }
 
+// WeightTo gives the whole weight up to its limit, and past the limit a
+// weight that is past it and no more than the whole.
+func TestWeightTo(t *testing.T) {
+	for _, s := range []string{"", "abc", strings.Repeat("a", 10000), strings.Repeat("é😀a", 3000),
+		strings.Repeat("a", 4095) + "😀" + strings.Repeat("é", 5000), "a\xf0", strings.Repeat("\xff", 9000)} {
+		whole := Weight(s)
+		for _, limit := range []int64{0, 1, 2, whole / 2, whole - 1, whole, whole + 1, int64(len(s)), math.MaxInt64} {
+			w, ok := WeightTo(s, limit)
+			if whole <= limit {
+				assert.True(t, ok && w == whole, "%q %d", s, limit)
+			} else {
+				assert.True(t, !ok && w > limit && w <= whole, "%q %d", s, limit)
+			}
+		}
+	}
+}
+
 func makePtrChain(leaf any, depth int) any {
 	cur := leaf
 	for range depth {

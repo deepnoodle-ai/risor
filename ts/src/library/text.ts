@@ -66,34 +66,41 @@ export function trimWhiteSpace(s: string): string {
 }
 
 /**
- * The positions, in UTF-16 units, of the occurrences of a non-empty `t` in
- * `s`, left to right without overlap (04 3.5 rule 4). Work is bounded by a
- * constant times 1 + w(s) (rule 5): the platform's search for `t` under 64 in
- * weight, a search of its own (Knuth-Morris-Pratt) otherwise. A match of
- * UTF-16 units in well-formed text is a match of code points.
+ * A search for a non-empty `t` (04 3.5): the function it gives takes `s` and
+ * a UTF-16 offset `from`, and gives the offset of the first occurrence of `t`
+ * in `s` at or after `from`, or -1. Calls that each start at the end of the
+ * occurrence before find the occurrences left to right without overlap (rule
+ * 4), and all of them together do work bounded by a constant times 1 + w(s)
+ * (rule 5): the platform's search for `t` under 64 in weight, a search of its
+ * own (Knuth-Morris-Pratt) otherwise. The platform's search for a long `t` is
+ * quadratic in the worst case. A match of UTF-16 units in well-formed text is
+ * a match of code points.
  */
-export function occurrences(s: string, t: string): number[] {
-  const out: number[] = [];
-  if (t.length > s.length) return out;
-  if (t.length < 64) {
-    for (let i = s.indexOf(t); i !== -1; i = s.indexOf(t, i + t.length)) out.push(i);
-    return out;
-  }
+export function searcher(t: string): (s: string, from: number) => number {
+  if (t.length < 64) return (s, from) => s.indexOf(t, from);
+  let fail: Int32Array | null = null;
+  return (s, from) => {
+    // A text longer than what is left is answered from the lengths, before the table is built.
+    if (t.length > s.length - from) return -1;
+    if (fail === null) fail = failTable(t);
+    for (let i = from, k = 0; i < s.length; i++) {
+      while (k > 0 && s.charCodeAt(i) !== t.charCodeAt(k)) k = fail[k - 1];
+      if (s.charCodeAt(i) === t.charCodeAt(k)) k++;
+      if (k === t.length) return i - t.length + 1;
+    }
+    return -1;
+  };
+}
+
+/** The failure table of Knuth-Morris-Pratt for `t`: in work linear in its length. */
+function failTable(t: string): Int32Array {
   const fail = new Int32Array(t.length);
   for (let i = 1, k = 0; i < t.length; i++) {
     while (k > 0 && t.charCodeAt(i) !== t.charCodeAt(k)) k = fail[k - 1];
     if (t.charCodeAt(i) === t.charCodeAt(k)) k++;
     fail[i] = k;
   }
-  for (let i = 0, k = 0; i < s.length; i++) {
-    while (k > 0 && s.charCodeAt(i) !== t.charCodeAt(k)) k = fail[k - 1];
-    if (s.charCodeAt(i) === t.charCodeAt(k)) k++;
-    if (k === t.length) {
-      out.push(i - t.length + 1);
-      k = 0; // no overlap: start again after the occurrence
-    }
-  }
-  return out;
+  return fail;
 }
 
 /** The code points of a string, each as a string. */

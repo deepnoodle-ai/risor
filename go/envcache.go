@@ -37,8 +37,9 @@ func (c *envCache) checkEnv(e *Env) *check.Env {
 }
 
 // scopeChanged reports whether this environment, while it is built,
-// declares an opaque type or a named type: then the types of its inherited
-// declarations are made again.
+// declares an opaque type or a named type: then its own set of opaque
+// names is made. Its inherited declarations keep their parent's types
+// either way (F4 3.4 item 1).
 func (e *Env) scopeChanged() bool {
 	for k := range e.own {
 		if strings.HasPrefix(k, "o:") || strings.HasPrefix(k, "n:") {
