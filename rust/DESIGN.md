@@ -347,8 +347,8 @@ and macOS usually has 8 MiB.
 
 | Depth limit | Optimized | Unoptimized |
 | --- | --- | --- |
-| 200, the default | 1 MiB (1.9 times the need) | 2 MiB (1.7 times) |
-| 400, the largest | 2 MiB (1.9 times) | 4 MiB (1.9 times) |
+| 200, the default | 1 MiB (2.0 times the need) | 2 MiB (1.7 times) |
+| 400, the largest | 2 MiB (2.0 times) | 4 MiB (1.9 times) |
 
 **Measured.** rustc 1.100.0 (the pinned toolchain), aarch64 macOS; optimized
 is the release profile and unoptimized the dev profile. The least stack, to
@@ -370,10 +370,10 @@ the thread starts. There are two worst forms, one for each build:
 | Work | Optimized | Unoptimized |
 | --- | --- | --- |
 | Parse at the nesting limit (`{a: {a: ...}}`, 100 levels) | 83 KiB | 611 KiB |
-| The chain under a test at depth limits 200 and 400 | 548, 1,092 KiB | 948, 1,908 KiB |
-| The lambdas through `mapValues` at depth limits 200 and 400 | 404, 708 KiB | 1,204, 2,164 KiB |
-| What else opens no level between a self-recursive lambda's body and its call, at depth limit 200: 48 conditionals; 45 operators; 25 pairs of `as` and `in` in a test | 292, 324, 436 KiB | 484, 708, 724 KiB |
-| The same at depth limit 400 | 612, 660, 884 KiB | 980, 1,428, 1,444 KiB |
+| The chain under a test at depth limits 200 and 400 | 500, 1,028 KiB | 948, 1,908 KiB |
+| The lambdas through `mapValues` at depth limits 200 and 400 | 452, 804 KiB | 1,204, 2,164 KiB |
+| What else opens no level between a self-recursive lambda's body and its call, at depth limit 200: 48 conditionals; 45 operators; 25 pairs of `as` and `in` in a test | 276, 308, 404 KiB | 484, 708, 724 KiB |
+| The same at depth limit 400 | 564, 612, 836 KiB | 980, 1,428, 1,444 KiB |
 | Self-recursion (F17 11.6) at depth limit 200: by name, through `map`, through `flatMap` | 180, 244, 260 KiB | 372, 676, 756 KiB |
 | The same at depth limit 400 | 372, 500, 532 KiB | 756, 1,364, 1,524 KiB |
 | Function parameters (F17 13.4 item 6) at depth limit 200: a recursion through a call of a function parameter; a chain of lambdas given on | 180, 180 KiB | 500, 500 KiB |
@@ -403,7 +403,7 @@ next, read with lldb.
 
 | Unit | Optimized | Unoptimized |
 | --- | --- | --- |
-| A call by name at the start of the chain under a test | 2.7 KB | 4.7 KB |
+| A call by name at the start of the chain under a test | 2.6 KB | 4.8 KB |
 | A call through `mapValues` of a lambda with a pattern parameter | 1.5 KB | 4.2 KB |
 | A call through `sortBy` or `some` of a lambda with a pattern parameter | 1.5 KB | 4.0 KB |
 | A call through `flatMap` of a lambda by name | 1.3 KB | 3.4 KB |
@@ -462,7 +462,7 @@ the limit and one call past. It runs each limit on a thread of two thirds of
 the stated figure, so the figure has a margin of 1.5. CI runs it unoptimized
 and optimized. Measured at 3.0.0-rc.2 (aarch64 macOS), the test passes on a
 thread of 10/16 of the stated figure unoptimized and overflows on 9/16;
-optimized, it passes on 8/16 and overflows on 7/16.
+optimized, it passes on 9/16 and overflows on 8/16.
 
 ## Known departures from the work bound
 
