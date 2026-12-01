@@ -1,0 +1,30 @@
+[
+ {
+  "name": "a match subject whose receiver keeps its parentheses for a star",
+  "format": "match (({a: [1]}.a[*])[0]) { 1 => 1, _ => 2 }",
+  "expect": {
+   "formatted": "match ({a: [1]}.a[*])[0] { 1 => 1, _ => 2 }\n"
+  }
+ },
+ {
+  "name": "a match subject whose member receiver keeps its parentheses for a star",
+  "format": "match (({a: [{b: 1}]}.a[*]).b) { _ => 0 }",
+  "expect": {
+   "formatted": "match ({a: [{b: 1}]}.a[*]).b { _ => 0 }\n"
+  }
+ },
+ {
+  "name": "a match subject that is a star after a map",
+  "format": "match ({a: [1]}.a[*]) { _ => 0 }",
+  "expect": {
+   "formatted": "match ({a: [1]}.a[*]) { _ => 0 }\n"
+  }
+ },
+ {
+  "name": "a match subject that is a star after a name needs no parentheses",
+  "format": "match (xs[*].a) { _ => 0 }",
+  "expect": {
+   "formatted": "match xs[*].a { _ => 0 }\n"
+  }
+ }
+]
