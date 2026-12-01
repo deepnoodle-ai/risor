@@ -271,30 +271,30 @@ func (lw *lineWriter) put(s string, n int64) bool {
 
 func (lw *lineWriter) ascii(s string) bool { return lw.put(s, int64(len(s))) }
 
-// quoted writes the JSON form of a string, weighed before it is made.
-func (lw *lineWriter) quoted(s string) bool {
+// quoted writes the JSON form of a string or a key, raw as the host has
+// it: tested by its length first (it weighs at least a third of its bytes,
+// and making it valid UTF-8 makes it no shorter), then made valid, and
+// that form weighed, before it is made, and written.
+func (lw *lineWriter) quoted(raw string) bool {
 	if lw.room < 0 {
-		return lw.put(value.QuoteJSON(s), 0)
+		return lw.put(value.QuoteJSON(value.Valid(raw)), 0)
 	}
-	left := lw.room - lw.w - 2
-	if left < 0 {
+	if (int64(len(raw))+2)/3+2 > lw.room-lw.w {
 		return false
 	}
-	w, ok := value.WeightTo(s, left)
+	s := value.Valid(raw)
+	w, _, ok := value.EscapedWeightTo(s, lw.room-lw.w-2)
 	if !ok {
 		return false
 	}
-	return lw.put(value.QuoteJSON(s), 2+w+int64(value.EscapeExtra(s)))
+	return lw.put(value.QuoteJSON(s), 2+w)
 }
 
 func (lw *lineWriter) value(v any) bool {
-	// A string is refused by its length before it is read (it weighs at
-	// least a third of its bytes); a value deeper than any depth limit, or
-	// one that holds itself, does not fit.
-	if s, ok := v.(string); ok && lw.room >= 0 && int64(len(s)) > 3*(lw.room-lw.w-2) {
-		return false
-	}
-	v, _ = value.Read(v)
+	// A string is read raw: quoted tests its length before its bytes. A
+	// value deeper than any depth limit, or one that holds itself, does not
+	// fit.
+	v, _ = value.ReadRaw(v)
 	if k := value.KindOf(v); k == value.List || k == value.Map {
 		if lw.depth >= maxFormDepth {
 			return false
@@ -320,10 +320,18 @@ func (lw *lineWriter) value(v any) bool {
 		if !lw.ascii("{") {
 			return false
 		}
-		// Each entry writes at least its quotes, a colon and one character:
-		// a map that cannot fit stops before its keys are sorted.
+		// Each entry writes at least its quotes, a colon, one character and
+		// its key, which weighs at least a third of its bytes: a map that
+		// cannot fit stops before its keys are sorted, which compares them.
 		if lw.room >= 0 && int64(value.Len(v)) > (lw.room-lw.w)/4 {
 			return false
+		}
+		if lw.room >= 0 {
+			var lb int64
+			value.ForEachKey(v, func(k string) { lb += 4 + (int64(len(k))+2)/3 })
+			if lb > lw.room-lw.w {
+				return false
+			}
 		}
 		for i, k := range value.Keys(v) {
 			if i > 0 && !lw.ascii(",") {

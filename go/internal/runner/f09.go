@@ -271,19 +271,33 @@ func valueForm(c *casefile.Case, v any) string {
 	return s
 }
 
-// fits reports whether the form of v is within the case's text limit. It
-// weighs the form and does not make it.
+// fits reports whether the form of v is within the case's text limit and
+// nests no deeper than maxFormDepth. It weighs the form and does not make
+// it.
 func fits(c *casefile.Case, v any) bool {
-	f := formWriter{room: caseRoom(c)}
+	f := formWriter{room: caseRoom(c), maxDepth: maxFormDepth}
 	return f.write(v)
 }
 
 // formWithin is the JSON form of v, or false when its weight (02-evaluation.md
-// 4) passes room, -1 for none. The writer stops there.
+// 4) passes room, -1 for none, or it nests deeper than maxFormDepth. The
+// writer stops there.
 func formWithin(v any, room int64) (string, bool) {
 	var b strings.Builder
-	f := formWriter{b: &b, room: room}
+	f := formWriter{b: &b, room: room, maxDepth: maxFormDepth}
 	if !f.write(v) {
+		return "", false
+	}
+	return b.String(), true
+}
+
+// wholeForm writes m, an expect or a report the runner made, whole. The
+// values of a run in m passed fits, and m holds them at most wrapDepth
+// levels down, so it fails only for a value that changed since.
+func wholeForm(m any) (string, bool) {
+	var b strings.Builder
+	f := formWriter{b: &b, room: -1, maxDepth: maxFormDepth + wrapDepth}
+	if !f.write(m) || b.Len() == 0 {
 		return "", false
 	}
 	return b.String(), true
@@ -291,17 +305,23 @@ func formWithin(v any, room int64) (string, bool) {
 
 // formWriter writes a form, or with no builder only weighs it. w is the
 // weight written; room the most it may reach, or -1. depth is the nesting
-// of the value being written.
+// of the value being written, and maxDepth the most it may reach.
 type formWriter struct {
-	b       *strings.Builder
-	w, room int64
-	depth   int
+	b        *strings.Builder
+	w, room  int64
+	depth    int
+	maxDepth int
 }
 
 // maxFormDepth is the deepest a value of a run can be under the largest
 // depth limit (03-host.md 3.6.1). A host value deeper than that, or one
 // that holds itself, is too large to write.
 const maxFormDepth = 400
+
+// wrapDepth is the most levels an expect or a report puts around a value of
+// a run: an expect's value is 1 down, the data of its diagnostic 3 (the
+// list, the diagnostic, data).
+const wrapDepth = 3
 
 // fit reports whether n more units of weight fit, and counts them.
 func (f *formWriter) fit(n int64) bool {
@@ -327,16 +347,19 @@ func (f *formWriter) put(s string, n int64) bool {
 
 func (f *formWriter) ascii(s string) bool { return f.put(s, int64(len(s))) }
 
-// quoted writes the JSON form of a string, weighed before it is made by a
-// pass that stops at the room left.
-func (f *formWriter) quoted(s string) bool {
+// quoted writes the JSON form of a string or a key, raw as the host has
+// it. Its length is tested first, without a pass over its bytes: a string
+// weighs at least a third of its bytes, and making it valid UTF-8 makes it
+// no shorter. Then it is made valid, and that form is weighed, by a pass
+// that stops at the room left, and written.
+func (f *formWriter) quoted(raw string) bool {
+	if f.room >= 0 && (int64(len(raw))+2)/3+2 > f.room-f.w {
+		return false
+	}
+	s := value.Valid(raw)
 	if f.room >= 0 {
-		left := f.room - f.w - 2
-		if left < 0 {
-			return false
-		}
-		w, ok := value.WeightTo(s, left)
-		if !ok || !f.fit(2+w+int64(value.EscapeExtra(s))) {
+		w, _, ok := value.EscapedWeightTo(s, f.room-f.w-2)
+		if !ok || !f.fit(2+w) {
 			return false
 		}
 	}
@@ -375,17 +398,11 @@ func (f *formWriter) write(v any) bool {
 		return f.ascii(strconv.Itoa(x))
 	case int64:
 		return f.ascii(strconv.FormatInt(x, 10))
-	case string:
-		// Refused by its length before it is read: a string weighs at least
-		// a third of its bytes, and reading makes it no shorter.
-		if f.room >= 0 && int64(len(x)) > 3*(f.room-f.w-2) {
-			return false
-		}
 	}
-	v, _ = value.Read(v)
-	switch k := value.KindOf(v); k {
-	case value.List, value.Map:
-		if f.depth >= maxFormDepth {
+	// A string is read raw: quoted tests its length before its bytes.
+	v, _ = value.ReadRaw(v)
+	if k := value.KindOf(v); k == value.List || k == value.Map {
+		if f.depth >= f.maxDepth {
 			return false
 		}
 		f.depth++
@@ -414,10 +431,18 @@ func (f *formWriter) write(v any) bool {
 		}
 		return f.ascii("]")
 	case value.Map:
-		// Each entry is at least four characters: a map that cannot fit
-		// stops before its keys are sorted.
+		// Each entry is at least four characters and its key, which weighs
+		// at least a third of its bytes: a map that cannot fit stops before
+		// its keys are sorted, which compares them.
 		if !f.ascii("{") || (f.room >= 0 && int64(value.Len(v)) > (f.room-f.w)/4) {
 			return false
+		}
+		if f.room >= 0 {
+			var lb int64
+			value.ForEachKey(v, func(k string) { lb += 4 + (int64(len(k))+2)/3 })
+			if lb > f.room-f.w {
+				return false
+			}
 		}
 		for i, k := range value.Keys(v) {
 			if i > 0 && !f.ascii(",") {
@@ -474,15 +499,19 @@ func boundData(c *casefile.Case, ds []any) {
 func failureForm(c *casefile.Case, m map[string]any) string {
 	ds, _ := m["diagnostics"].([]any)
 	boundData(c, ds)
-	s, _ := formWithin(m, -1)
-	return s
+	if s, ok := wholeForm(m); ok {
+		return s
+	}
+	return tooLarge
 }
 
 // diagsForm writes a report's list of diagnostics, with their data bounded.
 func diagsForm(c *casefile.Case, ds []any) string {
 	boundData(c, ds)
-	s, _ := formWithin(ds, -1)
-	return s
+	if s, ok := wholeForm(ds); ok {
+		return s
+	}
+	return tooLarge
 }
 
 // stubType is a stub's signature text: its own, or the base's (03-host.md

@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/deepnoodle-ai/risor/go/v3/internal/casefile"
 
@@ -195,4 +196,60 @@ func TestFormBounds(t *testing.T) {
 	c := &casefile.Case{JSONLimit: &jl}
 	assert.True(t, fits(c, strings.Repeat("€", 61)))
 	assert.False(t, fits(c, strings.Repeat("€", 62)))
+}
+
+// The second review of the size limits (round 4): a value as deep as any
+// depth limit allows is written inside its expect; an expect that cannot be
+// written is never updated to nothing; the writers make a key valid UTF-8,
+// do not wrap on a large limit, and test a host string by its length.
+func TestFormReview(t *testing.T) {
+	deep := any(1.0)
+	for i := 0; i < 400; i++ {
+		deep = []any{deep}
+	}
+	assert.True(t, fits(nil, deep))
+	assert.False(t, fits(nil, []any{deep}))
+	r := written(Result{Case: "x"}, map[string]any{"value": deep}, func() Result { return Result{Verdict: Fail} })
+	assert.True(t, r.Updated)
+	assert.Equal(t, r.NewExpect, `{"value":`+strings.Repeat("[", 400)+"1"+strings.Repeat("]", 400)+"}")
+	cyc := []any{nil}
+	cyc[0] = cyc
+	r = written(Result{Case: "x"}, map[string]any{"value": cyc}, func() Result { return Result{Verdict: Fail} })
+	assert.False(t, r.Updated)
+	assert.Equal(t, r.Verdict, Fail)
+
+	s, ok := formWithin(map[string]any{"\xff\n": 0.0}, 63)
+	assert.True(t, ok)
+	assert.Equal(t, s, "{\"�\\n\":0}")
+	var lw strings.Builder
+	assert.True(t, (&lineWriter{b: &lw, room: 63}).value(map[string]any{"\xff\n": 0.0}))
+	assert.Equal(t, lw.String(), "{\"�\\n\":0}")
+
+	huge := int64(1) << 56
+	assert.True(t, fits(&casefile.Case{JSONLimit: &huge}, "x"))
+	lw.Reset()
+	assert.True(t, (&lineWriter{b: &lw, room: 64*huge + 63}).value("x"))
+
+	zero := int64(0)
+	c0 := &casefile.Case{JSONLimit: &zero}
+	big := strings.Repeat("\xff", 64<<20)
+	type named string
+	start := time.Now()
+	assert.False(t, fits(c0, &big))
+	assert.False(t, fits(c0, named(big)))
+	prefix := strings.Repeat("k", 1<<20)
+	assert.False(t, fits(c0, map[string]any{prefix + "a": 0.0, prefix + "b": 0.0}))
+	assert.True(t, time.Since(start) < 300*time.Millisecond, time.Since(start))
+}
+
+// Update mode writes a value as deep as the largest depth limit allows,
+// 400 lists, inside its expect (F9 4.3).
+func TestUpdateDeepValue(t *testing.T) {
+	text := []byte(`[{"name": "x", "source": "range(400).reduce((acc, _) => [acc], 1 as any)", "limits": {"depth": 400}, "expect": {"value": 1}}]`)
+	f, err := casefile.ParseWith(text, filepath.Join(t.TempDir(), "cases.json"), casefile.Options{Update: true})
+	assert.NoError(t, err)
+	rs := RunLoaded(&Ctx{Update: true}, &LoadedFile{File: f, Text: text}, nil)
+	assert.Equal(t, len(rs), 1)
+	assert.True(t, rs[0].Updated, rs[0].String())
+	assert.True(t, strings.HasPrefix(rs[0].NewExpect, `{"value":[[[`), rs[0].NewExpect)
 }

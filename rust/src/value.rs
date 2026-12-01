@@ -620,7 +620,7 @@ impl<'h> Value<'h> {
     }
 
     fn to_data_at(&self, depth: usize, mut budget: Option<&mut usize>) -> Data {
-        if depth > 1024 {
+        if depth > COPY_DEPTH {
             return Data::Null;
         }
         match &self.0 {
@@ -731,6 +731,11 @@ pub fn eq_data(v: &Value<'_>, d: &Data) -> bool {
         _ => false,
     }
 }
+
+/// The deepest level a copy into host data holds, the value itself at level
+/// 0: below it the copy holds null. The count of a copy (`bounded.rs`) uses
+/// the same cutoff, so it counts what the copy holds.
+pub(crate) const COPY_DEPTH: usize = 1024;
 
 impl fmt::Debug for Value<'_> {
     /// The value in Rust's notation, bounded: at most 1,000,000 bytes of

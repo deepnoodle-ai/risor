@@ -186,3 +186,63 @@ func TestTextLongString(t *testing.T) {
 	assert.Equal(t, d.Code, "allocation-exceeded")
 	assert.True(t, time.Since(start) < time.Second, time.Since(start))
 }
+
+// changing gives one text when it is first read and another after.
+type changing struct{ reads *int }
+
+func (c changing) MarshalText() ([]byte, error) {
+	*c.reads++
+	if *c.reads == 1 {
+		return []byte(strings.Repeat("€", 21)), nil // 63 bytes, weight 21
+	}
+	return []byte(strings.Repeat("a", 63)), nil // 63 bytes, weight 63
+}
+
+type named string
+
+// The second review of the size limits (round 4).
+func TestTextLimitReview(t *testing.T) {
+	// A key of invalid UTF-8 is made valid, and is weighed and written in
+	// that one form: "\xff\n" is written as U+FFFD and \n.
+	text, d := eval.JSONText(map[string]any{"\xff\n": 0.0}, 0)
+	assert.True(t, d == nil)
+	assert.Equal(t, text, "{\"�\\n\":0}")
+
+	// The second pass holds what it writes to the limit: a host value
+	// that gives 23 units, then 65, is refused under a room of 63.
+	reads := 0
+	_, d = eval.JSONText(changing{&reads}, 0)
+	assert.True(t, d != nil)
+	assert.Equal(t, d.Code, "allocation-exceeded")
+	assert.Equal(t, reads, 2)
+
+	// A very large limit does not wrap: a short string is written.
+	text, d = eval.JSONText("x", 1<<56)
+	assert.True(t, d == nil)
+	assert.Equal(t, text, `"x"`)
+	text, d = eval.RenderText("x", 200, 1<<56)
+	assert.True(t, d == nil)
+	assert.Equal(t, text, "x")
+
+	// A pointer to a string, and a value of a named string type, are
+	// tested by their length before they are scanned or made valid.
+	big := strings.Repeat("\xff", 64<<20)
+	start := time.Now()
+	_, d = eval.JSONText(&big, 1)
+	assert.Equal(t, d.Code, "allocation-exceeded")
+	_, d = eval.JSONText(named(big), 1)
+	assert.Equal(t, d.Code, "allocation-exceeded")
+	_, d = eval.RenderText(named(big), 200, 1)
+	assert.Equal(t, d.Code, "allocation-exceeded")
+	// Scanning and making valid one of them took about 300 ms.
+	assert.True(t, time.Since(start) < 300*time.Millisecond, time.Since(start))
+	s := "abc"
+	text, d = eval.JSONText([]any{&s, named("d\xff")}, 0)
+	assert.True(t, d == nil)
+	assert.Equal(t, text, "[\"abc\",\"d�\"]")
+
+	// Keys too long to fit are refused before they are sorted.
+	prefix := strings.Repeat("k", 1<<20)
+	_, d = eval.JSONText(map[string]any{prefix + "a": 0.0, prefix + "b": 0.0}, 0)
+	assert.Equal(t, d.Code, "allocation-exceeded")
+}

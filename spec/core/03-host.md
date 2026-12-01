@@ -553,7 +553,8 @@ with `depth-exceeded`. No walk over host data loops for ever.
    the same in every implementation (`02-evaluation.md` 10.1 item 2), so
    `remaining()` gives the same counts in every implementation. The units
    of item 10 are the one exception: they are charged only by a binding
-   that copies.
+   that copies. So a function that acts on what `remaining()` gives, where
+   an argument was copied, can act differently in two bindings.
 9. `remaining()` gives no time. The deadline and cancellation reach the
    function through the cancellation signal (item 3), which the host passes
    to a nested run. A deadline limit of the environment (3.6.1) is measured

@@ -261,10 +261,25 @@ const (
 // operation yields them. A host integer whose magnitude is over 2^53 - 1, a
 // NaN and an infinity give ReadRange (03-host.md 3.4.4).
 func Read(v any) (any, ReadError) {
-	return readAt(v, v, 0)
+	return readAt(v, v, 0, false)
 }
 
-func readAt(orig, v any, ptrDepth int) (any, ReadError) {
+// ReadRaw is Read, but a string is given as the host has it, not yet made
+// valid UTF-8: a writer can test its length before it scans its bytes.
+// Valid then gives the string Read gives.
+func ReadRaw(v any) (any, ReadError) {
+	return readAt(v, v, 0, true)
+}
+
+// Valid is s made valid UTF-8, as Read makes a string (03-host.md 3.4.5).
+func Valid(s string) string {
+	if utf8.ValidString(s) {
+		return s
+	}
+	return ReplaceInvalid(s)
+}
+
+func readAt(orig, v any, ptrDepth int, raw bool) (any, ReadError) {
 	switch x := v.(type) {
 	case nil, bool, []any, map[string]any:
 		return v, ReadOK
@@ -277,7 +292,7 @@ func readAt(orig, v any, ptrDepth int) (any, ReadError) {
 		}
 		return x, ReadOK
 	case string:
-		if utf8.ValidString(x) {
+		if raw || utf8.ValidString(x) {
 			return x, ReadOK
 		}
 		return ReplaceInvalid(x), ReadOK
@@ -302,7 +317,7 @@ func readAt(orig, v any, ptrDepth int) (any, ReadError) {
 	case uint8:
 		return Num(float64(x)), ReadOK
 	case float32:
-		return Read(float64(x))
+		return readAt(orig, float64(x), ptrDepth, raw)
 	case Opaque:
 		if nilPointer(v) {
 			return nil, ReadOK // R411: a nil pointer is null
@@ -312,7 +327,7 @@ func readAt(orig, v any, ptrDepth int) (any, ReadError) {
 		return v, ReadOK
 	case encoding.TextMarshaler:
 		if s, ok := marshalText(x); ok {
-			return Read(s)
+			return readAt(s, s, 0, raw)
 		}
 		return nil, ReadOK // null when MarshalText fails (F1 6.2)
 	}
@@ -324,19 +339,19 @@ func readAt(orig, v any, ptrDepth int) (any, ReadError) {
 		if ptrDepth >= maxPtrDepth {
 			return deepPointer{orig}, ReadOK
 		}
-		return readAt(orig, rv.Elem().Interface(), ptrDepth+1)
+		return readAt(orig, rv.Elem().Interface(), ptrDepth+1, raw)
 	// F1 6.2: a value of a named bool, string or number type, such as
 	// time.Duration, is read as one of its kind.
 	case reflect.Bool:
 		return rv.Bool(), ReadOK
 	case reflect.String:
-		return Read(rv.String())
+		return readAt(orig, rv.String(), ptrDepth, raw)
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
 		return readInt(rv.Int())
 	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
 		return readUint(rv.Uint())
 	case reflect.Float32, reflect.Float64:
-		return Read(rv.Float())
+		return readAt(orig, rv.Float(), ptrDepth, raw)
 	}
 	if KindOf(v) == Null {
 		return nil, ReadOK

@@ -51,7 +51,7 @@ func (cr *caseRun) update() Result {
 		o := cr.conf
 		if o == nil || o.declare != nil {
 			if o != nil && !c.NoExpect && e.Phase == "declare" && len(o.declare.Diagnostics) == 1 {
-				return written(r, failureNew(e, o.declare.Diagnostics, "declare", nil))
+				return written(r, failureNew(e, o.declare.Diagnostics, "declare", nil), notWritten)
 			}
 			return notWritten()
 		}
@@ -61,7 +61,7 @@ func (cr *caseRun) update() Result {
 		if o.limit != nil { // F4 9.3 item 6: the function's steps-exceeded
 			d := o.limit.Diagnostics[0]
 			return written(r, map[string]any{"phase": "run",
-				"diagnostics": []any{map[string]any{"code": d.Code, "message": d.Message}}})
+				"diagnostics": []any{map[string]any{"code": d.Code, "message": d.Message}}}, notWritten)
 		}
 		var m map[string]any
 		if !c.NoExpect && e.Conform != nil {
@@ -88,7 +88,7 @@ func (cr *caseRun) update() Result {
 		} else {
 			m = o.whole().(map[string]any)
 		}
-		return written(r, m)
+		return written(r, m, notWritten)
 	}
 	o := cr.first
 	if o == nil {
@@ -196,7 +196,7 @@ func (cr *caseRun) update() Result {
 	if holdsLarge(c, m) || holdsOpaqueKey(m["value"]) || depthOf(m, 1) > casefile.MaxDepth-2 || (hasValue && hasFails) {
 		return notWritten() // jsonFails beside value is an invalid file (F6 11.2 item 7)
 	}
-	return written(r, m)
+	return written(r, m, notWritten)
 }
 
 // holdsLarge reports whether a new expect would hold a value too large to
@@ -222,9 +222,13 @@ var jsonFailCodes = map[string]bool{"allocation-exceeded": true, "wrong-kind": t
 
 // written is the result of a case updated with the new expect m. The values
 // of a run m holds are within the case's text limit (holdsLarge), so m is
-// written whole.
-func written(r Result, m map[string]any) Result {
-	text, _ := formWithin(m, -1)
+// written whole. Should it not be written, the case is otherwise's result:
+// an expect is never updated to nothing.
+func written(r Result, m map[string]any, otherwise func() Result) Result {
+	text, ok := wholeForm(m)
+	if !ok {
+		return otherwise()
+	}
 	return Result{Verdict: Pass, Updated: true, NewExpect: text, Case: r.Case}
 }
 

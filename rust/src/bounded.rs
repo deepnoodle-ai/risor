@@ -67,11 +67,12 @@ impl<'a, 'h> Item<'a, 'h> {
         }
     }
 
-    /// The frame of the child when it is a list or a map.
-    fn frame(&self, sorted: bool) -> Option<Frame<'a, 'h>> {
+    /// The frame of the child when it is a list or a map. A host map's keys
+    /// are in its own order until [`Frame::sort_keys`].
+    fn frame(&self) -> Option<Frame<'a, 'h>> {
         match self {
-            Item::Run(v) => Frame::of(v, sorted),
-            Item::Host(v) => Frame::of_host(v, sorted),
+            Item::Run(v) => Frame::of(v),
+            Item::Host(v) => Frame::of_host(v),
         }
     }
 }
@@ -85,13 +86,12 @@ struct Frame<'a, 'h> {
 }
 
 impl<'a, 'h> Frame<'a, 'h> {
-    /// The frame of a list or a map; `None` for any other value. A host
-    /// map's keys are sorted when `sorted`.
-    fn of(v: &'a Value<'h>, sorted: bool) -> Option<Frame<'a, 'h>> {
+    /// The frame of a list or a map; `None` for any other value.
+    fn of(v: &'a Value<'h>) -> Option<Frame<'a, 'h>> {
         let (kids, len, map) = match &v.0 {
             ValueInner::List(l) => (Kids::List(&l.0), l.0.len(), false),
             ValueInner::Map(m) => (Kids::Map(&m.0), m.0.len(), true),
-            _ => return Frame::of_host(v, sorted),
+            _ => return Frame::of_host(v),
         };
         Some(Frame {
             kids,
@@ -103,14 +103,11 @@ impl<'a, 'h> Frame<'a, 'h> {
 
     /// The frame of host data. A view of host data never holds a list or a
     /// map of the run.
-    fn of_host(v: &Value<'h>, sorted: bool) -> Option<Frame<'a, 'h>> {
+    fn of_host(v: &Value<'h>) -> Option<Frame<'a, 'h>> {
         let (kids, len, map) = match &v.0 {
             ValueInner::HList(l) => (Kids::HList(*l), l.len(), false),
             ValueInner::HMap(m) => {
-                let mut keys = m.keys();
-                if sorted {
-                    keys.sort_unstable();
-                }
+                let keys = m.keys();
                 let n = keys.len();
                 (Kids::HMap(*m, keys), n, true)
             }
@@ -122,6 +119,24 @@ impl<'a, 'h> Frame<'a, 'h> {
             len,
             map,
         })
+    }
+
+    /// The bytes of a host map's keys, which its text holds at least; 0 for
+    /// any other container. Found before the keys are sorted, so a map that
+    /// cannot fit is refused without comparing them.
+    fn host_key_bytes(&self) -> u64 {
+        match &self.kids {
+            Kids::HMap(_, keys) => keys.iter().map(|k| k.len() as u64).sum(),
+            _ => 0,
+        }
+    }
+
+    /// Put a host map's keys in code point order (UTF-8 byte order), as a
+    /// text shows them. A map of the run keeps its keys in that order.
+    fn sort_keys(&mut self) {
+        if let Kids::HMap(_, keys) = &mut self.kids {
+            keys.sort_unstable();
+        }
     }
 
     /// The next child: its key when the container is a map, and its value.
@@ -418,7 +433,19 @@ fn write_value<'a, 'h>(
                     out.room_for(n.saturating_mul(5).saturating_add(1))?;
                 }
             }
-            let f = x.frame(true).expect("a list or a map has a frame");
+            let mut f = x.frame().expect("a list or a map has a frame");
+            // A key of b bytes is at least b / 3 code units, so a host map
+            // whose keys cannot fit is refused before they are sorted.
+            let bytes = f.host_key_bytes();
+            if bytes > 0 {
+                let n = f.len as u64;
+                out.room_for(
+                    n.saturating_mul(5)
+                        .saturating_add(1)
+                        .saturating_add(bytes / 3),
+                )?;
+            }
+            f.sort_keys();
             out.byte(if f.map { b'{' } else { b'[' })?;
             stack.push(f);
             Ok(())
@@ -484,24 +511,24 @@ impl Budget<'_, '_> {
         self.f.write_str("...")
     }
 
-    /// A string in quotation marks, escaped as Rust's `Debug` escapes it,
-    /// written a piece at a time so a long one is cut, not copied.
+    /// A string as `Debug` of a `str` writes it, written a piece at a time
+    /// so a long one is cut, not copied. That `Debug` escapes each character
+    /// on its own, so pieces cut at character boundaries give the same text.
     fn string(&mut self, s: &str) -> std::fmt::Result {
+        use std::fmt::Write;
         self.put("\"")?;
-        let mut piece = String::with_capacity(256);
-        for c in s.chars() {
-            if self.cut {
-                return Ok(());
+        let mut piece = String::with_capacity(1024);
+        let mut start = 0;
+        while start < s.len() && !self.cut {
+            let mut end = (start + 240).min(s.len());
+            while !s.is_char_boundary(end) {
+                end += 1;
             }
-            for e in c.escape_debug() {
-                piece.push(e);
-            }
-            if piece.len() >= 240 {
-                self.put(&piece)?;
-                piece.clear();
-            }
+            piece.clear();
+            write!(piece, "{:?}", &s[start..end])?;
+            self.put(&piece[1..piece.len() - 1])?;
+            start = end;
         }
-        self.put(&piece)?;
         self.put("\"")
     }
 }
@@ -572,11 +599,21 @@ fn debug_value<'a, 'h>(
             if n == 0 {
                 return b.put(if map { "}" } else { "]" });
             }
-            if stack.len() >= DEBUG_DEPTH || n.saturating_mul(3) > b.left {
+            let cut = |b: &mut Budget<'_, '_>| {
                 b.put("...")?;
-                return b.put(if map { "}" } else { "]" });
+                b.put(if map { "}" } else { "]" })
+            };
+            if stack.len() >= DEBUG_DEPTH || n.saturating_mul(3) > b.left {
+                return cut(b);
             }
-            stack.push(x.frame(true).expect("a list or a map has a frame"));
+            // A key's `Debug` text is at least its bytes: a host map whose
+            // keys cannot be shown is cut before they are sorted.
+            let mut f = x.frame().expect("a list or a map has a frame");
+            if f.host_key_bytes().saturating_add(n.saturating_mul(3)) > b.left {
+                return cut(b);
+            }
+            f.sort_keys();
+            stack.push(f);
             Ok(())
         }
     }
@@ -639,18 +676,22 @@ impl Count {
 
     /// Charge a value at one place; a list or a map is then left on the
     /// stack, and a host map's keys are read only after its count passed.
+    /// Below the copy's depth cutoff the copy holds null, which counts 0.
     fn place<'a, 'h>(
         &mut self,
         stack: &mut Vec<Frame<'a, 'h>>,
         x: Item<'a, 'h>,
     ) -> Result<(), Diagnostic> {
+        if stack.len() > crate::value::COPY_DEPTH {
+            return Ok(());
+        }
         let v = x.value();
         if let ValueInner::Str(s) = &v.0 {
             return self.string(s);
         }
         if let Some(n) = len_of(v) {
             self.charge(n.saturating_add(1))?;
-            if let Some(f) = x.frame(false) {
+            if let Some(f) = x.frame() {
                 stack.push(f);
             }
         }
@@ -849,6 +890,102 @@ pub(crate) mod tests {
         assert!(too_large(&v, Some(0)));
         assert!(charge_copy(&v, Some(DEFAULT_LIMIT)).is_err());
         assert_eq!(format!("{:?}", D(&v, 1000)), "{...}");
+    }
+
+    /// A host map with two keys, given in the wrong order.
+    struct Two(String, String);
+
+    impl crate::host::HostMap for Two {
+        fn len(&self) -> usize {
+            2
+        }
+        fn get(&self, _: &str) -> Option<crate::host::View<'_>> {
+            Some(crate::host::View::Int(1))
+        }
+        fn keys(&self) -> Vec<&str> {
+            vec![&self.1, &self.0]
+        }
+    }
+
+    impl crate::host::Host for Two {
+        fn view(&self) -> crate::host::View<'_> {
+            crate::host::View::Map(self)
+        }
+    }
+
+    /// Second review, finding 3: a host map whose keys cannot fit is refused
+    /// by their bytes, before they are sorted; one that fits is sorted.
+    #[test]
+    fn a_host_map_is_refused_by_its_keys_before_they_are_sorted() {
+        let prefix = "p".repeat(1 << 20);
+        let m = Two(format!("{prefix}a"), format!("{prefix}b"));
+        let v = from_view(crate::host::Host::view(&m));
+        let f = Frame::of_host(&v).unwrap();
+        assert_eq!(f.host_key_bytes(), 2 * ((1 << 20) + 1));
+        // The keys are at least 699,050 units: past a limit of 10,000.
+        for opts in [
+            TextOptions::json(Some(0)),
+            TextOptions::json(Some(10_000)),
+            TextOptions::report(Some(10_000)),
+        ] {
+            assert_eq!(write_json(&v, opts), Err("allocation-exceeded"));
+        }
+        assert_eq!(format!("{:?}", D(&v, 1_000_000)), "{...}");
+        // A map that fits is written in code point order.
+        let small = Two("a".into(), "b".into());
+        let v = from_view(crate::host::Host::view(&small));
+        assert_eq!(
+            write_json(&v, TextOptions::json(Some(0))).unwrap(),
+            r#"{"a":1,"b":1}"#
+        );
+        assert_eq!(format!("{v:?}"), r#"{"a": 1, "b": 1}"#);
+    }
+
+    /// Second review, finding 1: a string and a key are shown as `Debug` of
+    /// a `str` shows them, across the pieces they are written in.
+    #[test]
+    fn debug_shows_a_string_as_str_does() {
+        let samples = [
+            "can't".to_string(),
+            "a\"b\\c\n\t\r\u{0}\u{7f}\u{1b}".to_string(),
+            "\u{301}e\u{301} \u{200b}\u{feff}\u{fffd}é😀".to_string(),
+            "x".repeat(239) + "é😀'\u{301}" + &"'".repeat(300),
+        ];
+        for t in samples {
+            let v = Value::from_data(&Data::Str(t.clone()));
+            assert_eq!(format!("{v:?}"), format!("{t:?}"));
+            let m = Value::from_data(&Data::Map([(t.clone(), Data::Null)].into()));
+            assert_eq!(format!("{m:?}"), format!("{{{t:?}: null}}"));
+        }
+    }
+
+    /// Second review, finding 2: the count of a copy stops at the copy's
+    /// depth cutoff, as the copy does. 1,025 lists around a string of size
+    /// 1: the copy holds the lists, 1,025 * 2 units, and null for the string.
+    #[test]
+    fn the_count_of_a_copy_has_the_copy_cutoff() {
+        let mut d = Data::Str("a".repeat(64));
+        for _ in 0..=crate::value::COPY_DEPTH {
+            d = Data::List(vec![d]);
+        }
+        let v = Value::from_data(&d);
+        let opts = |limit| crate::decode::DecodeOptions { limit: Some(limit) };
+        let copy = v.to_data_with(&opts(2050)).unwrap();
+        let mut x = &copy;
+        let mut levels = 0;
+        while let Data::List(l) = x {
+            x = &l[0];
+            levels += 1;
+        }
+        assert_eq!((levels, x), (1025, &Data::Null));
+        assert!(v.to_data_with(&opts(2049)).is_err());
+        // One level less: the string is copied and counted.
+        let Data::List(inner) = &d else {
+            unreachable!()
+        };
+        let v = Value::from_data(&inner[0]);
+        assert!(v.to_data_with(&opts(2049)).is_ok());
+        assert!(v.to_data_with(&opts(2048)).is_err());
     }
 
     /// `Debug` with a budget of `.1` bytes.
