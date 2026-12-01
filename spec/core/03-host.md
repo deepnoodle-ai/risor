@@ -704,7 +704,9 @@ run makes them:
    it charged. A run reports its usage whether it succeeds or fails.
 2. For a run that succeeds, and for a run that fails with a code that is not
    a limit code, the usage is exact: the same in every implementation and in
-   every version of the specification.
+   every version of the specification. The units a binding charges for an
+   argument it copies (3.5.2 item 10) are apart from this: they are the
+   binding's, and a run that calls such a function reports them.
 3. For a run that fails with one of the five limit codes, the usage is not
    fixed. An implementation may merge charges (`02-evaluation.md`), so it may
    stop at a different point inside the operation in progress.

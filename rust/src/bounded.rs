@@ -348,7 +348,8 @@ fn escaped_weight_upto(s: &str, cap: u64) -> u64 {
 /// the text would pass the limit, and stops there; with `wrong-kind` on an
 /// opaque value that `opts` refuses; with `depth-exceeded` past the depth;
 /// with `number-range` on a host number that cannot enter. Each failure is
-/// the first in the order of the text.
+/// the first in the order of the text, but a map that cannot fit is refused
+/// with `allocation-exceeded` before its entries are read.
 pub(crate) fn write_json(v: &Value<'_>, opts: TextOptions) -> Result<String, &'static str> {
     walk_json(v, opts, true)
 }
