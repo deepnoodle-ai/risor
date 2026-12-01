@@ -28,7 +28,7 @@ kept as it was written, so a reproduction that worked then does not work now.
 | 4 | #748 | #760 | A limit on the text of a lambda checked again at each use |
 | 5, 6, 7, 8 | #752 | #762 to #764, #766 | Check algorithms; long text counts toward type size; a read by a computed key is size-tested; a check deadline and cancellation |
 | 9, 10, 11, 12 | #753 | #757 to #759 | Linear `split` and `replaceAll`; string weights kept, not scanned for |
-| 13, 14 | #749 | #761 | A size limit on values that leave a run |
+| 13, 14 | #749 | #761 | A size limit on values that leave a run (R419); a Go argument copy is charged to the run (R420) |
 | 20 | #751 | #757 to #759 | Formatter |
 
 Issue #756 tracks the set. The rulings are R412 to R426 in
@@ -53,9 +53,10 @@ them with the check deadline, which is off by default.
 | `agent` | Measured by a Claude audit agent with a reproduction it ran. Not run again for this report |
 | `read` | Taken from reading the code. Not run |
 
-Every claim of the Gemini audit that appears in sections 1 to 7 was run for this
-report first. Section 8 lists its claims that did not reproduce, were not run,
-or were judged too small to be findings.
+Every claim of the Gemini audit that is a finding in sections 1 to 7 was run
+for this report first. Section 8 lists its claims that did not reproduce, were
+not run, or were judged too small to be findings; where a finding mentions one
+of them, it says so.
 
 A mark is for what was observed. The cause and the line numbers under a finding
 are the audit's reading of the code. A sample of them was checked against the
@@ -87,11 +88,13 @@ Three points stand out.
 1. **The check has no budget.** Steps, allocation and the deadline cover the
    run. The check has two limits of its own, on lambda body checks
    (`spec/core/05-types.md` 20.3) and on the size of one type (20.7). Neither
-   bounds the total work or the total memory of a check. A source of a few
-   hundred bytes can hold a core for minutes, and a few kilobytes can take
-   gigabytes, in all three implementations (findings 4 to 8).
-2. **A three-line program kills the process in every implementation** (finding
-   1). It is a `type` line and one member read.
+   bounds the total work or the total memory of a check. A source of 599
+   bytes held a core for 8 to 13 seconds, and two more levels take four
+   times as long (finding 4). A few kilobytes can take gigabytes. Both hold
+   in all three implementations (findings 4 to 8).
+2. **A three-line program overflows the stack in every implementation**
+   (finding 1). Go and Rust end the process; TypeScript throws a `RangeError`
+   that is not a `RisorError`. It is a `type` line and one member read.
 3. **One operation can run far past the deadline.** Several library calls and
    reads cost time in proportion to a string's length and charge one step
    (findings 9 to 13).
@@ -278,7 +281,7 @@ source limit of 1,048,576 code points (`spec/core/01-language.md` 1,
 - **Not reproduced:** the Gemini audit also reports a crash on a program with no
   diagnostic, through the text key of a narrowing fact (`ts/src/types/check.ts`
   558). A tag test over a variant that holds `a12` took 0.13 s. Its claims for
-  completion, hover and `SchemaOf` were not run.
+  completion, hover and `SchemaOf` were not run (section 8).
 - **Direction of a fix:** a writer that stops at the cut, and a string's length
   counted in a type's size.
 
@@ -649,17 +652,30 @@ Not tested by either audit: the REPL and the testing runner of F9.
 
 ## 10. Questions for the owner
 
-These are open. This report settles none of them.
+These were open when the report was written, and the report settled none of
+them. Each now has an outcome, marked **Outcome**. The owner gave the choice
+on each tradeoff to the fixes on 2026-11-30, with a preference for a clean
+refusal over support of an edge case; no ruling below has a separate approval
+from the owner.
 
 1. **A budget for the check.** Findings 4 to 8 share one cause: the check's work
    and memory are bounded only by two narrow limits. A limit on the total work
    of a check, or on the total size of the types it builds, would be a new rule
    in `spec/core/05-types.md` 20 and a new decision.
+   **Outcome:** no limit on total work. The check has a deadline and a
+   cancellation signal (R423, 20.8), off by default; long text counts toward
+   the size of a type (R422); and the shapes found were made fast. Shapes
+   still over budget are in #767, where a limit is one of the choices.
 2. **R324.** The owner accepted on 2026-11-25 that the JSON text and the decode
    stay unmetered. Finding 14 shows the CLI and the web service write such a
    value by default, and finding 13 shows a decode inside a run. Does the ruling
    stand as it is, or do the writer and the decode get a size cap?
+   **Outcome:** they get one. R419 reverses R324 for the JSON text, the
+   decode and what `eval` writes, and R420 charges a Go argument copy to the
+   run (#761).
 3. **Recursive types.** Findings 1, 18 and 19 are in F17's rules for a
    reference: a union whose variants give one field a reference and a record, a
    reference whose unfolding is `any`, and Unite. Each needs a rule or a ruling
    before a fix can be the same in three implementations.
+   **Outcome:** R412 and R413 make the first two `circular-type`, and R414
+   gives Unite's rule (#760).
