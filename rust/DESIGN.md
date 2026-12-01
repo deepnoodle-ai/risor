@@ -136,10 +136,14 @@ enum Value<'h> {
   `[...xs, x]` makes a new list that shares the elements of `xs`. `Rc`, not
   `Arc`: a run belongs to one thread (`03-host.md` 3.2.2), and what a run
   creates dies with its output.
-- **Strings** hold UTF-8 text with its count of code points and a flag for
-  ASCII, so length is O(1) and `s[i]` on ASCII text is O(1). UTF-8 byte order
-  is code point order, so comparison and key order are byte comparisons. A
-  string read from the host is `Str::Lent(&'h str)`, not copied.
+- **Strings** hold UTF-8 text. UTF-8 byte order is code point order, so
+  comparison and key order are byte comparisons. A string read from the host
+  is `Str::Lent(&'h str)`, not copied. A string the run made keeps its weight
+  (`02-evaluation.md` 4) beside the text, a `u32` in the room next to the
+  enum's tag, where the run found the weight as it made the text: by its
+  charge, or from the weights it was made of. A string made with no weight
+  found, such as a part of `split` or text of fewer than 64 bytes (size 0
+  with no scan), keeps none, and its weight is found where a charge needs it.
 - **Maps** are a vector of entries sorted by key, so key order (6.7 rule 5)
   costs nothing when it is shown, and a read is a binary search. A literal is
   built in written order, with later keys replacing earlier ones, then sorted
@@ -476,6 +480,7 @@ sorted each time their order shows (a walk, a spread, `==`). Both are charged
 | `sort`, `sortBy` | The standard library's stable `sort_by` | At most a constant times `n log n` comparisons; a comparison of two strings reads their common prefix, which the charge's `sz` term pays for |
 | `join`, `repeat`, `padStart`, `padEnd`, `replaceAll` | The result's weight is found from the arguments, charged, then the text is built once | Building is linear in the result |
 | String arguments | Read in place, never copied before the charge; `padStart` reads only the part of `fill` it uses | An argument the charge does not count is not walked |
+| Weights of strings (the pass of `04-library.md` 4.4 rule 3) | Read from the string when it keeps one; found only by an entry whose charge holds it, so not by `startsWith`, `endsWith`, `repeat(0)` or an order of fewer than 2 keys; a scan, and a sum over many strings, stops once the size passes the steps that remain, where the charge must fail | A scan is paid for by the charge it makes, at 64 weight units a step; a list of many references to one long string costs one read of each kept weight |
 | `unique`, `groupBy`, `toMap` | Hash sets and maps over the values or keys | Expected work linear in `n` and the keys' weights; building the result map sorts its keys (the `n log n` exception of `02-evaluation.md` 8.5) |
 | Case mapping | `suite/casemap.json`, never `char::to_uppercase` | The table is Unicode 16.0.0 whatever the platform's version |
 | `fixed` | Its own exact decimal rounding of the double | Rust's `{:.N}` formatting rounds a tie half to even (from memory), where `fixed` rounds it away from zero |
