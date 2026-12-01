@@ -632,6 +632,33 @@ fn editor_tools_on_hostile_text() {
     }
 }
 
+/// F12 3.3: a repaired program whose tree has a chain of more than 256
+/// links (`01-language.md` 13.3) is not a program, so completion and hover
+/// give their empty result there; one link fewer, they give theirs.
+#[test]
+fn completion_and_hover_past_the_limit_of_a_chain() {
+    let env = Env::builder().var("s", "string").build().unwrap();
+    let exp = Expected::default();
+    for (calls, empty) in [(255, false), (256, true)] {
+        // The hole after the last `.` is one step more.
+        let text = format!("s{}.", ".trim()".repeat(calls));
+        let at = Pos {
+            line: 1,
+            column: text.len() as u32 + 1,
+        };
+        let c = env.complete(&text, at, &exp);
+        assert_eq!(c.items.is_empty(), empty, "completion after {calls} calls");
+        // Hover over the word of the last call, one call more than before.
+        let text = format!("s{}", ".trim()".repeat(calls + 1));
+        let at = Pos {
+            line: 1,
+            column: text.len() as u32 - 4,
+        };
+        let h = env.hover(&text, at, &exp);
+        assert_eq!(h.is_none(), empty, "hover after {calls} calls");
+    }
+}
+
 /// A string the run made keeps its weight, a weight is found only where a
 /// charge holds it, and a scan of host text stops once it passes the steps
 /// that remain. Each program read 4 GB of text before: the weight of a
@@ -761,6 +788,114 @@ fn joined(n: usize, sep: &str, f: impl Fn(usize) -> String) -> String {
     (0..n).map(f).collect::<Vec<_>>().join(sep)
 }
 
+/// The terms `f(0)` to `f(n - 1)` joined by `sep`, 250 to a chain: each
+/// chain after the first is the last operand of the one before, in
+/// parentheses. A chain has at most 256 links (`01-language.md` 13.3); an
+/// operand starts a chain of its own, and the facts of the terms before it
+/// are in force there, as they are along one chain.
+fn nested(n: usize, sep: &str, f: impl Fn(usize) -> String) -> String {
+    let per = 250;
+    let mut s = String::new();
+    let mut close = 0;
+    for i in 0..n {
+        if i > 0 {
+            s.push_str(sep);
+            if i % per == 0 {
+                s.push('(');
+                close += 1;
+            }
+        }
+        s.push_str(&f(i));
+    }
+    s.push_str(&")".repeat(close));
+    s
+}
+
+/// `const c0 = first SEP f(0) SEP ...; const c1 = c0 SEP ...; ` with 250
+/// terms to a line, and the name of the last line: a chain of `n` terms
+/// carried over `const` lines, as a chain has at most 256 links
+/// (`01-language.md` 13.3).
+fn carried(n: usize, first: &str, sep: &str, f: impl Fn(usize) -> String) -> (String, String) {
+    let per = 250;
+    let mut s = String::new();
+    let mut prev = first.to_string();
+    for (line, start) in (0..n).step_by(per).enumerate() {
+        let terms = joined(per.min(n - start), sep, |i| f(start + i));
+        s.push_str(&format!("const c{line} = {prev}{sep}{terms}; "));
+        prev = format!("c{line}");
+    }
+    (s, prev)
+}
+
+/// An `if` of `n` tests, 250 to an `if`: each `if` after the first is the
+/// result of a block with a `const` line, the `else` branch of the one
+/// before, as a chain of conditionals has at most 256 links and a branch
+/// with a `const` line ends it (`01-language.md` 13.3). The facts of the
+/// tests before are in force in the block. `test(i)` and `body(i)` are the
+/// test and the branch of test `i`; `last` is the final `else` branch.
+fn else_ifs(
+    n: usize,
+    test: impl Fn(usize) -> String,
+    body: impl Fn(usize) -> String,
+    last: &str,
+) -> String {
+    let per = 250;
+    let mut s = String::new();
+    let mut close = 0;
+    for i in 0..n {
+        if i > 0 {
+            if i % per == 0 {
+                s.push_str(&format!(" else {{ const g{i} = 0; "));
+                close += 1;
+            } else {
+                s.push_str(" else ");
+            }
+        }
+        s.push_str(&format!("if ({}) {{ {} }}", test(i), body(i)));
+    }
+    s.push_str(&format!(" else {{ {last} }}"));
+    s.push_str(&" }".repeat(close));
+    s
+}
+
+/// `if (g0) { if (g1) { ... inner } else { other } } else { other }`: the
+/// terms `f(0)` to `f(n - 1)` joined by `sep`, 250 to a test, each `if`
+/// the `then` branch of the one before. The facts of every test before are
+/// in force in a `then` branch, and each `if` opens one level (13.1), so
+/// 16,000 terms are 64 levels.
+fn nested_ifs(
+    n: usize,
+    sep: &str,
+    f: impl Fn(usize) -> String,
+    inner: &str,
+    other: &str,
+) -> String {
+    let per = 250;
+    let mut s = String::new();
+    let mut groups = 0;
+    for start in (0..n).step_by(per) {
+        let g = joined(per.min(n - start), sep, |i| f(start + i));
+        s.push_str(&format!("if ({g}) {{ "));
+        groups += 1;
+    }
+    s.push_str(inner);
+    s.push_str(&format!(" }} else {{ {other} }}").repeat(groups));
+    s
+}
+
+/// `const l0 = f(0) SEP ...; const l1 = ...; 1`: the terms `f(0)` to
+/// `f(n - 1)`, 250 to a line, each line a chain of its own.
+fn lines_of(n: usize, sep: &str, f: impl Fn(usize) -> String) -> String {
+    let per = 250;
+    let mut s = String::new();
+    for (line, start) in (0..n).step_by(per).enumerate() {
+        let terms = joined(per.min(n - start), sep, |i| f(start + i));
+        s.push_str(&format!("const l{line} = {terms};\n"));
+    }
+    s.push('1');
+    s
+}
+
 /// Join, Fits and Equal of two shared record types: each computation keeps
 /// what it found for a pair of records, so a record shared at many places is
 /// looked at once. Before: 2 GB for `c ? a13 : b13` on 50 lines, and about
@@ -841,18 +976,24 @@ fn check_cost_a_diagnostic_prints_only_what_it_keeps() {
 /// tests of a literal union.
 #[test]
 fn check_cost_literal_sets() {
-    let src = format!("x ?? {}", joined(8000, " ?? ", |i| format!("\"a{i}\"")));
+    // A chain has at most 256 links (`01-language.md` 13.3): the chains
+    // are carried over `const` lines, or the tests nested in `if`s.
+    let (lines, last) = carried(8000, "x", " ?? ", |i| format!("\"a{i}\""));
+    let src = format!("{lines}{last}");
     assert_check_fast("coalesce_lits", &[("x", "\"q\" | null")], &src, None);
-    let src = format!(
-        "{}\"z\"",
-        joined(16_000, "", |i| format!("c ? \"a{i}\" : "))
-    );
+    let mut src = String::new();
+    let mut prev = "\"z\"".to_string();
+    for line in 0..64 {
+        let terms = joined(250, "", |i| format!("c ? \"a{}\" : ", line * 250 + i));
+        src.push_str(&format!("const t{line} = {terms}{prev}; "));
+        prev = format!("t{line}");
+    }
+    src.push_str(&prev);
     assert_check_fast("ternary_lits", &[("c", "bool")], &src, None);
     let src = format!("[{}]", joined(32_000, ",", |i| format!("\"s{i}\"")));
     assert_check_fast("list_strs", &[], &src, None);
     let union = joined(16_000, " | ", |i| format!("\"a{i}\""));
-    let tests = joined(16_000, " && ", |i| format!("x != \"a{i}\""));
-    let src = format!("if ({tests}) {{ x }} else {{ x }}");
+    let src = nested_ifs(16_000, " && ", |i| format!("x != \"a{i}\""), "x", "x");
     assert_check_fast("ne_and", &[("x", &union)], &src, None);
 }
 
@@ -875,7 +1016,7 @@ fn check_cost_narrowed_tagged_unions() {
         joined(200, "", |i| format!("u.k == \"a{i}\" ? u.v : "))
     );
     assert_check_fast("ternary_tag", &[("x", "any")], &src, None);
-    let tests = joined(1000, " || ", |i| format!("v is {{tag: \"t{i}\"}}"));
+    let tests = nested(1000, " || ", |i| format!("v is {{tag: \"t{i}\"}}"));
     let src = format!("if ({tests}) {{ 1 }} else {{ 2 }}");
     assert_check_fast("or_is", &[("v", "any")], &src, None);
 }
@@ -887,19 +1028,41 @@ fn check_cost_narrowed_tagged_unions() {
 /// for a list of 4,000 of them, and 24 s for a literal of 16,000 spreads.
 #[test]
 fn check_cost_chains_of_records() {
+    // A chain has at most 256 links (`01-language.md` 13.3), and a map
+    // literal at most 32 spreads (`05-types.md` 20.9): the chains are
+    // carried over `const` lines, and so are the spreads.
     let x = [("x", "{q: int} | null")];
-    let src = format!("x ?? {}", joined(4000, " ?? ", |i| format!("{{a{i}: 1}}")));
-    assert_check_fast("coalesce_recs", &x, &src, None);
-    let src = format!("x || {}", joined(4000, " || ", |i| format!("{{a{i}: 1}}")));
-    assert_check_fast("or_recs", &x, &src, None);
-    let src = format!(
-        "{}{{z: 1}}",
-        joined(4000, "", |i| format!("c ? {{a{i}: 1}} : "))
-    );
+    let (lines, last) = carried(4000, "x", " ?? ", |i| format!("{{a{i}: 1}}"));
+    assert_check_fast("coalesce_recs", &x, &format!("{lines}{last}"), None);
+    let (lines, last) = carried(4000, "x", " || ", |i| format!("{{a{i}: 1}}"));
+    assert_check_fast("or_recs", &x, &format!("{lines}{last}"), None);
+    let mut src = String::new();
+    let mut prev = "{z: 1}".to_string();
+    for line in 0..16 {
+        let terms = joined(250, "", |i| format!("c ? {{a{}: 1}} : ", line * 250 + i));
+        src.push_str(&format!("const t{line} = {terms}{prev}; "));
+        prev = format!("t{line}");
+    }
+    src.push_str(&prev);
     assert_check_fast("ternary_recs", &[("c", "bool")], &src, None);
     let src = format!("[{}]", joined(16_000, ", ", |i| format!("{{a{i}: 1}}")));
     assert_check_fast("list_recs", &[], &src, None);
-    let src = format!("{{{}}}", joined(16_000, ", ", |i| format!("...m, a{i}: 1")));
+    // 16,000 spreads, 32 to a literal: each line spreads the line before
+    // once and `m` 31 times.
+    let mut src = String::from("const r0 = m; ");
+    for line in 1..=500 {
+        let base = (line - 1) * 32;
+        let entries = joined(32, ", ", |i| {
+            let from = if i == 0 {
+                format!("r{}", line - 1)
+            } else {
+                "m".into()
+            };
+            format!("...{from}, a{}: 1", base + i)
+        });
+        src.push_str(&format!("const r{line} = {{{entries}}}; "));
+    }
+    src.push_str("r500");
     assert_check_fast("spread_keys", &[("m", "{q: int}")], &src, None);
 }
 
@@ -917,30 +1080,39 @@ fn check_cost_chains_of_records() {
 /// and 12 s here for 24,000 that read `x` in their bodies (review of #766).
 #[test]
 fn check_cost_facts_by_path() {
-    let path = ".x".repeat(50_000);
-    let src = format!("b{path} != null ? b{path} : null");
-    assert_check_fast("member_same_fact", &[("b", "any")], &src, None);
+    // A chain has at most 256 links (`01-language.md` 13.3): a path of 256
+    // steps, read on 200 lines; the `if` chains in blocks, the `||` chain
+    // nested in parentheses, and the `||` of strings carried over `const`
+    // lines. The `||` of `is` is 1,000 terms: each operand in parentheses
+    // reads the facts of the operands it holds again, so its cost grows as
+    // the terms times the levels of parentheses.
+    let path = ".x".repeat(256);
     let src = format!(
-        "if (x is \"a0\") {{ 0 }}{} else {{ -1 }}",
-        joined(16_000, "", |i| format!(
-            " else if (x is \"a{}\") {{ {} }}",
-            i + 1,
-            i + 1
+        "{}1",
+        joined(200, "", |i| format!(
+            "const r{i} = b{path} != null ? b{path} : null; "
         ))
+    );
+    assert_check_fast("member_same_fact", &[("b", "any")], &src, None);
+    let src = else_ifs(
+        16_000,
+        |i| format!("x is \"a{i}\""),
+        |i| i.to_string(),
+        "-1",
     );
     assert_check_fast("elseif_islit", &[("x", "any")], &src, None);
-    let src = format!(
-        "if (x is \"a0\") {{ x }}{} else {{ x }}",
-        joined(24_000, "", |i| format!(
-            " else if (x is \"a{}\") {{ [x, x, x] }}",
-            i + 1
-        ))
+    let src = else_ifs(
+        16_000,
+        |i| format!("x is \"a{i}\""),
+        |_| "[x, x, x]".into(),
+        "x",
     );
     assert_check_fast("elseif_islit_reads", &[("x", "any")], &src, None);
-    let tests = joined(4000, " || ", |i| format!("v is {{tag: \"t{i}\"}}"));
+    let tests = nested(1000, " || ", |i| format!("v is {{tag: \"t{i}\"}}"));
     let src = format!("if ({tests}) {{ v.tag }} else {{ null }}");
     assert_check_fast("or_is_read", &[("v", "any")], &src, None);
-    let src = format!("x || {}", joined(16_000, " || ", |i| format!("\"a{i}\"")));
+    let (lines, last) = carried(16_000, "x", " || ", |i| format!("\"a{i}\""));
+    let src = format!("{lines}{last}");
     assert_check_fast(
         "or_lits",
         &[("x", "\"q\" | null")],
@@ -954,35 +1126,49 @@ fn check_cost_facts_by_path() {
 /// union's, and finds which variants a test of the tag holds by their
 /// literal sets. Before: 2 s each for `match`, `else if`, `&&` and `||` over
 /// 2,000 variants, and 30 s for `match` over 1,000 variants of distinct
-/// fields. Each is still n squared work, with a small factor: 500 variants
-/// keep the test well inside its bound in a build without optimization,
-/// and each passed 30 s on the code before (review of #766).
+/// fields. A union has at most 256 variants (F5 2.6 item 3) and a chain at
+/// most 256 links (`01-language.md` 13.3): each construct is over 256
+/// variants, written on 8 lines, or 4 for the variants of distinct fields,
+/// whose flat has a field for each.
 #[test]
 fn check_cost_tagged_unions_narrowed_one_at_a_time() {
     let x = [("x", "any")];
-    let n = 500;
+    let n = 256;
+    let lines = |n: usize, line: &dyn Fn(usize) -> String| -> String {
+        (0..n)
+            .map(|k| format!("const m{k} = {};\n", line(k)))
+            .collect::<String>()
+            + "m0"
+    };
+    let on_lines = |line: &dyn Fn(usize) -> String| lines(8, line);
     let un = tagged_union(n);
     let arms = joined(n, ", ", |i| format!("\"a{i}\" => u.v"));
-    assert_check_fast("match_tag", &x, &format!("{un}match u.k {{{arms}}}"), None);
-    let src = format!(
-        "{un}if (u.k == \"a0\") {{ u.v }}{} else {{ u.v }}",
-        joined(n - 2, "", |i| format!(
-            " else if (u.k == \"a{}\") {{ u.v }}",
-            i + 1
-        ))
-    );
-    assert_check_fast("elseif_tag", &x, &src, None);
-    let src = format!(
-        "{un}{} && u.v == 1",
-        joined(n - 1, " && ", |i| format!("u.k != \"a{i}\""))
-    );
-    assert_check_fast("neq_tag_and", &x, &src, None);
+    let src = on_lines(&|_| format!("match u.k {{{arms}}}"));
+    assert_check_fast("match_tag", &x, &format!("{un}{src}"), None);
+    let src = on_lines(&|_| {
+        format!(
+            "if (u.k == \"a0\") {{ u.v }}{} else {{ u.v }}",
+            joined(n - 2, "", |i| format!(
+                " else if (u.k == \"a{}\") {{ u.v }}",
+                i + 1
+            ))
+        )
+    });
+    assert_check_fast("elseif_tag", &x, &format!("{un}{src}"), None);
+    let src = on_lines(&|_| {
+        format!(
+            "{} && u.v == 1",
+            joined(n - 1, " && ", |i| format!("u.k != \"a{i}\""))
+        )
+    });
+    assert_check_fast("neq_tag_and", &x, &format!("{un}{src}"), None);
     let tests = joined(n - 1, " || ", |i| format!("u.k == \"a{i}\""));
-    let src = format!("{un}if ({tests}) {{ u.v }} else {{ u.v }}");
-    assert_check_fast("or_tag", &x, &src, None);
+    let src = on_lines(&|_| format!("if ({tests}) {{ u.v }} else {{ u.v }}"));
+    assert_check_fast("or_tag", &x, &format!("{un}{src}"), None);
     let vs = joined(n, " | ", |i| format!("{{k: \"a{i}\", v{i}: int}}"));
     let arms = joined(n, ", ", |i| format!("\"a{i}\" => u.v{i}"));
-    let src = format!("type Un = {vs}; const u = x as Un; match u.k {{{arms}}}");
+    let src = lines(4, &|_| format!("match u.k {{{arms}}}"));
+    let src = format!("type Un = {vs}; const u = x as Un; {src}");
     assert_check_fast("match_tag_fields", &x, &src, None);
 }
 
@@ -993,18 +1179,27 @@ fn check_cost_tagged_unions_narrowed_one_at_a_time() {
 /// followed by a read.
 #[test]
 fn check_cost_facts_on_a_spine() {
+    // A chain has at most 256 links (`01-language.md` 13.3): each spine is
+    // 250 terms on a line of its own, or the facts are carried into the
+    // `then` branches of nested `if`s, 250 terms to a test.
     let m = [("m", "any")];
-    let src = joined(32_000, "&&", |i| format!("m.a{i}!=null"));
+    let src = lines_of(16_000, "&&", |i| format!("m.a{i}!=null"));
     assert_check_fast("notnull_and", &m, &src, None);
-    let src = joined(32_000, "||", |i| format!("m.a{i}==null"));
+    let src = lines_of(16_000, "||", |i| format!("m.a{i}==null"));
     assert_check_fast("null_or", &m, &src, None);
-    let src = format!(
-        "if ({}) {{1}} else {{2}}",
-        joined(32_000, "&&", |i| format!("m.a{i}!=null"))
-    );
+    let src = nested_ifs(16_000, "&&", |i| format!("m.a{i}!=null"), "1", "2");
     assert_check_fast("if_and", &m, &src, None);
-    let src = joined(8000, "&&", |i| format!("m.a{i}!=null&&m.a{i}.b"));
+    let read = |i: usize| {
+        if i.is_multiple_of(2) {
+            format!("m.a{}!=null", i / 2)
+        } else {
+            format!("m.a{}.b", i / 2)
+        }
+    };
+    let src = nested_ifs(16_000, "&&", read, "1", "2");
     assert_check_fast("notnull_read", &m, &src, None);
+    let src = lines_of(16_000, "&&", read);
+    assert_check_fast("notnull_read_lines", &m, &src, None);
 }
 
 /// Shapes the review of #766 found to be quadratic or worse, each now near
@@ -1016,7 +1211,9 @@ fn check_cost_facts_on_a_spine() {
 /// T rules out, 0.6 s; `||` of two sides of 12,000 conforms facts each,
 /// 1.7 s; and reads under two histories of facts in alternation, 240 and 240
 /// long, 1.1 s. A debug build, which the tests use, is ten times slower or
-/// more: each passed 5 s there.
+/// more: each passed 5 s there. Since a map literal has at most 32 spreads
+/// and a chain at most 256 links (`05-types.md` 20.9, `01-language.md`
+/// 13.3), the spreads are 32 to a literal and the long chains are nested.
 #[test]
 fn check_cost_found_in_the_review_of_766() {
     let check = |name: &str, env: Env, src: &str, expected: &str, want: Option<&str>| {
@@ -1054,7 +1251,16 @@ fn check_cost_found_in_the_review_of_766() {
     check("fit_written", env(&[]), &written, "map<int>", bad);
     let required = format!("{{{}}}", joined(n, ", ", |i| format!("a{i}: int")));
     check("fit_required", env(&[]), &written, &required, bad);
-    let spread = format!("{{{}}}", joined(n, ", ", |i| format!("...m, a{i}: \"x\"")));
+    // A map literal has at most 32 spreads (`05-types.md` 20.9): 32 of
+    // them among the 16,000 keys.
+    let spread = format!(
+        "{{{}}}",
+        joined(n, ", ", |i| if i % 500 == 0 {
+            format!("...m, a{i}: \"x\"")
+        } else {
+            format!("a{i}: \"x\"")
+        })
+    );
     check(
         "fit_spread",
         env(&[("m", "{q: string}")]),
@@ -1064,7 +1270,11 @@ fn check_cost_found_in_the_review_of_766() {
     );
     let any = format!(
         "{{{}}}",
-        joined(4000, ", ", |i| format!("...y, a{i}: \"x\""))
+        joined(4000, ", ", |i| if i % 125 == 0 {
+            format!("...y, a{i}: \"x\"")
+        } else {
+            format!("a{i}: \"x\"")
+        })
     );
     check(
         "fit_spread_any",
@@ -1073,8 +1283,31 @@ fn check_cost_found_in_the_review_of_766() {
         "map<int>",
         bad,
     );
-    let any = format!("{{{}}}", joined(8000, ", ", |i| format!("...y, a{i}: 1")));
+    let any = format!(
+        "{{{}}}",
+        joined(8000, ", ", |i| if i % 250 == 0 {
+            format!("...y, a{i}: 1")
+        } else {
+            format!("a{i}: 1")
+        })
+    );
     check("spread_any", env(&[("y", "any")]), &any, "", None);
+    // 8,000 spreads of `any`, 32 to a literal: each line spreads the line
+    // before once and `y` 31 times.
+    let mut lines = String::from("const r0 = y; ");
+    for line in 1..=250 {
+        let entries = joined(32, ", ", |i| {
+            let from = if i == 0 {
+                format!("r{}", line - 1)
+            } else {
+                "y".into()
+            };
+            format!("...{from}, a{}: 1", (line - 1) * 32 + i)
+        });
+        lines.push_str(&format!("const r{line} = {{{entries}}}; "));
+    }
+    lines.push_str("r250");
+    check("spread_any_lines", env(&[("y", "any")]), &lines, "", None);
     let sites = format!("[{}]", joined(32_000, ", ", |_| "xs[0]".into()));
     let rejecting = Env::builder()
         .var("xs", "int[]")
@@ -1094,16 +1327,20 @@ fn check_cost_found_in_the_review_of_766() {
         "",
         Some("always-falsy"),
     );
-    let side = joined(12_000, " && ", |i| format!("m.a{i} is int"));
+    // Each side is 3,000 tests in parentheses: an operand in parentheses
+    // reads the facts of the operands it holds again, so its cost grows as
+    // the tests times the levels of parentheses.
+    let side = nested(3000, " && ", |i| format!("m.a{i} is int"));
     let or = format!("if (({side}) || ({side})) {{ 1 }} else {{ 2 }}");
     check("or_conforms", env(&[("m", "any")]), &or, "", None);
-    // A union narrowed by 240 tests, then read under two histories of four
-    // more facts each, in alternation, 240 times.
+    // A union of 256 variants (F5 2.6 item 3) narrowed by 240 tests, then
+    // read under two histories of four more facts each, in alternation,
+    // 240 times.
     let k = 240;
-    let un = tagged_union(2 * k + 16);
+    let un = tagged_union(256);
     let prefix = joined(k, " && ", |i| format!("u.k != \"a{i}\""));
     let elems = joined(k, ", ", |i| {
-        let at = 2 * k + 8 * (i % 2);
+        let at = k + 8 * (i % 2);
         format!(
             "{} && u.v",
             joined(4, " && ", |j| format!("u.k != \"a{}\"", at + j))
@@ -1111,6 +1348,84 @@ fn check_cost_found_in_the_review_of_766() {
     });
     let alt = format!("{un}{prefix} && [{elems}] != null");
     check("facts_in_alternation", env(&[("x", "any")]), &alt, "", None);
+}
+
+/// The union of 256 variants of the corpus of issue #767: the tag `k`, and
+/// `v` of one of four types in turn.
+fn varied_union() -> String {
+    let vt = ["int", "string", "{w: int}", "int[]"];
+    let vs = joined(256, " | ", |i| format!("{{k: \"a{i}\", v: {}}}", vt[i % 4]));
+    format!("type Un = {vs}; const u = x as Un; ")
+}
+
+/// The shapes of issue #767, each now near linear. Before, in a release
+/// build: 0.26 s and 615 MB for 8 lines of 255 tests `s is "..."` of a union
+/// of 4,001 literals (6 s and 12 GB for 170 lines); 1.3 s to 4.8 s for 64
+/// to 199 lines of a `match`, an `else if` chain, `||` or `is` over a union
+/// of 256 variants; and over a second for programs that a union of more
+/// than 256 variants or a map literal of more than 32 merges now refuses.
+/// Each takes about a fifth of a second or less in a build without
+/// optimization, and took seconds there before; the bound is 3 s.
+#[test]
+fn check_cost_of_the_corpus_of_767() {
+    // 15 lines of 255 tests of a literal union, each narrowing it by one.
+    let lits = joined(4001, " | ", |i| format!("\"a{i}\""));
+    let src = (0..15)
+        .map(|k| {
+            let tests = joined(255, "", |i| {
+                let n = k * 255 + i;
+                format!("s is \"a{n}\" ? {n} : ")
+            });
+            format!("const m{k} = {tests}-1;\n")
+        })
+        .collect::<String>()
+        + "m0";
+    assert_check_within("lit_is", &[("s", &lits)], &src, None, 3);
+    // Each construct over the union of 256 variants, on 8 lines.
+    let un = varied_union();
+    let x = [("x", "any")];
+    let on_lines = |e: &str| -> String {
+        (0..8)
+            .map(|k| format!("const m{k} = {e};\n"))
+            .collect::<String>()
+            + "m0"
+    };
+    let arms = joined(255, ", ", |i| format!("\"a{i}\" => u.v"));
+    let src = on_lines(&format!("match u.k {{{arms}, _ => u.v}}"));
+    assert_check_within("u256_match", &x, &format!("{un}{src}"), None, 3);
+    let src = on_lines(&format!(
+        "if (u.k == \"a0\") {{ u.v }}{} else {{ u.v }}",
+        joined(254, "", |i| format!(
+            " else if (u.k == \"a{}\") {{ u.v }}",
+            i + 1
+        ))
+    ));
+    assert_check_within("u256_ifchain", &x, &format!("{un}{src}"), None, 3);
+    let tests = joined(256, " || ", |i| format!("u.k == \"a{i}\""));
+    let src = on_lines(&format!("({tests}) ? 1 : 2"));
+    assert_check_within("u256_or", &x, &format!("{un}{src}"), None, 3);
+    let src = on_lines(&format!(
+        "{}u.v",
+        joined(255, "", |i| format!("u is {{k: \"a{i}\", ...}} ? u.v : "))
+    ));
+    assert_check_within("u256_is", &x, &format!("{un}{src}"), None, 3);
+    // A union of 6,000 variants is refused where it is written, with the
+    // `match` over it.
+    let vs = joined(6000, " | ", |i| format!("{{k: \"a{i}\", v: int}}"));
+    let arms = joined(6000, ", ", |i| format!("\"a{i}\" => u.v"));
+    let src = format!("type Un = {vs}; const u = x as Un; match u.k {{{arms}}}");
+    assert_check_within("variants", &x, &src, Some("check-limit"), 3);
+    // A map literal of 33 merges among 16,000 keys is refused, and nothing
+    // inside it is checked.
+    let src = format!(
+        "{{{}}}",
+        joined(16_000, ", ", |i| if i % 485 == 0 {
+            format!("...m, a{i}: m")
+        } else {
+            format!("a{i}: m")
+        })
+    );
+    assert_check_within("merges", &[("m", "{q: int}")], &src, Some("check-limit"), 3);
 }
 
 // ---- the check deadline and cancellation (`05-types.md` 20.8) ---------------
@@ -1148,11 +1463,19 @@ fn assert_stopped(e: &Error, template: &str) {
 /// their types, and its text.
 type SlowProgram = (&'static str, Vec<(&'static str, &'static str)>, String);
 
-/// Programs that take a check seconds, because the type each node has grows
-/// with the program: a union of n variants narrowed by a test of its tag at
-/// each of n steps gives the node at step k a union of n - k variants.
+/// Programs that take a check seconds in a build without optimization, and
+/// a tenth of a second or more with it: a union of 256 variants (F5 2.6
+/// item 3) narrowed by a test of its tag at each of 255 steps, on 120
+/// lines. Each program is one line, for the places of completion and
+/// hover.
 fn slow_programs() -> Vec<SlowProgram> {
-    let n = 6000;
+    let n = 256;
+    let on_lines = |e: &str| -> String {
+        (0..120)
+            .map(|k| format!("const m{k} = {e}; "))
+            .collect::<String>()
+            + "u.k"
+    };
     let un = tagged_union(n);
     let fields = joined(n, " | ", |i| format!("{{k: \"a{i}\", v{i}: int}}"));
     vec![
@@ -1160,24 +1483,33 @@ fn slow_programs() -> Vec<SlowProgram> {
             "or_tag",
             vec![("x", "any")],
             format!(
-                "{un}if ({}) {{ u.v }} else {{ u.v }}",
-                joined(n - 1, " || ", |i| format!("u.k == \"a{i}\""))
+                "{un}{}",
+                on_lines(&format!(
+                    "if ({}) {{ u.v }} else {{ u.v }}",
+                    joined(n - 1, " || ", |i| format!("u.k == \"a{i}\""))
+                ))
             ),
         ),
         (
             "match_tag",
             vec![("x", "any")],
             format!(
-                "{un}match u.k {{{}}}",
-                joined(n, ", ", |i| format!("\"a{i}\" => u.v"))
+                "{un}{}",
+                on_lines(&format!(
+                    "match u.k {{{}}}",
+                    joined(n, ", ", |i| format!("\"a{i}\" => u.v"))
+                ))
             ),
         ),
         (
             "match_tag_fields",
             vec![("x", "any")],
             format!(
-                "type Un = {fields}; const u = x as Un; match u.k {{{}}}",
-                joined(n, ", ", |i| format!("\"a{i}\" => u.v{i}"))
+                "type Un = {fields}; const u = x as Un; {}",
+                on_lines(&format!(
+                    "match u.k {{{}}}",
+                    joined(n, ", ", |i| format!("\"a{i}\" => u.v{i}"))
+                ))
             ),
         ),
     ]

@@ -247,6 +247,13 @@ fn innermost(toks: &[Token]) -> Option<Tok> {
 /// complete. *post* is the closers of the interpolations the cut left open,
 /// from `lex_before`, and nothing else.
 fn repair(src: &Source, pre: &[Token], post: &[Token], at: usize) -> Option<Ast> {
+    // `01-language.md` 13.3: a repaired tree with a chain of more than 256
+    // links has a `parse` diagnostic, so the repair fails (3.3 item 3).
+    repair_tree(src, pre, post, at)
+        .filter(|a| crate::syntax::chains::too_long(a, &[a.root]).is_none())
+}
+
+fn repair_tree(src: &Source, pre: &[Token], post: &[Token], at: usize) -> Option<Ast> {
     debug_assert!(post.iter().all(|t| matches!(t.tok, Tok::TmplTail(_))));
     let limit = pre.len();
     let mut ins: Vec<Token> = Vec::new();
@@ -976,6 +983,7 @@ pub(crate) fn complete(
     // `05-types.md` 20.8 item 6: completion never fails. Past the check
     // deadline it gives its empty result: no items, at the position.
     let clock = crate::check::clock::start(env.data().limits.check_deadline, None);
+    let _unions = crate::check::ty::scope();
     let out =
         (!crate::check::clock::read()).then(|| complete_timed(env, text, expected, offset, opts));
     // A stop that came while the result was made, or after the last test,
@@ -1380,6 +1388,7 @@ pub(crate) fn hover(
     // `05-types.md` 20.8 item 6: hover never fails. Past the check deadline
     // it gives its empty result, no hover.
     let clock = crate::check::clock::start(env.data().limits.check_deadline, None);
+    let _unions = crate::check::ty::scope();
     if crate::check::clock::read() {
         return None;
     }

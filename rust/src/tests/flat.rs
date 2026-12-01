@@ -1,13 +1,14 @@
 //! What opens no level costs no stack (`01-language.md` 13.1 and 13.2 item
 //! 6, `f04-conversion.md` 2.8, `f07-queries.md` 2.5).
 //!
-//! Each flat form is written 100,000 links long, or as many as fit in a
-//! source text of 1,048,576 code points (2.1 item 4; 13.2 item 6 names
-//! 10,000), and goes through every entry point of the crate: parsing, analysis, the formatter, the check,
-//! a compile with and without the check, a run, completion, hover, a
-//! template and a load. Each test runs on a thread with the stack that
-//! `DESIGN.md` (Stack) states for the default depth limit in this build,
-//! and no more: a pass that recursed once for each link would overflow it.
+//! Each flat form that is a list is written 100,000 links long, or as many
+//! as fit in a source text of 1,048,576 code points (2.1 item 4); each that
+//! is a chain is written at the longest that 13.3 allows, 256 links (13.2
+//! item 6). Each goes through every entry point of the crate: parsing,
+//! analysis, the formatter, the check, a compile with and without the
+//! check, a run, completion, hover, a template and a load. Each test runs
+//! on a thread with the stack that `DESIGN.md` (Stack) states for the
+//! default depth limit in this build, and no more.
 
 use super::host::stated_stack;
 use crate::{
@@ -17,8 +18,11 @@ use crate::{
 };
 use std::collections::BTreeMap;
 
-/// The links of each form.
+/// The links of each form that is a list.
 const N: usize = 100_000;
+
+/// The links of the longest chain (`01-language.md` 13.3).
+const L: usize = 256;
 
 /// Host data that a chain of any length reads: as a map, its key `a` is
 /// the map itself, `l` is the list and `k` is 7; as a list, its item 0 is
@@ -427,14 +431,16 @@ fn chains_of_as_and_is() {
                 "\"a\"",
                 0,
                 0,
-            ),
+            )
+            .links(L),
             Form::new(
                 |n| format!("y{}", " as string".repeat(n)),
                 "string",
                 "\"a\"",
-                N as u64,
+                L as u64,
                 0,
-            ),
+            )
+            .links(L),
             // Every `is` after the first tests a bool: the check reports
             // each as a constant condition, and the run gives true.
             Form {
@@ -443,26 +449,29 @@ fn chains_of_as_and_is() {
                     |n| format!("y is any{}", " is bool".repeat(n - 1)),
                     "bool",
                     "true",
-                    N as u64 - 1,
+                    L as u64 - 1,
                     0,
                 )
+                .links(L)
             },
             Form::new(
                 |n| format!("y{}", " as any is bool".repeat(n / 2)),
                 "bool",
                 "true",
-                N as u64 / 2,
+                L as u64 / 2,
                 0,
-            ),
+            )
+            .links(L),
             // `as` between operators of its own level: the two kinds of
-            // node alternate on one spine.
+            // node alternate on one spine, of 1 + 2 × 127 links.
             Form::new(
                 |n| format!("n in [1]{}", " as any in [true]".repeat(n / 2)),
                 "bool",
                 "true",
-                N as u64 / 2 + 1,
-                N as u64 + 2,
-            ),
+                128,
+                256,
+            )
+            .links(L - 1),
             // The last link fails, after every link before it conformed.
             Form {
                 value: Err("not-conforming"),
@@ -473,6 +482,7 @@ fn chains_of_as_and_is() {
                     1,
                     0,
                 )
+                .links(L)
             },
         ]
     });
@@ -485,23 +495,24 @@ fn projections_between_method_calls() {
     on_the_stated_stack(|| {
         vec![
             // The chain of issue 649, with the result it states.
+            // Two links each: 128 of them.
             Form::new(
                 |n| format!("[[y]]{}", "[*].map(x => x)".repeat(n)),
                 "string[][]",
                 "[[\"a\"]]",
-                250_000,
-                200_004,
+                640,
+                516,
             )
-            .links(50_000),
-            // Projections with a read.
+            .links(L / 2),
+            // Projections with a read: three links each, 85 of them.
             Form::new(
                 |n| format!("[{{a: y}}]{}", "[*].a.map(x => {a: x})".repeat(n / 2)),
                 "{a: string}[]",
                 "[{\"a\":\"a\"}]",
-                240_000,
-                280_005,
+                510,
+                600,
             )
-            .links(80_000),
+            .links(170),
         ]
     });
 }
@@ -510,7 +521,8 @@ fn projections_between_method_calls() {
 #[test]
 fn chains_of_one_step() {
     on_the_stated_stack(|| {
-        let n = N as u64;
+        // One link fewer than the limit, for the last step some forms add.
+        let n = L as u64 - 1;
         vec![
             // The chain of issue 649, with the result it states.
             Form {
@@ -552,6 +564,9 @@ fn chains_of_one_step() {
                 0,
             ),
         ]
+        .into_iter()
+        .map(|f| f.links(L - 1))
+        .collect()
     });
 }
 
@@ -561,21 +576,26 @@ fn chains_of_one_step() {
 fn chains_of_every_step() {
     on_the_stated_stack(|| {
         vec![
+            // Nine links each: 28 of them.
             Form::new(
                 |n| format!("y{}", STEPS.repeat(n / 9)),
                 "string",
                 "\"a\"",
-                144_443,
-                199_998,
-            ),
-            // The steps the ring can take, plain and optional.
+                364,
+                504,
+            )
+            .links(252),
+            // The steps the ring can take, plain and optional: eight links
+            // each, 31 of them, and one more.
             Form::new(
                 |n| format!("r{}.k", r#".a?.a["a"]?.["a"].l[0]?.[0][2]"#.repeat(n / 8)),
                 "any",
                 "7",
-                N as u64 + 1,
+                249,
                 0,
-            ),
+            )
+            .links(248),
+            // 28 times the steps, and a `Rel` of 1 + 5 × 51 links.
             Form::new(
                 |n| {
                     format!(
@@ -586,9 +606,10 @@ fn chains_of_every_step() {
                 },
                 "any",
                 "true",
-                112_214,
-                129_990,
-            ),
+                567,
+                657,
+            )
+            .links(510),
         ]
     });
 }
@@ -599,20 +620,22 @@ fn chains_of_every_step() {
 #[test]
 fn operators_of_the_limit() {
     on_the_stated_stack(|| {
-        let n = N as u64;
+        // 257 operands joined by 256 links.
+        let n = L as u64 + 1;
         vec![
             Form::new(
                 |n| vec!["n"; n].join(" + "),
                 "int",
-                &N.to_string(),
+                &(L + 1).to_string(),
                 n - 1,
                 0,
-            ),
-            Form::new(|n| vec!["b"; n].join(" && "), "bool", "false", 0, 0),
-            Form::new(|n| vec!["o"; n].join(" ?? "), "int | null", "null", 0, 0),
+            )
+            .links(L + 1),
+            Form::new(|n| vec!["b"; n].join(" && "), "bool", "false", 0, 0).links(L + 1),
+            Form::new(|n| vec!["o"; n].join(" ?? "), "int | null", "null", 0, 0).links(L + 1),
             // The formatter writes a broken `? :` chain at one indentation
             // (F12 2.8 item 5), so its text grows linearly.
-            Form::new(|n| format!("{}n", "b ? n : ".repeat(n)), "int", "1", 0, 0),
+            Form::new(|n| format!("{}n", "b ? n : ".repeat(n)), "int", "1", 0, 0).links(L),
         ]
     });
 }
@@ -636,7 +659,8 @@ fn lines_and_parts_of_the_limit() {
                 0,
                 0,
             )
-            .links(50_000),
+            // 13.3: the `if` and its `else if` parts are 256 conditionals.
+            .links(L - 1),
             Form {
                 expression: false,
                 ..Form::new(

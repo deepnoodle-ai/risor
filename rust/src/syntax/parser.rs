@@ -210,7 +210,28 @@ fn parse_text(text: &str, core: bool) -> Result<Expr, Error> {
         p.ast.root = root;
         p.ast
     };
+    chain_limit(&source, &ast, &[ast.root]).map_err(Error::one)?;
     Ok(Expr { source, ast })
+}
+
+/// 13.3: once the text has parsed, a chain of the tree with more than 256
+/// links is `nesting-exceeded`, template `chain`, at the node that is link
+/// 257.
+fn chain_limit(source: &Source, ast: &Ast, roots: &[NodeId]) -> Result<(), Diagnostic> {
+    match super::chains::too_long(ast, roots) {
+        None => Ok(()),
+        Some(span) => {
+            let msg =
+                super::message::parse_message(source, code::NESTING_EXCEEDED, "chain", span, &[]);
+            Err(Diagnostic::at(
+                Phase::Parse,
+                code::NESTING_EXCEEDED,
+                source,
+                span,
+                msg,
+            ))
+        }
+    }
 }
 
 /// The `parse` codes of Core and of F3 and F4 (`01-language.md` 14.2).
@@ -256,6 +277,7 @@ pub(crate) fn parse_parts(
         p.close();
         ids.push(e);
     }
+    chain_limit(src, &p.ast, &ids)?;
     Ok((p.ast, ids))
 }
 

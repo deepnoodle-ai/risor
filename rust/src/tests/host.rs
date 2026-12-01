@@ -1102,20 +1102,24 @@ fn spines_and_else_chains_run_in_a_loop_as_the_walk_does() {
 /// than a source text may be (2.1 item 4).
 #[test]
 fn flat_programs_run() {
+    // Each chain at the longest that 13.3 allows, 256 links; the lists
+    // longer.
     let env = Env::default();
     let none = BTreeMap::new();
     let n = 100_000;
     let m = 40_000;
+    let l = 256;
     let run = |src: String| outcome(&program(&env, &src), &none);
-    assert_eq!(run(vec!["1"; n].join(" + ")), Ok(n.to_string()));
+    assert_eq!(run(vec!["1"; l + 1].join(" + ")), Ok((l + 1).to_string()));
     let mut t = String::new();
-    for _ in 0..m {
+    for _ in 0..l {
         t.push_str("false ? 1 : ");
     }
     t.push('2');
     assert_eq!(run(t), Ok("2".into()));
+    // 13.3: the `if` and its 255 `else if` parts are 256 conditionals.
     let mut t = String::from("if (false) { 0 }");
-    for _ in 0..m {
+    for _ in 0..l - 1 {
         t.push_str(" else if (false) { 1 }");
     }
     t.push_str(" else { 2 }");
@@ -1126,13 +1130,13 @@ fn flat_programs_run() {
     }
     t.push_str("a39999 }");
     assert_eq!(run(t), Ok("39999".into()));
-    assert_eq!(run(format!("\"a\"{}", "[0]".repeat(n))), Ok("\"a\"".into()));
+    assert_eq!(run(format!("\"a\"{}", "[0]".repeat(l))), Ok("\"a\"".into()));
     assert_eq!(
         run(format!("[{}].map(x => x)[0]", vec!["1"; n].join(","))),
         Ok("1".into())
     );
     assert_eq!(
-        run(format!("[1]{}", ".map(x => x)".repeat(m))),
+        run(format!("[1]{}", ".map(x => x)".repeat(l))),
         Ok("[1]".into())
     );
 }

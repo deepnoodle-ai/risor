@@ -105,6 +105,10 @@ fn checked(t: Ty) -> Type {
     if t.depth() > 64 {
         return invalid("the type is deeper than 64");
     }
+    // F5 2.6 item 3.
+    if cty::too_many_variants(&t) {
+        return invalid(cty::VARIANTS_MESSAGE);
+    }
     of(t)
 }
 

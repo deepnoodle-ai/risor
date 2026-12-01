@@ -694,25 +694,20 @@ fn levels_of_13_2() {
 
 #[test]
 fn what_opens_no_level_costs_no_stack() {
-    // 100,000 links, or 40,000 where 100,000 would be longer than a source
-    // text may be (2.1 item 4). 13.2 item 6 names 10,000.
+    // 13.2 item 6: each form at the longest that 13.3 allows parses, and
+    // the lists, which have no limit of count, 100,000 or 40,000 long,
+    // where 100,000 would be longer than a source text may be (2.1 item 4).
     let n = 100_000;
     let m = 40_000;
-    ok(&vec!["1"; n].join(" + "));
-    ok(&format!("x{}", ".f()".repeat(n)));
-    ok(&format!("x{}", ".a[0]?.b".repeat(n)));
-    let mut t = String::new();
-    for _ in 0..n {
-        t.push_str("c ? 1 : ");
-    }
-    t.push('2');
-    ok(&t);
-    let mut t = String::from("if (c) { 0 }");
-    for _ in 0..m {
-        t.push_str(" else if (c) { 1 }");
-    }
-    t.push_str(" else { 2 }");
-    ok(&t);
+    let l = 256;
+    ok(&vec!["1"; l + 1].join(" + "));
+    ok(&format!("x{}", ".f()".repeat(l)));
+    ok(&format!("x{}", ".a[0]?.b".repeat(l / 3)));
+    ok(&format!("{}2", "c ? 1 : ".repeat(l)));
+    ok(&format!(
+        "if (c) {{ 0 }}{} else {{ 2 }}",
+        " else if (c) { 1 }".repeat(l - 1)
+    ));
     let mut t = String::from("{ ");
     for i in 0..m {
         t.push_str(&format!("const a{i} = {i}; "));
@@ -721,6 +716,160 @@ fn what_opens_no_level_costs_no_stack() {
     ok(&t);
     let list = format!("[{}]", vec!["1"; n].join(", "));
     ok(&list);
+    // 13.3 item 8: the parser and the count read a longer chain with no
+    // cost to the stack, and the count refuses it.
+    const NE: &str = "nesting-exceeded";
+    for long in [
+        vec!["1"; n].join(" + "),
+        format!("x{}", ".f()".repeat(n)),
+        format!("x{}", ".a[0]?.b".repeat(n / 3)),
+        format!("{}2", "c ? 1 : ".repeat(n)),
+        format!(
+            "if (c) {{ 0 }}{} else {{ 2 }}",
+            " else if (c) { 1 }".repeat(m)
+        ),
+        format!("x{}", " as any".repeat(n)),
+        format!("xs[*]{}", ".a".repeat(n)),
+    ] {
+        assert_eq!(err(&long).0, NE, "for a text of {} bytes", long.len());
+    }
+}
+
+/// 13.3: a chain of the tree has at most 256 links. The node that is link
+/// 257 is `nesting-exceeded`, template `chain`.
+#[test]
+fn a_chain_has_at_most_256_links() {
+    const NE: &str = "nesting-exceeded";
+    // The span of the whole text.
+    let all = |s: &str| l1(1, s.chars().count() as u32 + 1);
+    // Operators of each level, from the innermost: with 258 terms, link 257
+    // is the outermost `Binary`.
+    for op in ["??", "||", "&&", "+", "-", "*", "/", "%"] {
+        ok(&vec!["x"; 257].join(&format!(" {op} ")));
+        let bad = vec!["x"; 258].join(&format!(" {op} "));
+        check(&bad, NE, all(&bad));
+    }
+    // `as` and `is` are links of level 6, as are `in` and `not in` and the
+    // comparisons between them (F4 2.8 item 4).
+    ok(&format!("x{}", " as any".repeat(256)));
+    for bad in [
+        format!("x{}", " as any".repeat(257)),
+        format!("x{} is any", " as any".repeat(256)),
+        format!("x in [1]{} as any not in [1]", " as any in [1]".repeat(127)),
+        format!("(x{}) as any", " as any".repeat(256)),
+    ] {
+        check(&bad, NE, all(&bad));
+    }
+    // Steps of each kind, from the innermost.
+    ok(&format!("x{}", ".a".repeat(256)));
+    for step in [".a", "?.a", ".f(1)", "?.f(1)", "[0]", "?.[0]"] {
+        let bad = format!("x{}", step.repeat(257));
+        check(&bad, NE, all(&bad));
+    }
+    // A star is a step, and each read of its projection one more (F7 2.5
+    // item 5); a later star counts one, and its reads are a chain of their
+    // own.
+    let bad = format!("xs{}[*]", ".a".repeat(256));
+    check(&bad, NE, all(&bad));
+    ok(&format!("xs[*]{}", ".a".repeat(255)));
+    let bad = format!("xs[*]{}", ".a".repeat(256));
+    check(&bad, NE, all(&bad));
+    ok(&format!("xs[*]{}[*]", ".a".repeat(254)));
+    let bad = format!("xs[*]{}[*]", ".a".repeat(255));
+    check(&bad, NE, all(&bad));
+    ok(&format!("xs[*].a[*]{}", ".a".repeat(256)));
+    let bad = format!("xs[*].a[*]{}", ".a".repeat(257));
+    check(&bad, NE, all(&bad));
+    ok(&format!("xs[*]{}.f()", ".a".repeat(254)));
+    let bad = format!("xs[*]{}.f()", ".a".repeat(255));
+    check(&bad, NE, all(&bad));
+    // An `OptChain` is not a step: it ends a chain.
+    ok(&format!("(x{}).a", "?.a".repeat(256)));
+    // Conditionals, from the outermost: link 257 is the 257th `Cond`, from
+    // its test or its `if` to the end of the chain.
+    ok(&format!("{}2", "c ? 1 : ".repeat(256)));
+    let bad = format!("{}2", "c ? 1 : ".repeat(257));
+    check(&bad, NE, l1(1 + 256 * 8, bad.len() as u32 + 1));
+    let bad = format!(
+        "if (c) {{ 0 }}{} else {{ 2 }}",
+        " else if (c) { 1 }".repeat(256)
+    );
+    check(&bad, NE, l1(13 + 255 * 18 + 6, bad.len() as u32 + 1));
+    // Parentheses and the braces of a branch have no node, so they neither
+    // add a link nor end a chain; a branch with a `const` line is a
+    // `Block`, which does. Each opens a level (13.1), so at most 99 here.
+    let grouped = |k: usize| {
+        format!(
+            "{}1{}{}",
+            "(".repeat(90),
+            " + 1)".repeat(90),
+            " + 1".repeat(k)
+        )
+    };
+    ok(&grouped(166));
+    let bad = grouped(167);
+    check(&bad, NE, all(&bad));
+    let braced = |k: usize, line: &str| {
+        let mut t = format!("if (c) {{ 0 }}{}", " else if (c) { 1 }".repeat(220));
+        for _ in 0..k {
+            t.push_str(&format!(" else {{ {line}if (c) {{ 1 }}"));
+        }
+        t.push_str(" else { 2 }");
+        t.push_str(&" }".repeat(k));
+        t
+    };
+    ok(&braced(35, ""));
+    let bad = braced(36, "");
+    assert_eq!(err(&bad).0, NE);
+    ok(&braced(60, "const y = 1; "));
+    // Each chain is counted alone: the operators of two levels, a right
+    // operand, an argument, an index, a test, a branch and the first result
+    // of a `? :`.
+    ok(&format!(
+        "{} + {}",
+        vec!["1"; 257].join(" * "),
+        vec!["1"; 256].join(" + ")
+    ));
+    ok(&format!("1 + ({})", vec!["1"; 257].join(" + ")));
+    ok(&format!("1 + (x{})", " as any".repeat(256)));
+    ok(&format!(
+        "f({}){}",
+        vec!["1"; 257].join(" + "),
+        ".a".repeat(256)
+    ));
+    ok(&format!(
+        "x[{}]{}",
+        vec!["1"; 257].join(" + "),
+        "[0]".repeat(255)
+    ));
+    ok(&format!(
+        "if ({}) {{ {} }}{} else {{ 2 }}",
+        vec!["1"; 257].join(" + "),
+        vec!["1"; 257].join(" + "),
+        " else if (c) { 1 }".repeat(255)
+    ));
+    ok(&format!("c ? {}1 : 2", "c ? 1 : ".repeat(255)));
+    // Of several chains too long, the link 257 that starts first; of those
+    // that start together, the one that ends first.
+    let a = format!("x{}", ".a".repeat(257));
+    let b = vec!["1"; 258].join(" + ");
+    let bad = format!("[{b}, {a}]");
+    check(&bad, NE, l1(2, 2 + b.len() as u32));
+    let bad = format!("{a} + {}", vec!["1"; 257].join(" + "));
+    check(&bad, NE, l1(1, 1 + a.len() as u32));
+    // Another `parse` diagnostic wins (13.3 item 2).
+    let bad = format!("{} 1 2", ".a".repeat(257));
+    assert_ne!(err(&format!("x{bad}")).0, NE);
+    let bad = format!("{} < 1 < 2", vec!["1"; 300].join(" + "));
+    assert_eq!(err(&bad).0, "chained-comparison");
+    // The template, with no parameter, under package F8 and in Core.
+    let bad = format!("x{}", ".a".repeat(257));
+    for e in [parse(&bad).unwrap_err(), parse_core(&bad).unwrap_err()] {
+        assert_eq!(
+            e.first().message,
+            "this chain has more than the limit of 256 links"
+        );
+    }
 }
 
 #[test]

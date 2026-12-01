@@ -1038,9 +1038,14 @@ impl Resolver<'_> {
             self.diag("check-limit", pt.span, "pairs", &[]);
             return None;
         }
-        // F4 3.5: depth (step 5) before size (step 6).
+        // F4 3.5: depth (step 5) before size (step 6); F5 2.6 item 4: the
+        // count of variants between them.
         if t.depth() > 64 {
             self.diag("check-limit", pt.span, "depth", &[]);
+            return None;
+        }
+        if crate::check::ty::too_many_variants(&t) {
+            self.diag("check-limit", pt.span, "variants", &[]);
             return None;
         }
         if t.too_big() {
@@ -1274,9 +1279,12 @@ impl Resolver<'_> {
                     let top = Ref::new(&table, idx(i), &types[i].name)
                         .unfolding()
                         .unwrap_or_default();
-                    // F4 3.5: depth (step 5) before size (step 6).
+                    // F4 3.5: depth (step 5) before size (step 6); F5 2.6
+                    // item 4: the count of variants between them.
                     let template = if top.depth() > 64 {
                         "depth"
+                    } else if crate::check::ty::too_many_variants(&top) {
+                        "variants"
                     } else if top.too_big() {
                         "size"
                     } else {

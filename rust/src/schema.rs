@@ -384,6 +384,12 @@ impl<'a> Mapper<'a> {
         if d > MAX_DEPTH {
             return self.err("the schema is deeper than 64");
         }
+        // F5 2.6 item 4: a union over the count is refused as a type over
+        // the size limit is, after the depth and before the size. A union
+        // is made at a walked subschema, so each is tested here.
+        if crate::check::ty::too_many_variants(&t) {
+            return self.err("its type has a union of more than 256 variants");
+        }
         // `05-types.md` 20.7: every walked subschema's type is tested, so no
         // operation of the mapping meets a type over the limit.
         if t.too_big() {

@@ -314,13 +314,28 @@ impl Lits {
         build(&keys)
     }
 
-    /// The strings not in `o`.
+    /// The strings not in `o`. When `o` is small beside the set, each of its
+    /// strings is taken out of the set in turn, and the set made shares all
+    /// but those paths of its tree with the set: a chain of `is` tests that
+    /// takes one string at a time out of a set of thousands then costs the
+    /// strings it takes out, not the whole set at each test (issue #767).
+    /// Past the check deadline it gives the set itself.
     pub fn difference(&self, o: &Lits) -> Lits {
         if o.is_empty() {
             return self.clone();
         }
         if self.same(o) {
             return Lits::new();
+        }
+        if o.len() * log2(self.len()) <= self.len() {
+            let mut out = self.clone();
+            for k in o.iter() {
+                if tick() {
+                    return self.clone();
+                }
+                out.remove(k);
+            }
+            return out;
         }
         self.filter(|k| !o.contains(k))
     }
@@ -674,6 +689,44 @@ mod tests {
                 check(l);
                 assert!(l.iter().eq(w.iter().map(|s| s.as_str())));
                 assert_eq!(l.text_size(), by_rule(w));
+            }
+        }
+    }
+
+    /// The difference by removal, the path taken when the other set is
+    /// small, gives the set the plain rule gives: the strings the filter
+    /// keeps, balanced, with their text sizes; and a stop in the middle of
+    /// it gives the set as it is (issue #767).
+    #[test]
+    fn difference_by_removal_is_the_filter() {
+        use crate::check::clock::stop_after;
+        let mut x: u64 = 23;
+        let mut next = |n: u64| {
+            x = x
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (x >> 33) % n
+        };
+        for round in 0..300 {
+            let n = 1 + next(600);
+            let big: Lits = (0..n)
+                .map(|_| format!("k{}{}", next(900), "é".repeat(next(70) as usize)))
+                .collect();
+            let m = next(1 + n / 8);
+            let mut small: Lits = (0..m).map(|_| format!("k{}", next(900))).collect();
+            // Some strings of the set itself, some not in it.
+            for k in big.iter().take(next(4) as usize) {
+                small.insert(k);
+            }
+            let removal_path = small.len() * log2(big.len()) <= big.len();
+            let got = big.difference(&small);
+            let want = big.filter(|k| !small.contains(k));
+            check(&got);
+            assert!(got.iter().eq(want.iter()), "round {round}");
+            assert_eq!(got.text_size(), want.text_size(), "round {round}");
+            if removal_path && !small.is_empty() {
+                let _c = stop_after(0);
+                assert!(big.difference(&small).same(&big), "round {round}");
             }
         }
     }
