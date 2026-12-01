@@ -13,6 +13,7 @@ import (
 
 	"github.com/deepnoodle-ai/risor/go/v3/internal/diag"
 	"github.com/deepnoodle-ai/risor/go/v3/internal/messages"
+	"github.com/deepnoodle-ai/risor/go/v3/internal/types"
 	"github.com/deepnoodle-ai/risor/go/v3/internal/value"
 )
 
@@ -273,7 +274,7 @@ func (d *decoder) wrong(path []any, rt reflect.Type, v any) {
 	t, err := d.deriver.nested(rt)
 	expected := rt.String()
 	if err == nil && !(d.args && rt.Kind() == reflect.Interface && rt.NumMethod() > 0) {
-		expected = t.String()
+		expected = types.CutText(t) // the message cuts it: only its start is printed
 	}
 	d.fail(path, "not-conforming", messages.Build("not-conforming", "wrong", messages.Word("expected", expected), messages.Val("found", v)))
 }

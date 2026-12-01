@@ -157,7 +157,19 @@ func (c *rctx) disjoint(a, b *Type) bool {
 		return true
 	}
 	if len(a.refs) == 0 && len(b.refs) == 0 {
-		return c.disjointPlain(a, b)
+		if !memoOK(a, b) {
+			return c.disjointPlain(a, b)
+		}
+		k := pairT{a, b}
+		if r, ok := c.disjMemo[k]; ok {
+			return r
+		}
+		r := c.disjointPlain(a, b)
+		if c.disjMemo == nil {
+			c.disjMemo = map[pairT]bool{}
+		}
+		c.disjMemo[k] = r
+		return r
 	}
 	// F17 12.5 item 5: the same reference on both sides, or two types
 	// identical as written, are equal at once, so not disjoint, and no

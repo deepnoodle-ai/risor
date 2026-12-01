@@ -212,9 +212,9 @@ func (c *checker) factsOf(n syntax.Node) (t, f facts) {
 				return nil, nil
 			}
 			if n.Op == "!=" {
-				return facts{nn(p)}, c.nullFacts(p) // F14 4.2
+				return mkFacts(nn(p)), c.nullFacts(p) // F14 4.2
 			}
-			return c.nullFacts(p), facts{nn(p)}
+			return c.nullFacts(p), mkFacts(nn(p))
 		}
 	case *syntax.As:
 		// F4 6.4: the facts of p is T.
@@ -226,21 +226,21 @@ func (c *checker) factsOf(n syntax.Node) (t, f facts) {
 		if !ok {
 			return nil, nil
 		}
-		tf := facts{{p: p, kind: factConforms, t: t}}
-		ff := facts{{p: p, kind: factNotConforms, t: t}}
+		tf := []fact{{p: p, kind: factConforms, t: t}}
+		ff := []fact{{p: p, kind: factNotConforms, t: t}}
 		if !t.HasNull() && !t.IsAny() {
 			tf = append(tf, nn(p))
 		}
 		if t.IsExactlyNull() {
-			tf = append(tf, c.nullFacts(p)...) // F14 4.2
+			tf = append(tf, c.nullFacts(p).slice()...) // F14 4.2
 		}
 		if t.HasNull() {
 			ff = append(ff, nn(p))
 		}
-		return tf, ff
+		return mkFacts(tf...), mkFacts(ff...)
 	}
 	if p, ok := c.pathOf(n); ok {
-		return facts{nn(p)}, nil
+		return mkFacts(nn(p)), nil
 	}
 	return nil, nil
 }
@@ -262,12 +262,9 @@ func (c *checker) ident(n *syntax.Ident, fs facts) *types.Type {
 	default:
 		return types.Never
 	}
-	if len(fs) > 0 {
+	if fs != nil {
 		if p, ok := c.pathOf(n); ok {
-			if fs.covers(p) {
-				t = types.Nonnull(t)
-			}
-			t = fs.apply(t, p)
+			t = fs.apply(t, fs.covers(p), p)
 		}
 	}
 	// F14 5.1: the effect, applied last.
@@ -326,6 +323,16 @@ func (c *checker) list(n *syntax.List, fs facts) *types.Type {
 
 func (c *checker) mapLit(n *syntax.Map, fs facts) *types.Type {
 	rec := &types.Record{Rest: types.Never}
+	// The fields of a run of entries with literal keys are set at once,
+	// before the next merge and at the end, so the record is not copied
+	// for each field.
+	var set []types.Field
+	flush := func() {
+		if len(set) > 0 {
+			rec = types.SetFields(rec, set)
+			set = set[:0]
+		}
+	}
 	for _, e := range n.Entries {
 		switch e := e.(type) {
 		case *syntax.Entry:
@@ -336,12 +343,13 @@ func (c *checker) mapLit(n *syntax.Map, fs facts) *types.Type {
 				c.mustFitM(ksp, kt, types.String, "kind", "key", "")
 				v := c.synth(e.Value, fs)
 				c.setTy(e, v)
+				flush()
 				rec = types.Merge(rec, types.MapOf(v))
 				continue
 			}
 			v := c.synth(e.Value, fs)
 			c.setTy(e, v)
-			rec = types.SetField(rec, e.Key, v)
+			set = append(set, types.Field{Key: e.Key, Type: v})
 		case *syntax.Spread:
 			t := c.synth(e.Value, fs)
 			c.setTy(e, t)
@@ -350,16 +358,23 @@ func (c *checker) mapLit(n *syntax.Map, fs facts) *types.Type {
 			switch {
 			case t.IsAny():
 				if !c.dyn(sp) {
+					flush()
 					rec = types.Merge(rec, types.Any)
 				}
 			case t.IsNever():
 			case t.Kinds() == 1 && t.Record() != nil:
+				if types.SetsFields(t) {
+					set = append(set, t.Record().Fields...)
+					break
+				}
+				flush()
 				rec = types.Merge(rec, t)
 			default:
 				c.m("spread-map", ty("type", t)).diag("kind", sp)
 			}
 		}
 	}
+	flush()
 	return c.depthLimit(n, types.RecType(rec))
 }
 
@@ -408,27 +423,137 @@ func (c *checker) binary(n *syntax.Binary, fs facts) *types.Type {
 		x = b.X
 	}
 	t := c.synth(x, fs)
+	sp := spineFacts{c: c, fs: fs}
+	var left syntax.Node = x
 	for i := len(spine) - 1; i >= 0; i-- {
-		t = c.binop(spine[i], t, fs)
-		c.setTy(spine[i], t)
+		b := spine[i]
+		t = c.binop(b, t, sp.right(b, left))
+		if i > 0 {
+			c.setInner(b, t, spine[i-1].Op)
+			sp.step(b, spine[i-1].Op)
+		}
+		left = b
 	}
-	return t
+	return t // synth records the type of n
 }
 
+// spineFacts carries up a left spine the facts of the left operand of each
+// operator, and the facts in force for its right operand. The facts of
+// a && b and a || b are made from those of a and b (10.5), and those of a
+// are carried from the step before, not gathered again from the whole
+// spine; so are the facts in force, which add those of the right operand
+// to the ones before. N of F14 4.4 is carried the same way along ??.
+type spineFacts struct {
+	c  *checker
+	fs facts // the facts in force for the spine
+	// tf and ff are T and F of the operand tfOf; inT and inF are fs with
+	// them, when hasInT and hasInF are set.
+	tfOf           syntax.Node
+	tf, ff         facts
+	inT, inF       facts
+	hasInT, hasInF bool
+	// null is N of the operand nullAt; inNull is fs with it, when
+	// hasInNull is set.
+	nullAt    syntax.Node
+	null      facts
+	inNull    facts
+	hasInNull bool
+}
+
+// right gives the facts in force for the right operand of b, whose left
+// operand is left: under T(left) for &&, F(left) for ||, N(left) for ??
+// (10.5, F14 4.4), and fs for any other operator.
+func (s *spineFacts) right(b *syntax.Binary, left syntax.Node) facts {
+	switch b.Op {
+	case "&&", "||":
+		if s.tfOf != left {
+			s.tfOf = left
+			s.tf, s.ff = s.c.factsOf(left)
+			s.hasInT, s.hasInF = false, false
+		}
+		if b.Op == "&&" {
+			if !s.hasInT {
+				s.inT, s.hasInT = s.fs.with(s.tf), true
+			}
+			return s.inT
+		}
+		if !s.hasInF {
+			s.inF, s.hasInF = s.fs.with(s.ff), true
+		}
+		return s.inF
+	case "??":
+		if s.nullAt != left {
+			s.nullAt = left
+			s.null = s.c.nullOf(left)
+			s.hasInNull = false
+		}
+		if !s.hasInNull {
+			s.inNull, s.hasInNull = s.fs.with(s.null), true
+		}
+		return s.inNull
+	}
+	return s.fs
+}
+
+// step makes b, whose check is done, the left operand of the next operator
+// up the spine, of operator next: its facts are made from its left
+// operand's when next needs them.
+func (s *spineFacts) step(b *syntax.Binary, next string) {
+	if (next == "&&" || next == "||") && s.tfOf == b.X {
+		switch b.Op {
+		case "&&":
+			te, fe := s.c.factsOf(b.Y)
+			if s.hasInT {
+				s.inT = s.inT.with(te)
+			}
+			s.tf, s.ff, s.hasInF = union(s.tf, te), intersect(s.ff, fe), false
+			s.tfOf = b
+		case "||":
+			te, fe := s.c.factsOf(b.Y)
+			if s.hasInF {
+				s.inF = s.inF.with(fe)
+			}
+			s.tf, s.ff, s.hasInT = orFacts(s.tf, te), union(s.ff, fe), false
+			s.tfOf = b
+		}
+	}
+	if next == "??" && s.nullAt == b.X && b.Op == "??" && len(s.c.env.Facts) > 0 {
+		e := s.c.nullOf(b.Y)
+		if s.hasInNull {
+			s.inNull = s.inNull.with(e)
+		}
+		s.null = union(s.null, e)
+		s.nullAt = b
+	}
+}
+
+// setInner records the type of a node inside a left spine, the left
+// operand of an operator op. No rule reads it back. The assist stage reads
+// the type of an operand of == and != (completion of the strings of a
+// comparison, F12), and of no other operator in a spine, so it keeps only
+// those: a chain whose types grow, as a ?? chain of literals does, does not
+// keep each of them.
+func (c *checker) setInner(n syntax.Node, t *types.Type, op string) {
+	if c.firstTy != nil && (op == "==" || op == "!=") {
+		c.setTy(n, t)
+	}
+}
+
+// binop checks the operator n whose left operand has type a. fs are the
+// facts in force for its right operand: with T(a) for &&, F(a) for || and
+// N(a) for ?? (10.5, F14 4.4).
 func (c *checker) binop(n *syntax.Binary, a *types.Type, fs facts) *types.Type {
 	switch n.Op {
 	case "&&":
 		c.tested(n.X, a)
-		tf, _ := c.factsOf(n.X)
-		b := c.synth(n.Y, fs.with(tf))
+		b := c.synth(n.Y, fs)
 		return c.depthLimit(n, types.Join(types.Falsy(a), b))
 	case "||":
 		c.tested(n.X, a)
-		_, ff := c.factsOf(n.X)
-		b := c.synth(n.Y, fs.with(ff))
+		b := c.synth(n.Y, fs)
 		return c.depthLimit(n, types.Join(types.Truthy(a), b))
 	case "??":
-		b := c.synth(n.Y, fs.with(c.nullOf(n.X))) // F14 4.4: b under N(a)
+		b := c.synth(n.Y, fs) // F14 4.4: b under N(a)
 		return c.depthLimit(n, types.Join(types.Nonnull(a), b))
 	case "==", "!=":
 		b := c.synth(n.Y, fs)
@@ -643,7 +768,10 @@ func (c *checker) match(n *syntax.Match, fs facts) *types.Type {
 	hasDefault := false
 	var arms []*types.Type // joined once, at the end
 	af := fs
-	var seen []syntax.Node
+	// seen counts the literals of the plain arms so far: a guarded arm's
+	// own literals are dropped from it after the arm (F17 4.2). A map keeps
+	// the test of a duplicate constant work.
+	seen := map[syntax.LitKey]int{}
 	// F5 5.3: a match on a field of a union narrows by each arm's strings.
 	fp, fkey, mi, fok := c.fieldTest(n.Subject)
 	for _, a := range n.Arms {
@@ -651,18 +779,14 @@ func (c *checker) match(n *syntax.Match, fs facts) *types.Type {
 		kept, keptNull := 0, false // the literals 11.2 does not ignore
 		var strs []string
 		allStrings := !a.Default && len(a.Literals) > 0
-		// seen holds the literals of the plain arms so far: a guarded arm's
-		// own literals are dropped from it after the arm (F17 4.2).
-		plain := len(seen)
+		var own []syntax.LitKey // this arm's literals, counted in seen
 		for _, l := range a.Literals {
 			dup := false
-			for _, prev := range seen {
-				if litEqual(prev, l) {
-					dup = true
-					break
-				}
+			if k, ok := syntax.LitKeyOf(l); ok {
+				dup = seen[k] > 0
+				seen[k]++
+				own = append(own, k)
 			}
-			seen = append(seen, l)
 			_, isNull := l.(*syntax.Null)
 			if isNull {
 				listsNull = true
@@ -711,7 +835,7 @@ func (c *checker) match(n *syntax.Match, fs facts) *types.Type {
 			hitT, allT = types.HitAll(mi, fkey, strs)
 		}
 		if allStrings && !hitT.IsNever() {
-			armFs = af.with(facts{{p: fp, kind: factConforms, t: hitT, field: true}, nn(fp)})
+			armFs = af.with(mkFacts(fact{p: fp, kind: factConforms, t: hitT, field: true}, nn(fp)))
 		}
 		if guarded {
 			// F17 4.2, 4.3: the guard is tested under the arm's facts, its
@@ -721,16 +845,22 @@ func (c *checker) match(n *syntax.Match, fs facts) *types.Type {
 			c.tested(a.Guard, gt)
 			tf, _ := c.factsOf(a.Guard)
 			arms = append(arms, c.synth(a.Result, armFs.with(tf)))
-			seen = seen[:plain]
+			for _, k := range own {
+				// A count that falls to zero is dropped, so arms that add
+				// nothing to seen leave nothing in it.
+				if seen[k]--; seen[k] == 0 {
+					delete(seen, k)
+				}
+			}
 			continue
 		}
 		arms = append(arms, c.synth(a.Result, armFs))
 		if !allT.IsNever() {
-			af = af.with(facts{{p: fp, kind: factNotConforms, t: allT, field: true}})
+			af = af.with(mkFacts(fact{p: fp, kind: factNotConforms, t: allT, field: true}))
 			mi = types.MarkTested(types.WithoutType(mi, allT))
 		}
 		if listsNull && isPath {
-			af = af.with(facts{nn(p)})
+			af = af.with(mkFacts(nn(p)))
 		}
 	}
 	if !hasDefault && !exhaustive(s, covered) {
@@ -755,24 +885,6 @@ func exhaustive(s *types.Type, covered map[string]bool) bool {
 		}
 	}
 	return true
-}
-
-func litEqual(a, b syntax.Node) bool {
-	switch a := a.(type) {
-	case *syntax.Number:
-		b, ok := b.(*syntax.Number)
-		return ok && a.Value == b.Value
-	case *syntax.String:
-		b, ok := b.(*syntax.String)
-		return ok && a.Value == b.Value
-	case *syntax.Bool:
-		b, ok := b.(*syntax.Bool)
-		return ok && a.Value == b.Value
-	case *syntax.Null:
-		_, ok := b.(*syntax.Null)
-		return ok
-	}
-	return false
 }
 
 // try checks a try (14).
@@ -1196,10 +1308,10 @@ func (c *checker) fieldFactsOk(q syntax.Node, ss []string) (t, f facts, ok bool)
 	}
 	h, a := types.HitAll(m, key, ss)
 	if !h.IsNever() { // item 6: no fact with no variant
-		t = facts{{p: p, kind: factConforms, t: h, field: true}, nn(p)}
+		t = mkFacts(fact{p: p, kind: factConforms, t: h, field: true}, nn(p))
 	}
 	if !a.IsNever() {
-		f = facts{{p: p, kind: factNotConforms, t: a, field: true}}
+		f = mkFacts(fact{p: p, kind: factNotConforms, t: a, field: true})
 	}
 	return t, f, true
 }

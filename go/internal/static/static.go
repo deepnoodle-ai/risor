@@ -1037,27 +1037,36 @@ func (w *walker) expr(n syntax.Node, s *scope) {
 		}
 	case *syntax.Match:
 		w.expr(n.Subject, s)
-		// lits holds the literals of the plain arms so far. A literal of a
+		// lits counts the literals of the plain arms so far. A literal of a
 		// guarded arm is compared with them and with the earlier literals
-		// of its own arm, and is not added (F17 4.1).
-		var lits []syntax.Node
+		// of its own arm, and is not added (F17 4.1). A map keeps the test
+		// of a duplicate constant work.
+		lits := map[syntax.LitKey]int{}
 		sawDefault := false
 		for _, a := range n.Arms {
 			if sawDefault {
 				w.diag("unreachable-arm", a.Span())
 			}
-			plain := len(lits)
+			var own []syntax.LitKey
 			for _, l := range a.Literals {
-				for _, prev := range lits {
-					if litEqual(prev, l) {
-						w.diag("duplicate-case", l.Span())
-						break
-					}
+				k, ok := syntax.LitKeyOf(l)
+				if !ok {
+					continue
 				}
-				lits = append(lits, l)
+				if lits[k] > 0 {
+					w.diag("duplicate-case", l.Span())
+				}
+				lits[k]++
+				own = append(own, k)
 			}
 			if a.Guard != nil {
-				lits = lits[:plain]
+				for _, k := range own {
+					// A count that falls to zero is dropped, so guarded arms
+					// leave nothing in lits.
+					if lits[k]--; lits[k] == 0 {
+						delete(lits, k)
+					}
+				}
 				w.expr(a.Guard, s)
 			} else if a.Default {
 				sawDefault = true
@@ -1221,24 +1230,6 @@ func (w *walker) isFunction(name string) bool {
 	}
 	_, ok := w.names.Library[name]
 	return ok
-}
-
-func litEqual(a, b syntax.Node) bool {
-	switch a := a.(type) {
-	case *syntax.Number:
-		b, ok := b.(*syntax.Number)
-		return ok && a.Value == b.Value
-	case *syntax.String:
-		b, ok := b.(*syntax.String)
-		return ok && a.Value == b.Value
-	case *syntax.Bool:
-		b, ok := b.(*syntax.Bool)
-		return ok && a.Value == b.Value
-	case *syntax.Null:
-		_, ok := b.(*syntax.Null)
-		return ok
-	}
-	return false
 }
 
 // KindOfLiteral is used by the evaluator: the kind of a match literal.

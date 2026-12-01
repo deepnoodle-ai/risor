@@ -439,7 +439,15 @@ func (e *Env) analyze(x *Expr, names *static.Names, varNames []string, opts []Ch
 	// The message is built only when the check fails (package F8 3.5).
 	add := func(code string, s, end int, class, tmpl string, ps []messages.Param) {
 		sp := x.file.Span(s, end)
-		ps = append(ps, messages.Word("text", syntax.Visible(x.file.Text(s, end))))
+		// The message cuts the text at 64 code points (03-host.md 3.8.3),
+		// and visible text has at least one code point for each code point
+		// of the source: the first 65 decide the cut, so a long span is not
+		// copied whole for each diagnostic.
+		te := end
+		if te-s > messages.CutRead {
+			te = s + messages.CutRead
+		}
+		ps = append(ps, messages.Word("text", syntax.Visible(x.file.Text(s, te))))
 		ds = append(ds, Diagnostic{Phase: PhaseCheck, Code: code, Span: &sp, Class: class,
 			Message: messages.Build(code, tmpl, ps...)})
 	}

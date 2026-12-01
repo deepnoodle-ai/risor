@@ -299,6 +299,24 @@ type rctx struct {
 	// computation: met again, each fails at once (12.5 item 2). disjFail
 	// are the pairs shown disjoint (12.5 item 5).
 	fitFail, eqFail, disjFail []pairT
+	// The memos of the pairs met that memoOK allows, made when first
+	// stored: a part shared at many places of two types, as a type built
+	// from one binding used twice is, is computed once for each pair, not
+	// once for each place.
+	joinMemo map[pairT]*Type
+	fitMemo  map[pairT]fitRes
+	eqMemo   map[pairT]bool
+	disjMemo map[pairT]bool
+}
+
+type fitRes struct{ ok, used bool }
+
+// memoOK reports whether a pair of one computation may be taken from its
+// memo: each type has a list or a record, whose parts may be shared, and
+// neither has a reference at any depth, so the pair enters no pair (12.5)
+// and its result depends on the two types alone.
+func memoOK(a, b *Type) bool {
+	return (a.list != nil || a.rec != nil) && (b.list != nil || b.rec != nil) && !hasDeepRefs(a) && !hasDeepRefs(b)
 }
 
 type pairT struct{ a, b *Type }
@@ -432,7 +450,19 @@ func (c *rctx) equal(a, b *Type) bool {
 		return true
 	}
 	if len(a.refs) == 0 && len(b.refs) == 0 {
-		return c.equalPlain(a, b)
+		if !memoOK(a, b) {
+			return c.equalPlain(a, b)
+		}
+		k := pairT{a, b}
+		if r, ok := c.eqMemo[k]; ok {
+			return r
+		}
+		r := c.equalPlain(a, b)
+		if c.eqMemo == nil {
+			c.eqMemo = map[pairT]bool{}
+		}
+		c.eqMemo[k] = r
+		return r
 	}
 	if identical(a, b) {
 		return true
