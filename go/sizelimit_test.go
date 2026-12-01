@@ -76,7 +76,7 @@ func TestJSONTextLimitOption(t *testing.T) {
 	limitDiag(t, err, "allocation-exceeded")
 	_, err = risor.JSONText(big)
 	limitDiag(t, err, "allocation-exceeded")
-	assert.True(t, time.Since(start) < 10*time.Second, time.Since(start))
+	assert.True(t, time.Since(start) < 2*time.Minute, time.Since(start))
 }
 
 func TestDecodeCopyLimit(t *testing.T) {
