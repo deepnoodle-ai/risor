@@ -577,6 +577,35 @@ func Keys(v any) []string {
 	return keys
 }
 
+// KeysValid gives the keys of a map in the order a text writes them: code
+// point order of each key made valid UTF-8 (03-host.md 3.4.5), keys of one
+// valid form in the order of Keys. Each is the key as the host has it, for
+// the lookup. When every key is valid, as is usual, this is Keys, and no
+// key is copied.
+func KeysValid(v any) []string {
+	keys := Keys(v)
+	for _, k := range keys {
+		if !utf8.ValidString(k) {
+			return sortValid(keys)
+		}
+	}
+	return keys
+}
+
+func sortValid(keys []string) []string {
+	valid := make([]string, len(keys))
+	order := make([]int, len(keys))
+	for i, k := range keys {
+		valid[i], order[i] = Valid(k), i
+	}
+	sort.SliceStable(order, func(a, b int) bool { return valid[order[a]] < valid[order[b]] })
+	out := make([]string, len(keys))
+	for i, j := range order {
+		out[i] = keys[j]
+	}
+	return out
+}
+
 // ForEachKey calls fn for each key of a map, in no particular order.
 func ForEachKey(v any, fn func(k string)) {
 	if m, ok := v.(map[string]any); ok {

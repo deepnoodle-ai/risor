@@ -200,6 +200,22 @@ func (c changing) MarshalText() ([]byte, error) {
 
 type named string
 
+// Keys are in code point order of the form written (01-language.md 12):
+// "\x80" is written as U+FFFD, which follows U+00E9, though the byte 0x80
+// comes before the bytes of é.
+func TestTextKeyOrder(t *testing.T) {
+	for _, m := range []any{
+		map[string]any{"\x80": 1.0, "é": 2.0},
+		map[string]float64{"\x80": 1, "é": 2},
+	} {
+		for _, limit := range []int64{eval.NoLimit, 1} {
+			text, d := eval.JSONText(m, limit)
+			assert.True(t, d == nil)
+			assert.Equal(t, text, `{"é":2,"�":1}`)
+		}
+	}
+}
+
 // The second review of the size limits (round 4).
 func TestTextLimitReview(t *testing.T) {
 	// A key of invalid UTF-8 is made valid, and is weighed and written in

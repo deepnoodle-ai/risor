@@ -791,7 +791,7 @@ func (t *textWriter) walk(v any, depth int) bool {
 				t.fail = textTooLarge(t.limit)
 				return false
 			}
-			for i, k := range value.Keys(v) {
+			for i, k := range value.KeysValid(v) {
 				x, _ := value.Get(v, k)
 				if !entry(i, k, x) {
 					return false

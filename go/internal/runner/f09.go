@@ -444,7 +444,7 @@ func (f *formWriter) write(v any) bool {
 				return false
 			}
 		}
-		for i, k := range value.Keys(v) {
+		for i, k := range value.KeysValid(v) {
 			if i > 0 && !f.ascii(",") {
 				return false
 			}

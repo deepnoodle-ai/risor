@@ -225,6 +225,15 @@ func TestFormReview(t *testing.T) {
 	assert.True(t, (&lineWriter{b: &lw, room: 63}).value(map[string]any{"\xff\n": 0.0}))
 	assert.Equal(t, lw.String(), "{\"�\\n\":0}")
 
+	// Keys are in code point order of the form written: U+FFFD after é.
+	order := map[string]any{"\x80": 1.0, "é": 2.0}
+	s, ok = formWithin(order, 63)
+	assert.True(t, ok)
+	assert.Equal(t, s, `{"é":2,"�":1}`)
+	lw.Reset()
+	assert.True(t, (&lineWriter{b: &lw, room: 63}).value(order))
+	assert.Equal(t, lw.String(), `{"é":2,"�":1}`)
+
 	huge := int64(1) << 56
 	assert.True(t, fits(&casefile.Case{JSONLimit: &huge}, "x"))
 	lw.Reset()

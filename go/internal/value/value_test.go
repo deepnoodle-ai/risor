@@ -149,3 +149,12 @@ func TestAppendNumber(t *testing.T) {
 		check(float64(r.Int63n(1<<53)) / math.Pow(10, float64(r.Intn(30))))
 	}
 }
+
+func TestKeysValid(t *testing.T) {
+	// All valid: the order of Keys.
+	assert.Equal(t, KeysValid(map[string]any{"b": 1, "a": 2, "é": 3}), []string{"a", "b", "é"})
+	// Ordered by the valid form, the key kept as the host has it; keys of
+	// one valid form keep the order of Keys.
+	assert.Equal(t, KeysValid(map[string]any{"\x81": 1, "é": 2, "\x80": 3, "z": 4}),
+		[]string{"z", "é", "\x80", "\x81"})
+}
