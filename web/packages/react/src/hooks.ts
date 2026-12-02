@@ -73,56 +73,152 @@ function isRunResult(r: unknown): r is RunResult {
 
 /**
  * Stable dependency key for `vars` that handles `bigint`, `Map`, `Set`, `Date`,
- * `RegExp`, non-finite numbers, and cyclic/deep objects without throwing.
+ * `RegExp`, non-finite numbers, cycles, and arbitrary nesting depth iteratively.
  */
 export function varsKey(v: unknown): string {
   const seen = new Map<object, number>();
-  const ser = (x: unknown, depth: number): string => {
-    if (x === undefined) return "u";
-    if (x === null) return "n";
+  const out: string[] = [];
+  type Task = { kind: "val"; x: unknown } | { kind: "lit"; s: string };
+  const stack: Task[] = [{ kind: "val", x: v }];
+
+  while (stack.length > 0) {
+    const task = stack.pop()!;
+    if (task.kind === "lit") {
+      out.push(task.s);
+      continue;
+    }
+    const x = task.x;
+    if (x === undefined) {
+      out.push("u");
+      continue;
+    }
+    if (x === null) {
+      out.push("n");
+      continue;
+    }
     switch (typeof x) {
       case "boolean":
-        return x ? "t" : "f";
+        out.push(x ? "t" : "f");
+        continue;
       case "number":
-        return Object.is(x, -0) ? "num:-0" : `num:${x}`;
+        out.push(Object.is(x, -0) ? "num:-0" : `num:${x}`);
+        continue;
       case "bigint":
-        return `bi:${x}`;
+        out.push(`bi:${x}`);
+        continue;
       case "string":
-        return `s:${JSON.stringify(x)}`;
+        out.push(`s:${JSON.stringify(x)}`);
+        continue;
       case "symbol":
-        return `sym:${String(x)}`;
+        out.push(`sym:${String(x)}`);
+        continue;
       case "function":
-        return "fn";
+        out.push("fn");
+        continue;
     }
     const obj = x as object;
     const prev = seen.get(obj);
-    if (prev !== undefined) return `ref:${prev}`;
-    if (depth >= 200) return "deep";
+    if (prev !== undefined) {
+      out.push(`ref:${prev}`);
+      continue;
+    }
     seen.set(obj, seen.size);
     if (Array.isArray(obj)) {
-      const parts: string[] = [];
-      for (let i = 0; i < obj.length; i++) parts.push(ser(obj[i], depth + 1));
-      return `[${parts.join(",")}]`;
+      out.push("[");
+      stack.push({ kind: "lit", s: "]" });
+      for (let i = obj.length - 1; i >= 0; i--) {
+        stack.push({ kind: "val", x: obj[i] });
+        if (i > 0) stack.push({ kind: "lit", s: "," });
+      }
+      continue;
     }
     if (obj instanceof Map) {
-      const parts: string[] = [];
-      for (const [k, val] of obj) parts.push(`${ser(k, depth + 1)}:${ser(val, depth + 1)}`);
-      return `M[${parts.join(",")}]`;
+      out.push("M[");
+      stack.push({ kind: "lit", s: "]" });
+      const entries = Array.from(obj.entries());
+      for (let i = entries.length - 1; i >= 0; i--) {
+        stack.push({ kind: "val", x: entries[i][1] });
+        stack.push({ kind: "lit", s: ":" });
+        stack.push({ kind: "val", x: entries[i][0] });
+        if (i > 0) stack.push({ kind: "lit", s: "," });
+      }
+      continue;
     }
     if (obj instanceof Set) {
-      const parts: string[] = [];
-      for (const val of obj) parts.push(ser(val, depth + 1));
-      return `S[${parts.join(",")}]`;
+      out.push("S[");
+      stack.push({ kind: "lit", s: "]" });
+      const vals = Array.from(obj.values());
+      for (let i = vals.length - 1; i >= 0; i--) {
+        stack.push({ kind: "val", x: vals[i] });
+        if (i > 0) stack.push({ kind: "lit", s: "," });
+      }
+      continue;
     }
-    if (obj instanceof Date) return `D:${obj.getTime()}`;
-    if (obj instanceof RegExp) return `R:${obj.toString()}`;
+    if (obj instanceof Date) {
+      out.push(`D:${obj.getTime()}`);
+      continue;
+    }
+    if (obj instanceof RegExp) {
+      out.push(`R:${obj.toString()}`);
+      continue;
+    }
     const rec = obj as Record<string, unknown>;
     const keys = Object.keys(rec).sort();
-    const parts: string[] = [];
-    for (const k of keys) parts.push(`${JSON.stringify(k)}:${ser(rec[k], depth + 1)}`);
-    return `O{${parts.join(",")}}`;
+    out.push("O{");
+    stack.push({ kind: "lit", s: "}" });
+    for (let i = keys.length - 1; i >= 0; i--) {
+      const k = keys[i];
+      stack.push({ kind: "val", x: rec[k] });
+      stack.push({ kind: "lit", s: `${JSON.stringify(k)}:` });
+      if (i > 0) stack.push({ kind: "lit", s: "," });
+    }
+  }
+  return out.join("");
+}
+
+/**
+ * Normalize `vars` for a run: converts `Date` via `toJSON()`, drops `function`,
+ * `symbol`, and `undefined` object properties (so `postMessage` never throws
+ * `DataCloneError`), and preserves `bigint`, `Map`, and cyclic references.
+ */
+export function prepareVars(vars: Record<string, unknown>): Record<string, unknown> {
+  const seen = new Map<object, unknown>();
+  const copy = (x: unknown): unknown => {
+    if (x === null || typeof x !== "object") {
+      if (typeof x === "function" || typeof x === "symbol" || x === undefined) return undefined;
+      return x;
+    }
+    if (x instanceof Date) return x.toJSON();
+    if (seen.has(x)) return seen.get(x);
+    if (Array.isArray(x)) {
+      const arr: unknown[] = new Array(x.length);
+      seen.set(x, arr);
+      for (let i = 0; i < x.length; i++) {
+        const v = copy(x[i]);
+        arr[i] = v === undefined ? null : v;
+      }
+      return arr;
+    }
+    if (x instanceof Map) {
+      const m = new Map<unknown, unknown>();
+      seen.set(x, m);
+      for (const [k, val] of x) {
+        const cv = copy(val);
+        if (cv !== undefined) m.set(k, cv);
+      }
+      return m;
+    }
+    const out: Record<string, unknown> = {};
+    seen.set(x, out);
+    for (const [k, val] of Object.entries(x as Record<string, unknown>)) {
+      const cv = copy(val);
+      if (cv !== undefined) {
+        Object.defineProperty(out, k, { value: cv, enumerable: true, configurable: true, writable: true });
+      }
+    }
+    return out;
   };
-  return ser(v, 0);
+  return (copy(vars) as Record<string, unknown>) ?? {};
 }
 
 /** The result of running a text, after each pause in typing. Only the newest run's result is kept. */
@@ -143,7 +239,7 @@ export function useRisorRun({ code, environment, vars, expected, debounce = 400,
     setRunning(true);
     let r: RunResult;
     try {
-      const currentVars = varsRef.current ?? {};
+      const currentVars = prepareVars(varsRef.current ?? {});
       r = runRef.current
         ? await runRef.current(code, currentVars)
         : await env!.run(code, currentVars, { expected, timeoutMs });

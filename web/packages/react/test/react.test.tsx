@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { renderToString } from "react-dom/server";
 import { localService } from "@deepnoodle/risor-service";
 import { RisorEditor, RisorProvider, RisorResult, RisorValue, useRisorRun } from "../src/index.ts";
-import { varsKey } from "../src/hooks.ts";
+import { prepareVars, varsKey } from "../src/hooks.ts";
 
 describe("server rendering", () => {
   test("the editor renders its text in a <pre> before it mounts", () => {
@@ -77,6 +77,53 @@ describe("varsKey and useRisorRun", () => {
     const cyc2: Record<string, unknown> = { a: 1 };
     cyc2.self = cyc2;
     assert.equal(varsKey({ cyc }), varsKey({ cyc: cyc2 }));
+
+    // Deep nesting past 200 levels produces distinct keys without stack overflow.
+    const makeDeep = (leaf: number) => {
+      let cur: unknown = leaf;
+      for (let i = 0; i < 205; i++) cur = { n: cur };
+      return { root: cur };
+    };
+    assert.notEqual(varsKey(makeDeep(1)), varsKey(makeDeep(2)));
+    assert.equal(varsKey(makeDeep(1)), varsKey(makeDeep(1)));
+  });
+
+  test("prepareVars normalizes Date and drops functions while preserving bigint and Map", async () => {
+    const when = new Date("2026-01-02T03:04:05.000Z");
+    const prepared = prepareVars({
+      when,
+      fn: () => 123,
+      id: 42n,
+      m: new Map([["a", 7]]),
+      arr: [1, () => 2, when],
+    });
+    assert.equal(prepared.when, "2026-01-02T03:04:05.000Z");
+    assert.equal("fn" in prepared, false);
+    assert.equal(prepared.id, 42n);
+    assert.ok(prepared.m instanceof Map);
+    assert.deepEqual(prepared.arr, [1, null, "2026-01-02T03:04:05.000Z"]);
+
+    const svc = localService();
+    const env = svc.environment({
+      version: "3.0",
+      variables: { when: "string", id: "int", m: "map<int>" },
+      functions: {},
+      opaque: {},
+      removed: [],
+      reject: ["constant-condition"],
+      limits: { steps: 1_000_000, allocation: 1_000_000, depth: 200, chain: 256, variants: 256, merges: 32 },
+    });
+    try {
+      const r1 = await env.run("when", prepared);
+      assert.equal(r1.ok, true);
+      if (r1.ok) assert.equal(JSON.parse(r1.json), "2026-01-02T03:04:05.000Z");
+      const r2 = await env.run("id + (m.a ?? 0)", prepared);
+      assert.equal(r2.ok, true);
+      if (r2.ok) assert.equal(JSON.parse(r2.json), 49);
+    } finally {
+      env.release();
+      svc.dispose();
+    }
   });
 
   test("useRisorRun renders without throwing for bigint, Map, and cyclic vars", () => {
