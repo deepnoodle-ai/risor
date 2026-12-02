@@ -544,11 +544,17 @@ the mapping meets in that schema: nested, in `items`, in a branch, and through
    rest, and keeps its fill. A field that carries a fill is required: the
    host fills by the mapped record (item 4), so every value has the key.
 
-   **A Join in a program keeps no fill.** A Join of the types of two
-   expressions of a program (`05-types.md` 4.1) takes each field as its
-   type, Join(base, fill). A key that one record lacks is optional in the
-   result: the host filled it in no value of the record that lacks it. So
-   `(f ? p : q).x` is `maybe-absent` when `p` fills `x` and `q` is `{}`.
+   **A Join in a program keeps no fill, and flattening a tagged union keeps no
+   fill.** A Join of the types of two expressions of a program (`05-types.md`
+   4.1) takes each field as its type, Join(base, fill). A key that one record
+   lacks is optional in the result: the host filled it in no value of the
+   record that lacks it. So `(f ? p : q).x` is `maybe-absent` when `p` fills
+   `x` and `q` is `{}`. Likewise, flattening a tagged union (`flat(U)`, F5
+   2.3, 8.2 item 4) drops fills, so a field filled in only one inner variant
+   becomes optional in the flat record even when that union is joined into an
+   outer untagged `anyOf`. Once mapping of a schema finishes, fills are
+   stripped from the final type whether or not the `closed` option is set, so
+   a type read by a program carries only Join(base, fill) on each field.
 4. **The marked keys.** The mapped record marks a key as filled when its
    field carries a fill. The host fills those keys, and only those, as the
    table of 4 states; it fills an object it put in place as a default as

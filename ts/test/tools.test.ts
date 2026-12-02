@@ -130,6 +130,9 @@ describe("formatter comment and record-type edge cases (f12 2.8, 2.12, 2.13)", (
       "const g = (f: (a: {\n  /** id */\n  id: int,\n}) => int) => 1;\n0",
       "const g = (\n  f: (a: {\n    /** id */\n    id: int,\n  }) => int,\n) => 1;\n0\n",
     ],
+    ["match (if (true) { 1 } else { 2 }) as int { 1 => 1, _ => 2 }", "match (if (true) { 1 } else { 2 }) as int { 1 => 1, _ => 2 }\n"],
+    ["match (try { 1 } catch { 2 }) as int { 1 => 1, _ => 2 }", "match (try { 1 } catch { 2 }) as int { 1 => 1, _ => 2 }\n"],
+    ["match ({a: 1} as {a: int}) { _ => 0 }", "match ({a: 1} as {a: int}) { _ => 0 }\n"],
   ];
   for (const [src, want] of cases) {
     test(src.replace(/\n/g, "\\n"), () => {

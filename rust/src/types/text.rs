@@ -40,6 +40,18 @@ pub enum Type {
     Union(Vec<Type>),
 }
 
+impl Type {
+    /// Whether `self` is the literal keyword `null`, or a parenthesized union
+    /// of only `null` (`05-types.md` 3.3, 3.4).
+    pub(crate) fn is_null_only(&self) -> bool {
+        match self {
+            Type::Null => true,
+            Type::Union(alts) => !alts.is_empty() && alts.iter().all(Type::is_null_only),
+            _ => false,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Record {
     pub fields: Vec<Field>,

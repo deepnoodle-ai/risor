@@ -366,3 +366,48 @@ func TestWithoutTypeThroughReference(t *testing.T) {
 	assert.Equal(t, WithoutType(Lit("a"), Ref(n)).String(), "never")
 	assert.Equal(t, WithoutType(Join(Lit("a", "b"), Int), Ref(n)).String(), `int | "b"`)
 }
+
+func TestHostSigParamVarRestriction(t *testing.T) {
+	sc := &Scope{
+		Named: map[string]*Type{
+			"Nullish": Null,
+			"Str":     String,
+		},
+	}
+	okSigs := []string{
+		"(x: T) => T",
+		"(x: T | null) => T | null",
+		"(x: null | T) => T | null",
+		"(x: T[] | null) => T | null",
+		"(x: {a: T} | null) => T | null",
+		"(x: map<T | null>) => T | int",
+		"(x: (null | T)[]) => T | int",
+		"(...xs: (T | null)[]) => T",
+		"(x: {tag: \"a\", v: int} | {tag: \"b\", v: string}) => int",
+	}
+	for _, text := range okSigs {
+		s, err := typetext.ParseSig(text)
+		assert.NoError(t, err, text)
+		_, err = FromHostSigIn(nil, s, sc)
+		assert.NoError(t, err, text)
+	}
+	badSigs := []string{
+		"(x: {tag: \"a\", v: T} | {tag: \"b\", v: T}) => T",
+		"(x: {tag: \"a\", v: T} | {tag: \"b\", v: int}) => T | null",
+		"(x: T | never) => T",
+		"(x: T | Nullish) => T",
+		"(x: {a: T} | Str) => T",
+		"(x: T | U) => T",
+		"(x: T | int) => T",
+		"(x: (T | int)[]) => T",
+		"(x: {a: T | string}) => T",
+		"(x: map<T | bool>) => T",
+		"(...xs: (T | int)[]) => T",
+	}
+	for _, text := range badSigs {
+		s, err := typetext.ParseSig(text)
+		assert.NoError(t, err, text)
+		_, err = FromHostSigIn(nil, s, sc)
+		assert.Error(t, err, text)
+	}
+}

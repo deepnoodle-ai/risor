@@ -4811,8 +4811,10 @@ fn or_true(ts: Vec<Vec<Path>>) -> Vec<Path> {
                 acc = match (side.get(&(&f.root, f.keys.as_slice())), acc) {
                     (Some(&(1, g)), acc) => match (&g.kind, acc) {
                         (FactKind::Is(t, _), _) if i == 0 => Some(t.clone()),
-                        // F5 5.4: Unite, not Join.
-                        (FactKind::Is(t, _), Some(a)) => unite(&a, t),
+                        // F4 6.4 item 4, F5 5.4 (R435): Unite, not Join; drop
+                        // facts that differ in whether they came from a test
+                        // of a field.
+                        (FactKind::Is(t, g_field), Some(a)) if *g_field == field => unite(&a, t),
                         _ => None,
                     },
                     _ => None,
@@ -4896,12 +4898,9 @@ fn bind(p: &text::Type, a: &Ty, sol: &mut Solutions) {
     }
     match p {
         text::Type::Var(c) => gain(sol, *c, a),
-        text::Type::Union(alts) if alts.iter().any(|t| matches!(t, text::Type::Null)) => {
-            let rest: Vec<text::Type> = alts
-                .iter()
-                .filter(|t| !matches!(t, text::Type::Null))
-                .cloned()
-                .collect();
+        text::Type::Union(alts) if alts.iter().any(text::Type::is_null_only) => {
+            let rest: Vec<text::Type> =
+                alts.iter().filter(|t| !t.is_null_only()).cloned().collect();
             let p2 = match rest.len() {
                 0 => return,
                 1 => rest[0].clone(),

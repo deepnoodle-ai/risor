@@ -821,7 +821,7 @@ for tests of a field.
 | Prefixes | {p} for p = `x.a.b` also says that `x` and `x.a` are not null, and that the keys `a` and `b` are present: a read of either reads it as required (9.2), whether or not the record lists the key. |
 | Lifetime | A fact is about a binding. It does not reach an inner binding of the same name. Nothing ends a fact: no value changes. |
 | Several facts | They are applied in the order of their tests in the source. |
-| Two facts | Are the same when they are about the same path (10.3). The ∩ of 10.5 compares by this. |
+| Two facts | Are the same when they are about the same path (10.3). With F4 and F5, conforms and does-not-conform facts are the same only when they also agree on their kind, their type as written (R418), and whether they came from a test of a field (F5 5.2, 5.3; R435). The ∩ of 10.5 compares by this, dropping facts that differ only in whether they came from a field test. |
 
 ### 10.5 True and false facts
 
@@ -1518,7 +1518,7 @@ and a signature written as a `Sig`.
 | --- | --- |
 | No `Fn` | A host signature with an `Fn` parameter is `bad-signature`. |
 | No `unknown` | So `unknown` cannot appear in a host signature. |
-| `Var`s and bounds | Allowed, and solved by 13.5. |
+| `Var`s and bounds | Allowed, and solved by 13.5. In a parameter type, a `Var` may stand at the top level, inside lists, maps and records, and in `T \| null` (a `Type` union whose only other alternative is the literal keyword `null`). A `Var` inside any other union in a parameter type — including a tagged union, `T \| never`, or a union with a named alias — is `bad-signature` (19.5; `15-build-rulings.md` R434). Result types are not restricted by this rule. |
 | `!` | The function can fail on a value. A call records a `host` site. |
 
 ### 19.3 Opaque types and their methods
@@ -1575,6 +1575,7 @@ beyond the grammar.
 | Two or more record alternatives in one `Type` (3.4) | `bad-type` | `bad-signature` |
 | A `Name` that is not a declared opaque type (3.5) | `bad-type` | `bad-signature` |
 | A rest parameter whose type is not a list (3.6) | | `bad-signature` |
+| A `Var` in a parameter type inside a union other than `T \| null` (19.2) | | `bad-signature` |
 | A type deeper than 64 (2.5) | `bad-type` | `bad-signature` |
 | A type whose size (20.7) is over 100,000 | `bad-type` | `bad-signature` |
 

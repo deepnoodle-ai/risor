@@ -224,4 +224,55 @@ describe("recursive types: the review of PR #677", () => {
     assert.equal(err.diagnostics[0].code, "check-limit");
     assert.deepEqual(err.diagnostics[0].span, { start: { line: 1, column: 9 }, end: { line: 1, column: 18 } });
   });
+
+  test("match on a field whose hit passes the bound keeps the subject in later arms even when all fits (f17 12.5 item 10, R416)", () => {
+    const namedTypes: { name: string; type: string }[] = [];
+    for (const f of ["S", "T"]) {
+      for (let i = 1; i <= 12; i++) namedTypes.push({ name: `${f}${i}`, type: `{a: ${f}${(i % 12) + 1}, b: ${f}${(i % 12) + 1}}` });
+    }
+    namedTypes.push({ name: "Pa", type: "{p: Pa}" }, { name: "Qa", type: "{p: Qa}" });
+    const env = createEnv({
+      namedTypes,
+      varRecord: '{v: {tag: "a", sub: "s", x: S1, y: Pa, z: Pa} | {tag: "b", sub: "t", x: any} | {tag: "c", sub: "s" | "u", x: T1, y: Qa, z: Qa}}',
+    });
+    const r = env.check(parse('match v.sub { "s" => false, _ => v.tag == "a" }'));
+    assert.deepEqual(r.sites, []);
+    assert.equal(r.type.toString(), "bool");
+  });
+
+  test("polymorphic host signature parameter restriction (05 19.2, 19.5, R434)", () => {
+    const badSigs: [string, { name: string; type: string }[]][] = [
+      ["(x: {tag: \"a\", v: T} | {tag: \"b\", v: T}) => T", []],
+      ["(x: {tag: \"a\", v: T} | {tag: \"b\", v: int}) => T | null", []],
+      ["(x: T | never) => T", []],
+      ["(x: T | U) => T", []],
+      ["(x: T | null | int) => T", []],
+      ["(x: {a: T | string}) => T", []],
+      ["(x: map<T | never>) => T", []],
+      ["(x: T | Nullish) => T", [{ name: "Nullish", type: "null" }]],
+      ["(x: T | (null | Nullish)) => T", [{ name: "Nullish", type: "null" }]],
+      ["(x: {a: T} | Str) => T", [{ name: "Str", type: "string" }]],
+    ];
+    for (const [type, namedTypes] of badSigs) {
+      assert.equal(
+        declareCode(() => createEnv({ namedTypes, functions: { f: { type, call: () => null } } })),
+        "bad-signature",
+        type,
+      );
+    }
+    const goodSigs = [
+      "(x: T | null) => T | int",
+      "(x: (null | T)[]) => T | null",
+      "(x: T[] | null) => T | null",
+      "(x: {a: T} | null) => T | null",
+      "(x: (T | null) | null) => T | null",
+      "(x: T | (null | null)) => T",
+    ];
+    for (const type of goodSigs) {
+      assert.doesNotThrow(() => createEnv({ functions: { f: { type, call: () => null } } }), type);
+    }
+    const env = createEnv({ functions: { f: { type: "(x: T | (null | null)) => T", call: () => null } } });
+    assert.equal(env.check(parse("f(1)")).type.toString(), "int");
+    assert.equal(env.check(parse("f(null)")).type.toString(), "never");
+  });
 });

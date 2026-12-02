@@ -712,17 +712,22 @@ These rows join the table of `05-types.md` 10.5. p is a path (`05-types.md`
    `const` to test it.
 2. An `x is T` with a diagnostic of 6.1 gives no fact.
 3. **Two facts are the same** when they are of one kind and about one path,
-   and, for the two kinds of this section, about one type by structure. This
-   is what ∩ compares in `05-types.md` 10.5.
+   and, for the two kinds of this section, about one type as written (R418) and
+   agreeing on whether they came from a test of a field (F5 5.2, 5.3; R435).
+   This is what ∩ compares in `05-types.md` 10.5: two facts that differ only in
+   whether they came from a field test are not the same, and ∩ drops the fact.
 4. **`||` joins two facts of `is`.** In T(d || e), when T(d) holds exactly
    one conforms fact about a path p, {p: A}, and T(e) exactly one about the
-   same path, {p: B}, the two give one fact {p: Join(A, B)} (`05-types.md`
-   4.1), which stands where {p: A} stood. It replaces, for these two, the ∩ of
-   `05-types.md` 10.5; every other fact of the two sides is kept only if both
-   have it, as before. `||` reads from the left, so a third operand joins the
-   same way. When a side has no conforms fact about p, or more than one, there
-   is no conforms fact about p. F(d || e) is F(d) ∪ F(e), as before: the
-   failing side applies without for each type in turn.
+   same path, {p: B}, and both agree on whether they came from a test of a
+   field (R435), the two give one fact {p: Join(A, B)} (`05-types.md`
+   4.1) with that same origin, which stands where {p: A} stood. When one came
+   from a field test and the other did not, there is no conforms fact about p.
+   It replaces, for these two, the ∩ of `05-types.md` 10.5; every other fact
+   of the two sides is kept only if both have it, as before. `||` reads from
+   the left, so a third operand joins the same way. When a side has no conforms
+   fact about p, or more than one, there is no conforms fact about p. F(d || e)
+   is F(d) ∪ F(e), as before: the failing side applies without for each type in
+   turn.
 5. Facts on one path are applied in the order of their tests in the source,
    as before. A fact never reaches a binding that shadows its path's name.
 6. The {p} beside a fact of `is` carries the prefix rule of `05-types.md`

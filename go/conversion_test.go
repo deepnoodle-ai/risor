@@ -147,6 +147,78 @@ func TestNamedTypesInChild(t *testing.T) {
 	assert.Equal(t, e.Diagnostics[0].Code, "name-clash")
 }
 
+func TestOpaqueMethodInheritanceInChild(t *testing.T) {
+	parent, err := risor.NewEnv(
+		risor.NamedType("Order", "{id: int}"),
+		risor.OpaqueType{
+			Name: "Session",
+			Methods: map[string]risor.Function{
+				"order": {
+					Type: "() => Order",
+					Impl: func(*risor.Call, []any) (any, error) {
+						return map[string]any{"id": 7}, nil
+					},
+				},
+			},
+		},
+		risor.Var("s", "Session"),
+	)
+	assert.NoError(t, err)
+
+	child, err := parent.With(
+		risor.NamedType("Order", "{id: string}"),
+		risor.Method("Session", "ping", risor.Function{
+			Type: "() => Order",
+			Impl: func(*risor.Call, []any) (any, error) {
+				return map[string]any{"id": "ok"}, nil
+			},
+		}),
+	)
+	assert.NoError(t, err)
+
+	// Inherited method Session.order keeps parent's Order ({id: int}), so
+	// calling .trim() on s.order().id must fail with no-method.
+	ds := checkErr(t, child, "s.order().id.trim()")
+	assert.Equal(t, len(ds), 1)
+	assert.Equal(t, ds[0].Code, "no-method")
+
+	// Inherited method still returns int, while child-added method uses child's Order.
+	x1, err := risor.Parse("s.order().id + 1")
+	assert.NoError(t, err)
+	r1, err := child.Check(x1)
+	assert.NoError(t, err)
+	assert.Equal(t, r1.Type.String(), "int")
+
+	x2, err := risor.Parse("s.ping().id.trim()")
+	assert.NoError(t, err)
+	r2, err := child.Check(x2)
+	assert.NoError(t, err)
+	assert.Equal(t, r2.Type.String(), "string")
+
+	// Describe() reflects the parent-scoped signature for inherited methods
+	// and the child-scoped signature for added methods.
+	desc, err := child.Describe()
+	assert.NoError(t, err)
+	assert.Contains(t, string(desc), `"Session":{"order":"() => {id: int}","ping":"() => {id: string}"}`)
+
+	// Overriding an inherited method re-parses it in the child's scope.
+	over, err := parent.With(
+		risor.NamedType("Order", "{id: string}"),
+		risor.Method("Session", "order", risor.Function{
+			Type: "() => Order",
+			Impl: func(*risor.Call, []any) (any, error) {
+				return map[string]any{"id": "x"}, nil
+			},
+		}),
+	)
+	assert.NoError(t, err)
+	x3, err := risor.Parse("s.order().id.trim()")
+	assert.NoError(t, err)
+	r3, err := over.Check(x3)
+	assert.NoError(t, err)
+	assert.Equal(t, r3.Type.String(), "string")
+}
+
 func TestConversionWithoutCheck(t *testing.T) {
 	// A compile with the static rules alone resolves program types and runs
 	// the walk; an undefined name is still a static diagnostic.

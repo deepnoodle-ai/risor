@@ -341,6 +341,17 @@ func FromSig(recv *typetext.Alt, s *typetext.Sig, opaque map[string]bool) (out *
 // FromSigIn converts a parsed signature in a scope. The receiver may name an
 // opaque type only (F4 3.3).
 func FromSigIn(recv *typetext.Alt, s *typetext.Sig, sc *Scope) (out *Sig, err error) {
+	return fromSigIn(recv, s, sc, false)
+}
+
+// FromHostSigIn converts a parsed host function or opaque method signature in
+// a scope, enforcing the parameter type-variable union restriction of
+// 05-types.md 19.2 & 19.5 (R434).
+func FromHostSigIn(recv *typetext.Alt, s *typetext.Sig, sc *Scope) (out *Sig, err error) {
+	return fromSigIn(recv, s, sc, true)
+}
+
+func fromSigIn(recv *typetext.Alt, s *typetext.Sig, sc *Scope, host bool) (out *Sig, err error) {
 	defer catch(&err)
 	c := &conv{opaque: sc.Opaque, named: sc.Named, allowVars: true}
 	out = &Sig{Result: c.typ(s.Result), Fails: s.Fails, Bounds: map[string]string{}}
@@ -365,6 +376,11 @@ func FromSigIn(recv *typetext.Alt, s *typetext.Sig, sc *Scope) (out *Sig, err er
 			}
 			q.Fn = fn
 		} else {
+			if host {
+				if _, err := checkParamVars(p.Type); err != nil {
+					c.fail("%v", err)
+				}
+			}
 			t := check(c.typ(p.Type))
 			if p.Rest {
 				if t.list == nil || !Equal(t, List(t.list)) {
@@ -377,6 +393,81 @@ func FromSigIn(recv *typetext.Alt, s *typetext.Sig, sc *Scope) (out *Sig, err er
 		out.Params = append(out.Params, q)
 	}
 	return out, nil
+}
+
+// checkParamVars enforces 05-types.md 19.2 & 19.5 (R434): in a parameter type
+// of a host function or opaque method signature, a Type union that contains a
+// Var at any depth may have no alternative beside it other than the literal
+// keyword null.
+func checkParamVars(t *typetext.Type) (bool, error) {
+	hasVar := false
+	nonNull := 0
+	for _, a := range t.Alts {
+		hv, err := checkParamVarsAlt(a)
+		if err != nil {
+			return false, err
+		}
+		if hv {
+			hasVar = true
+		}
+		if !isNullKeyword(a) {
+			nonNull++
+		}
+	}
+	if len(t.Alts) > 1 && hasVar && nonNull > 1 {
+		return false, &TextError{Msg: "a type variable in a parameter type may stand in a union only with null"}
+	}
+	return hasVar, nil
+}
+
+func checkParamVarsAlt(a *typetext.Alt) (bool, error) {
+	p := a.Prim
+	switch p.Kind {
+	case typetext.PrimVar:
+		return true, nil
+	case typetext.PrimMap, typetext.PrimParen:
+		return checkParamVars(p.Elem)
+	case typetext.PrimRecord:
+		hasVar := false
+		for _, f := range p.Record.Fields {
+			hv, err := checkParamVars(f.Type)
+			if err != nil {
+				return false, err
+			}
+			if hv {
+				hasVar = true
+			}
+		}
+		if p.Record.Rest != nil {
+			hv, err := checkParamVars(p.Record.Rest)
+			if err != nil {
+				return false, err
+			}
+			if hv {
+				hasVar = true
+			}
+		}
+		return hasVar, nil
+	}
+	return false, nil
+}
+
+func isNullKeyword(a *typetext.Alt) bool {
+	if a.Lists > 0 {
+		return false
+	}
+	if a.Prim.Kind == typetext.PrimWord && a.Prim.Text == "null" {
+		return true
+	}
+	if a.Prim.Kind == typetext.PrimParen && len(a.Prim.Elem.Alts) > 0 {
+		for _, sub := range a.Prim.Elem.Alts {
+			if !isNullKeyword(sub) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
 }
 
 // TextUses lists the names in type text, in text order, each with whether

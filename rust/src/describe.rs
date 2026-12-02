@@ -154,12 +154,14 @@ impl Env {
             };
             types.push((n.clone(), Json::Str(print(&shown))));
         }
+        let sigs = crate::env::sig_tys(&d.functions, &d.methods, &d.names);
         let reached = crate::check::ty::reach(
             d.names
                 .named
                 .iter()
                 .map(|(_, t)| t)
-                .chain(d.var_types.iter()),
+                .chain(d.var_types.iter())
+                .chain(sigs.iter()),
         );
         let mut shown: std::collections::HashSet<String> =
             types.iter().map(|(n, _)| n.clone()).collect();

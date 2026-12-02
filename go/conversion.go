@@ -193,10 +193,12 @@ func (e *Env) namedEnv() {
 			}
 		}
 		if ok && !b.Comp(c) {
-			// A definition over the size limit once the references at its
-			// top were replaced (12.2 item 4, 12.6).
+			// A definition over the variants or size limit once the references
+			// at its top were replaced (12.2 item 4, 12.6, F5 2.6 item 4).
 			for _, i := range c {
-				if b.Over[i] && errs[i] == "" {
+				if b.OverVariants[i] && errs[i] == "" {
+					errs[i] = fmt.Sprintf("a union in the type has more than %d variants", types.MaxVariants)
+				} else if b.Over[i] && errs[i] == "" {
 					errs[i] = fmt.Sprintf("the type is larger than %d", types.MaxSize)
 				}
 			}

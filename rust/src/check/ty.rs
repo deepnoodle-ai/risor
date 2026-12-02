@@ -217,6 +217,7 @@ pub struct Cache {
     size: std::sync::OnceLock<u64>,
     depth: std::sync::OnceLock<usize>,
     plain: std::sync::OnceLock<bool>,
+    has_fills: std::sync::OnceLock<bool>,
     hash: std::sync::OnceLock<u64>,
     scalar: std::sync::OnceLock<bool>,
     simple: std::sync::OnceLock<bool>,
@@ -274,6 +275,13 @@ impl Rec {
             self.fields.plain()
                 && self.rest.plain()
                 && self.fills.values().all(|(b, f)| b.plain() && f.plain())
+        })
+    }
+
+    /// Whether any schema fill (F1 4.4) stands anywhere in the record.
+    pub fn has_fills(&self) -> bool {
+        *self.cache.has_fills.get_or_init(|| {
+            !self.fills.is_empty() || self.fields.has_fills() || self.rest.has_fills()
         })
     }
 }
@@ -471,9 +479,99 @@ enum UnionOf {
     NoTag(Vec<Arc<Rec>>),
 }
 
+/// Strips schema fills (F1 4.4) from records at every depth while preserving
+/// `closable` (F1 4.1). Used when flattening a tagged union (`flat(U)`, F5 8.2
+/// item 4; R433) so a field filled in only one variant becomes optional in the
+/// flat record even when that union is flattened into an outer untagged `anyOf`.
+#[derive(Default)]
+struct FillStripper {
+    lists: std::collections::HashMap<usize, Arc<Ty>>,
+    recs: std::collections::HashMap<usize, Arc<Rec>>,
+}
+
+impl FillStripper {
+    fn rec(&mut self, r: &Rec) -> Rec {
+        if !r.has_fills() {
+            return r.clone();
+        }
+        let fields: Fields = r
+            .fields
+            .iter()
+            .map(|(k, f)| {
+                (
+                    k.clone(),
+                    Field {
+                        ty: self.ty(&f.ty),
+                        optional: f.optional,
+                        doc: f.doc.clone(),
+                    },
+                )
+            })
+            .collect();
+        Rec {
+            fields,
+            rest: self.ty(&r.rest),
+            closable: r.closable,
+            cache: Cache::default(),
+            fills: Default::default(),
+        }
+    }
+
+    fn ty(&mut self, t: &Ty) -> Ty {
+        if !t.has_fills() {
+            return t.clone();
+        }
+        let mut out = t.clone();
+        if let Some(e) = &t.list {
+            let key = Arc::as_ptr(e) as usize;
+            let c = match self.lists.get(&key) {
+                Some(c) => c.clone(),
+                None => {
+                    let c = Arc::new(self.ty(e));
+                    self.lists.insert(key, c.clone());
+                    c
+                }
+            };
+            out.list = Some(c);
+        }
+        if let Some(vs) = &t.variants {
+            let stripped: Vec<Arc<Rec>> = vs.iter().map(|v| Arc::new(self.rec(v))).collect();
+            let u = Ty::of_variants(stripped.clone())
+                .unwrap_or_else(|| Ty::never().with_variants(stripped));
+            out.map = u.map;
+            out.variants = u.variants;
+        } else if let Some(r) = &t.map {
+            let key = Arc::as_ptr(r) as usize;
+            let c = match self.recs.get(&key) {
+                Some(c) => c.clone(),
+                None => {
+                    let c = Arc::new(self.rec(r));
+                    self.recs.insert(key, c.clone());
+                    c
+                }
+            };
+            out.map = Some(c);
+        }
+        out
+    }
+}
+
 /// The Join of two records or more, folded from the left, each Join a
-/// computation.
+/// computation. Flattening a tagged union drops schema fills (F1 4.4 item 3,
+/// F5 8.2 item 4; R433).
 fn flat_of(recs: &[Arc<Rec>]) -> Rec {
+    if recs.iter().any(|r| r.has_fills()) {
+        let mut strip = FillStripper::default();
+        let stripped: Vec<Rec> = recs.iter().map(|r| strip.rec(r)).collect();
+        let mut flat = join_rec(&stripped[0], &stripped[1]);
+        for v in &stripped[2..] {
+            if tick() {
+                break;
+            }
+            flat = join_rec(&flat, v);
+        }
+        return flat;
+    }
     let mut flat = join_rec(&recs[0], &recs[1]);
     for v in &recs[2..] {
         if tick() {
@@ -683,6 +781,19 @@ impl Ty {
                 .variants
                 .as_ref()
                 .is_none_or(|vs| vs.iter().all(|v| v.plain()))
+    }
+
+    /// Whether any schema fill (F1 4.4) stands anywhere in the type.
+    pub fn has_fills(&self) -> bool {
+        if self.any {
+            return false;
+        }
+        self.list.as_deref().is_some_and(Ty::has_fills)
+            || self.map.as_deref().is_some_and(Rec::has_fills)
+            || self
+                .variants
+                .as_deref()
+                .is_some_and(|vs| vs.iter().any(|v| v.has_fills()))
     }
 
     pub fn is_never(&self) -> bool {

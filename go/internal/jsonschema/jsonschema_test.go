@@ -255,3 +255,29 @@ func TestPartMetAgain(t *testing.T) {
 	_, err = mapJSON(t, `{"$ref": "#/$defs/node/allOf/0", "$defs": {"node": {"allOf": [{"$ref": "#/$defs/node"}]}}}`, Options{})
 	assert.NotNil(t, err)
 }
+
+func TestFlatUnionDropsNestedFills(t *testing.T) {
+	// F1 4.4 item 3, F5 8.2 item 4 (R433): flattening a tagged union drops
+	// fills at every depth, including inside nested records, so a field filled
+	// in only one inner variant becomes optional when joined into an outer
+	// untagged anyOf.
+	text := `{
+		"anyOf": [
+			{"type": "object", "properties": {"k": {"type": "string"}, "sub": {"type": "object", "properties": {"z": {"type": "integer"}}, "required": ["z"], "additionalProperties": false}}, "required": ["k", "sub"], "additionalProperties": false},
+			{"oneOf": [
+				{"type": "object", "properties": {"k": {"const": "a"}, "sub": {"type": "object", "properties": {"y": {"type": "integer", "default": 5}}, "additionalProperties": false}}, "required": ["k", "sub"], "additionalProperties": false},
+				{"type": "object", "properties": {"k": {"const": "b"}, "sub": {"type": "object", "properties": {"z": {"type": "integer"}}, "required": ["z"], "additionalProperties": false}}, "required": ["k", "sub"], "additionalProperties": false}
+			]}
+		]
+	}`
+	ty, err := mapJSON(t, text, Options{DefaultsApplied: true})
+	assert.Nil(t, err)
+	assert.Equal(t, ty.String(), "{k: string, sub: {y?: int, z?: int}}")
+	// Even without Closed, fills are stripped from the mapped type.
+	simple, err := mapJSON(t, `{"type": "object", "properties": {"x": {"type": "integer", "default": 1}}, "additionalProperties": false}`, Options{DefaultsApplied: true})
+	assert.Nil(t, err)
+	f, ok := simple.Record().Field("x")
+	assert.True(t, ok)
+	assert.True(t, f.Fill == nil)
+	assert.True(t, f.Base == nil)
+}

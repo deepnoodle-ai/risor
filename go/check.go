@@ -196,7 +196,7 @@ func (e *Env) typeEnv() {
 				continue
 			}
 		}
-		s, err := types.FromSigIn(nil, e.funcs[n].sig, sc)
+		s, err := types.FromHostSigIn(nil, e.funcs[n].sig, sc)
 		if err != nil {
 			e.errf(diag.CodeBadSignature, fmt.Sprintf("function %s: %v", n, err))
 			continue
@@ -204,7 +204,13 @@ func (e *Env) typeEnv() {
 		e.hostSigs[n] = s
 	}
 	e.methodSigs = map[string]map[string]*types.Sig{}
-	for tn, o := range e.opaque {
+	opNames := make([]string, 0, len(e.opaque))
+	for tn := range e.opaque {
+		opNames = append(opNames, tn)
+	}
+	sort.Strings(opNames)
+	for _, tn := range opNames {
+		o := e.opaque[tn]
 		if p != nil && p.opaque[tn] == o {
 			if ms, ok := p.methodSigs[tn]; ok {
 				e.methodSigs[tn] = ms
@@ -212,8 +218,26 @@ func (e *Env) typeEnv() {
 			}
 		}
 		ms := map[string]*types.Sig{}
-		for m, f := range o.methods {
-			s, err := types.FromSigIn(&typetext.Alt{Prim: &typetext.Prim{Kind: typetext.PrimName, Text: tn}}, f.sig, sc)
+		var po *opaqueDecl
+		var pms map[string]*types.Sig
+		if p != nil {
+			po = p.opaque[tn]
+			pms = p.methodSigs[tn]
+		}
+		mnames := make([]string, 0, len(o.methods))
+		for m := range o.methods {
+			mnames = append(mnames, m)
+		}
+		sort.Strings(mnames)
+		for _, m := range mnames {
+			f := o.methods[m]
+			if po != nil && po.methods[m] == f {
+				if s, ok := pms[m]; ok {
+					ms[m] = s
+					continue
+				}
+			}
+			s, err := types.FromHostSigIn(&typetext.Alt{Prim: &typetext.Prim{Kind: typetext.PrimName, Text: tn}}, f.sig, sc)
 			if err != nil {
 				e.errf(diag.CodeBadSignature, fmt.Sprintf("method %s.%s: %v", tn, m, err))
 				continue

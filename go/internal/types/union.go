@@ -365,24 +365,12 @@ func findVariant(u *Union, s string) int {
 	return -1
 }
 
-// flatOf is flat(U) (2.3): the Join of the variants as records, folded from
-// the left, each Join of the fold a computation of its own (F17 12.5).
-func flatOf(m *Meter, vs []*Record) *Record { return flatOfTag(m, vs, "", nil) }
-
-// flatOfUnion is the flat of a union's variants. The Join of their tags is
-// the union's tag type, which flatPlain then does not make again.
-// It keeps the stats of a flat made key by key in u, which is new and not
-// yet shared.
-func flatOfUnion(m *Meter, u *Union) *Record {
-	if r, st, ok := flatPlainStats(m, u.Variants, u.Tag, u.tagType); ok {
-		u.stats = st
-		return r
-	}
-	return flatOfTag(m, u.Variants, u.Tag, u.tagType)
-}
-
-func flatOfTag(m *Meter, vs []*Record, tag string, tagType *Type) *Record {
-	if r, ok := flatPlainTag(m, vs, tag, tagType); ok {
+// flatOf is the Join of records folded from the left, each Join of the fold
+// a computation of its own (F17 12.5). Unlike flatOfUnion, it is a plain
+// record Join for records that form no union, so it keeps schema fills
+// (F1 4.4 item 3).
+func flatOf(m *Meter, vs []*Record) *Record {
+	if r, ok := flatPlain(m, vs); ok {
 		return r
 	}
 	r := vs[0]
@@ -390,6 +378,158 @@ func flatOfTag(m *Meter, vs []*Record, tag string, tagType *Type) *Record {
 		r = joinRec(m, r, v)
 	}
 	return r
+}
+
+// flatOfUnion is flat(U) (2.3): the flat of a tagged union's variants. The
+// Join of their tags is the union's tag type, which flatPlain then does not
+// make again. It keeps the stats of a flat made key by key in u, which is new
+// and not yet shared.
+func flatOfUnion(m *Meter, u *Union) *Record {
+	if r, st, ok := flatPlainStats(m, u.Variants, u.Tag, u.tagType); ok {
+		u.stats = st
+		return r
+	}
+	return flatOfFold(m, u.Variants)
+}
+
+// flatOfFold is the fold of flatOfUnion when flatPlainStats does not apply.
+// Flattening a tagged union drops schema fills (F1 4.4 item 3, F5 8.2 item 4,
+// R433), keeping Closable marks so an outer Join still knows whether the
+// union was closable (F5 8.2 item 3).
+func flatOfFold(m *Meter, vs []*Record) *Record {
+	s := fillStripper{m: m}
+	r := s.rec(vs[0])
+	for _, v := range vs[1:] {
+		r = joinRec(m, r, s.rec(v))
+	}
+	return r
+}
+
+// hasDeepFills reports whether t holds a schema fill at any depth.
+// seen caches types already shown fill-free in the current scan.
+func hasDeepFills(m *Meter, t *Type, seen *map[*Type]bool) bool {
+	if t == nil || t.any || (t.list == nil && t.rec == nil) {
+		return false
+	}
+	if *seen != nil && (*seen)[t] {
+		return false
+	}
+	if t.list != nil && hasDeepFills(m, t.list, seen) {
+		return true
+	}
+	for _, r := range ownVariants(t) {
+		m.Tick()
+		for _, f := range r.Fields {
+			m.Tick()
+			if f.Fill != nil || hasDeepFills(m, f.Type, seen) {
+				return true
+			}
+		}
+		if hasDeepFills(m, r.Rest, seen) {
+			return true
+		}
+	}
+	if *seen == nil {
+		*seen = map[*Type]bool{}
+	}
+	(*seen)[t] = true
+	return false
+}
+
+// fillStripper drops schema fills (Base and Fill) at every depth while
+// keeping Closable marks. Types with no fills are returned unchanged.
+type fillStripper struct {
+	m     *Meter
+	memoT map[*Type]*Type
+	memoR map[*Record]*Record
+}
+
+func (s *fillStripper) rec(r *Record) *Record {
+	if r == nil {
+		return nil
+	}
+	if s.memoR != nil {
+		if out, ok := s.memoR[r]; ok {
+			return out
+		}
+	}
+	changed := false
+	for _, f := range r.Fields {
+		s.m.Tick()
+		if f.Fill != nil || f.Base != nil || s.typ(f.Type) != f.Type {
+			changed = true
+			break
+		}
+	}
+	if !changed && s.typ(r.Rest) != r.Rest {
+		changed = true
+	}
+	out := r
+	if changed {
+		fs := make([]Field, len(r.Fields))
+		for i, f := range r.Fields {
+			s.m.Tick()
+			fs[i] = Field{Key: f.Key, Type: s.typ(f.Type), Optional: f.Optional, Doc: f.Doc}
+		}
+		out = &Record{Fields: fs, Rest: s.typ(r.Rest), Closable: r.Closable, keyx: r.keyx}
+	}
+	if s.memoR == nil {
+		s.memoR = map[*Record]*Record{}
+	}
+	s.memoR[r] = out
+	return out
+}
+
+func (s *fillStripper) typ(t *Type) *Type {
+	if t == nil || t.any || (t.list == nil && t.rec == nil) {
+		return t
+	}
+	if s.memoT != nil {
+		if out, ok := s.memoT[t]; ok {
+			return out
+		}
+	}
+	out := t
+	list := s.typ(t.list)
+	changed := list != t.list
+	var rec *Record
+	var uni *Union
+	switch {
+	case t.uni != nil:
+		var vs []*Record
+		for i, v := range t.uni.Variants {
+			nv := s.rec(v)
+			if nv != v && vs == nil {
+				vs = make([]*Record, len(t.uni.Variants))
+				copy(vs, t.uni.Variants[:i])
+			}
+			if vs != nil {
+				vs[i] = nv
+			}
+		}
+		if vs != nil {
+			changed = true
+			u := s.m.MapOfVariants(vs)
+			rec, uni = u.rec, u.uni
+		} else {
+			rec, uni = t.rec, t.uni
+		}
+	case t.rec != nil:
+		rec = s.rec(t.rec)
+		if rec != t.rec {
+			changed = true
+		}
+	}
+	if changed {
+		c := t.clone()
+		c.list, c.rec, c.uni = list, rec, uni
+		out = c
+	}
+	if s.memoT == nil {
+		s.memoT = map[*Type]*Type{}
+	}
+	s.memoT[t] = out
+	return out
 }
 
 // flatPlain is the fold of flatOf, key by key, for exact records with no
@@ -419,6 +559,7 @@ func flatPlainStats(m *Meter, vs []*Record, tag string, tagType *Type) (*Record,
 	if len(vs) < 2 {
 		return nil, nil, false
 	}
+	var seenFills map[*Type]bool
 	for _, v := range vs {
 		m.Tick()
 		if !v.Rest.IsNever() || v.Closable {
@@ -426,7 +567,7 @@ func flatPlainStats(m *Meter, vs []*Record, tag string, tagType *Type) (*Record,
 		}
 		for _, f := range v.Fields {
 			m.Tick()
-			if f.Fill != nil || hasDeepRefs(m, f.Type) {
+			if f.Fill != nil || hasDeepRefs(m, f.Type) || hasDeepFills(m, f.Type, &seenFills) {
 				return nil, nil, false
 			}
 		}

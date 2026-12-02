@@ -1169,7 +1169,15 @@ impl EnvBuilder {
                 refs: [r.clone()].into(),
                 ..Ty::default()
             };
-            let found = reach(names.named.iter().map(|(_, t)| t).chain(var_types.iter()));
+            let sigs = sig_tys(&functions, &methods, &names);
+            let found = reach(
+                names
+                    .named
+                    .iter()
+                    .map(|(_, t)| t)
+                    .chain(var_types.iter())
+                    .chain(sigs.iter()),
+            );
             let named: HashMap<&str, &Ty> =
                 names.named.iter().map(|(n, t)| (n.as_str(), t)).collect();
             let mut by_name: HashMap<&str, Vec<&Ref>> = HashMap::new();
@@ -1562,21 +1570,100 @@ fn named_list(items: &[(String, Item)], outside: &Names) -> Vec<Result<Ty, Strin
         .collect()
 }
 
+/// The resolved types of every parameter and result of the host functions and
+/// methods, each resolved against the type names of the environment that
+/// declared it.
+pub(crate) fn sig_tys(functions: &[HostFn], methods: &[HostMethod], own: &Names) -> Vec<Ty> {
+    use crate::check::ty::sig_type;
+    use crate::types::text::ParamType;
+    let mut out = Vec::new();
+    let mut push = |sig: &Sig, names: &Names| {
+        for p in &sig.params {
+            match &p.ty {
+                ParamType::Type(t) => out.push(sig_type(t, names)),
+                ParamType::Fn(f) => {
+                    for (_, t) in &f.params {
+                        out.push(sig_type(t, names));
+                    }
+                    if let Some(r) = &f.result {
+                        out.push(sig_type(r, names));
+                    }
+                }
+            }
+        }
+        out.push(sig_type(&sig.result, names));
+    };
+    for f in functions {
+        push(&f.sig, f.names(own));
+    }
+    for m in methods {
+        push(&m.sig, m.names(own));
+    }
+    out
+}
+
+/// Whether `t` contains a type variable at any depth (`05-types.md` 19.2).
+fn has_var(t: &Type) -> bool {
+    match t {
+        Type::Var(_) => true,
+        Type::List(e) | Type::MapOf(e) => has_var(e),
+        Type::Record(r) => {
+            r.fields.iter().any(|f| has_var(&f.ty))
+                || matches!(&r.rest, Rest::Typed(t) if has_var(t))
+        }
+        Type::Union(alts) => alts.iter().any(has_var),
+        _ => false,
+    }
+}
+
+/// `05-types.md` 19.2, 19.5 (R434): in a parameter type of a host signature, a
+/// `Type` union that contains a `Var` at any depth may have no alternative
+/// beside it other than the literal keyword `null`.
+fn var_in_bad_union(t: &Type) -> bool {
+    match t {
+        Type::List(e) | Type::MapOf(e) => var_in_bad_union(e),
+        Type::Record(r) => {
+            r.fields.iter().any(|f| var_in_bad_union(&f.ty))
+                || matches!(&r.rest, Rest::Typed(t) if var_in_bad_union(t))
+        }
+        Type::Union(alts) if has_var(t) => {
+            let mut non_null = alts.iter().filter(|a| !a.is_null_only());
+            let first = non_null.next();
+            if non_null.next().is_some() {
+                return true;
+            }
+            first.is_some_and(var_in_bad_union)
+        }
+        _ => false,
+    }
+}
+
 fn sig_types(sig: &Sig, opaque: &Names, bad: &mut impl FnMut(&'static str, String)) -> bool {
     use crate::types::text::ParamType;
     let none = crate::check::ty::Solutions::new();
     let mut ok = true;
-    let check = |t: &Type, ok: &mut bool, bad: &mut dyn FnMut(&'static str, String)| {
+    let check = |t: &Type, ok: &mut bool, bad: &mut dyn FnMut(&'static str, String)| -> bool {
         // `03-host.md` 3.3.4: every error in a signature is `bad-signature`.
         if let Err(e) = from_text(t, opaque, Some(&none)) {
             bad(code::BAD_SIGNATURE, e);
             *ok = false;
+            return false;
         }
+        true
     };
     for p in &sig.params {
         match &p.ty {
             ParamType::Type(t) => {
-                check(t, &mut ok, bad);
+                if check(t, &mut ok, bad) && var_in_bad_union(t) {
+                    bad(
+                        code::BAD_SIGNATURE,
+                        format!(
+                            "the parameter {} places a type variable in a union other than T | null",
+                            p.name
+                        ),
+                    );
+                    ok = false;
+                }
                 if p.rest && !matches!(t, Type::List(_)) {
                     bad(
                         code::BAD_SIGNATURE,
@@ -1612,4 +1699,53 @@ pub fn check_expected(text: &str) -> Result<(), Diagnostic> {
             format!("expected result: {e}"),
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn var_union_with_parenthesized_nulls() {
+        for sig in [
+            "(x: T | null) => T",
+            "(x: T | (null | null)) => T",
+            "(x: (T | null) | (null | (null | null))) => T",
+            "(x: {a: T | (null | null)} | (null | null)) => T",
+        ] {
+            let env = Env::builder()
+                .function("f", sig, |_, _| Ok(Data::Null))
+                .build();
+            assert!(
+                env.is_ok(),
+                "expected {sig} to be accepted, got {:?}",
+                env.err()
+            );
+        }
+
+        // Calling a function with `T | (null | null)` must also bind `T` cleanly.
+        let env = Env::builder()
+            .var("x", "int | null")
+            .function("f", "(x: T | (null | null)) => T", |_, _| Ok(Data::Null))
+            .build()
+            .unwrap();
+        let x = crate::parse("f(x)").unwrap();
+        let p = env.compile(&x, crate::CompileOptions::default()).unwrap();
+        assert_eq!(p.check_result().unwrap().ty.to_string(), "int");
+
+        for sig in [
+            "(x: T | (null | never)) => T",
+            "(x: T | (null | int)) => T",
+            "(x: (T | int) | (null | null)) => T",
+            "(x: T | (null | Nullish)) => T",
+        ] {
+            let err = Env::builder()
+                .named_type("Nullish", "null")
+                .function("f", sig, |_, _| Ok(Data::Null))
+                .build()
+                .err()
+                .unwrap_or_else(|| panic!("expected {sig} to be rejected"));
+            assert_eq!(err.first().code, code::BAD_SIGNATURE, "{sig}");
+        }
+    }
 }

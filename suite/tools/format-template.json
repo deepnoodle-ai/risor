@@ -70,6 +70,13 @@
   }
  },
  {
+  "name": "a block comment after a newline in a part stays",
+  "formatTemplate": "${{ 1\n/* keep me */\n}}",
+  "expect": {
+   "formatted": "${{ 1\n/* keep me */\n}}"
+  }
+ },
+ {
   "name": "a part with a line comment stays as written",
   "formatTemplate": "${{ a // c\n}}",
   "expect": {
