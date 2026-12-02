@@ -268,9 +268,20 @@ type lineWriter struct {
 	b       *strings.Builder
 	w, room int64
 	depth   int // the nesting of the value being written
+	// maxDepth is the most nesting allowed; 0 uses maxFormDepth.
+	maxDepth int
+	// depthExceeded reports that the weighing stopped at limitDepth.
+	depthExceeded bool
 	// peak is the deepest nesting reached, for memo.
 	peak int
 	memo map[shared]weighed
+}
+
+func (lw *lineWriter) limitDepth() int {
+	if lw.maxDepth > 0 {
+		return lw.maxDepth
+	}
+	return maxFormDepth
 }
 
 // shared is the identity of a list or map of the language's own: its
@@ -355,7 +366,8 @@ func (lw *lineWriter) value(v any) bool {
 	v, _ = value.ReadRaw(v)
 	switch value.KindOf(v) {
 	case value.List, value.Map:
-		if lw.depth >= maxFormDepth {
+		if lw.depth >= lw.limitDepth() {
+			lw.depthExceeded = true
 			return false
 		}
 		if lw.memo != nil {
@@ -429,7 +441,11 @@ func (lw *lineWriter) parts(v any) bool {
 // fit ends the weighing at once, as writing it would.
 func (lw *lineWriter) weighShared(key shared, v any) bool {
 	if s, ok := lw.memo[key]; ok {
-		if lw.depth+s.h > maxFormDepth || (lw.room >= 0 && s.w > lw.room-lw.w) {
+		if lw.depth+s.h > lw.limitDepth() {
+			lw.depthExceeded = true
+			return false
+		}
+		if lw.room >= 0 && s.w > lw.room-lw.w {
 			return false
 		}
 		lw.w += s.w

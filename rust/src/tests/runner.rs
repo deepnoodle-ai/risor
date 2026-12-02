@@ -537,7 +537,7 @@ fn an_unmatched_argument_has_the_cases_text_limit() {
             .unwrap(),
         v => panic!("{v:?}"),
     };
-    assert_eq!(found(0), "no row of f matches [a value too large to write]");
+    assert_eq!(found(0), "no row of f matches a value too large to write");
     assert_eq!(
         found(1),
         format!("no row of f matches [\"{}\"]", "a".repeat(62))

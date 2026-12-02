@@ -389,6 +389,10 @@ case written. A case not written has the lines of its verdict.
 2. A diagnostic of steps 1 to 3 has positions in the program file's text.
 3. The value of step 4 is never a function: a program cannot give one. So a stub
    stays a table.
+4. **Size limit** (`15-build-rulings.md` R437). The value of step 3 is bounded
+   by the default text limit of `JSONText` (`03-host.md` 3.2.4, R419: 1,000,000
+   units, or 64,000,063 UTF-16 code units). A value whose JSON form passes that
+   limit makes the program case file invalid.
 
 ### 5.3 From the value to the JSON
 

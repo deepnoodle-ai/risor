@@ -21,10 +21,10 @@ function assertCovers(text: string, ts: ColourToken[]): void {
   const cps = Array.from(text);
   let at = cps[0] === "\uFEFF" ? 1 : 0;
   for (const t of ts) {
-    assert.ok(t.start >= at, `range ${t.start} overlaps the one before it in ${JSON.stringify(text)}`);
-    assert.ok(t.end > t.start, `empty range at ${t.start} in ${JSON.stringify(text)}`);
+    if (t.start < at) assert.fail(`range ${t.start} overlaps the one before it in ${JSON.stringify(text)}`);
+    if (t.end <= t.start) assert.fail(`empty range at ${t.start} in ${JSON.stringify(text)}`);
     for (let i = at; i < t.start; i++) {
-      assert.match(cps[i], /^[ \t\r\n]$/, `code point ${i} is in no range in ${JSON.stringify(text)}`);
+      if (!/^[ \t\r\n]$/.test(cps[i])) assert.fail(`code point ${i} is in no range in ${JSON.stringify(text)}`);
     }
     at = t.end;
   }

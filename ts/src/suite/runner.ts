@@ -47,8 +47,9 @@ import { plainEqual, truthy } from "../value/value.ts";
 import { ANY, fromNode, typeEqual } from "../types/type.ts";
 import type { Ref, Type } from "../types/type.ts";
 import type { SigNode } from "../types/typetext.ts";
-import { compareText, div64, jsonString, mapGet, mapKeysWithin, readHost } from "../value/value.ts";
-import { DEFAULT_SIZE_LIMIT } from "../value/bounded.ts";
+import { compareText, jsonString, mapGet, mapKeys, readHost } from "../value/value.ts";
+import { DEFAULT_SIZE_LIMIT, jsonFits, maxWeight } from "../value/bounded.ts";
+import type { JsonHooks } from "../value/bounded.ts";
 import { conformAllWalk, conformWalk, freeCtx } from "../eval/conform.ts";
 import { RunFailure, messageOf } from "../eval/failure.ts";
 import { TOO_LARGE, boundedValueForm, jsonForm, valueData, valueForm, valueFormFits } from "./forms.ts";
@@ -63,7 +64,7 @@ import { complete, hover } from "../tools/assist.ts";
 import type { CompletionResult, HoverResult } from "../tools/assist.ts";
 import type { Classifier } from "../value/value.ts";
 import { ENTRY_POINTS_STATIC, RECURSION_STATIC, loadCaseFile, staticCodesOf, validateCaseFile } from "./casefile.ts";
-import type { Case, CaseFile, ExpectDiagnostic, Renderings, Stub } from "./casefile.ts";
+import type { Case, CaseFile, ExpectDiagnostic, ReadOptions, Renderings, Stub } from "./casefile.ts";
 import { pathText, renderDetail, renderJSON, renderLine } from "../host/render.ts";
 import { isRisorDiagnostic, renderForm } from "../host/error.ts";
 import type { RenderDiagnostic } from "../host/render.ts";
@@ -1692,9 +1693,27 @@ function caseSpots(root: Spot): { spots: Spot[]; depth: number } {
 
 /** The nesting of data: 0 for a scalar, one more for each array or object around the deepest. */
 function nesting(v: Json): number {
-  if (Array.isArray(v)) return 1 + Math.max(0, ...v.map(nesting));
-  if (isObject(v)) return 1 + Math.max(0, ...Object.values(v).map(nesting));
-  return 0;
+  let max = 0;
+  const stack: [Json, number][] = [[v, 0]];
+  while (stack.length > 0) {
+    const [cur, d] = stack.pop()!;
+    if (Array.isArray(cur)) {
+      const next = d + 1;
+      if (next > max) max = next;
+      for (let i = 0; i < cur.length; i++) {
+        const el = cur[i];
+        if (typeof el === "object" && el !== null) stack.push([el, next]);
+      }
+    } else if (isObject(cur)) {
+      const next = d + 1;
+      if (next > max) max = next;
+      for (const k in cur) {
+        const el = cur[k];
+        if (typeof el === "object" && el !== null) stack.push([el, next]);
+      }
+    }
+  }
+  return max;
 }
 
 /** f09 4.3: a new `expect` that would nest the file deeper than 03 3.10.1 item 4 allows is not written. */
@@ -1726,37 +1745,46 @@ export function updatedText(text: string, _cf: Extract<CaseFile, { ok: true }> |
 }
 
 /** A program case file (f09 5.2): parse, check in the default environment, run, then read the value as JSON. */
-export function programCaseFile(text: string, dir: string): CaseFile {
+export function programCaseFile(text: string, dir: string, readOpts?: ReadOptions): CaseFile {
   const bad = (error: string): CaseFile => ({ ok: false, error, names: [] });
   const env = buildEnv({ limits: { deadlineMs: null } });
   const compiled = tryCompile(env, text, { check: true });
   if (!compiled.ok) return bad(`the program does not compile: ${compiled.diagnostics[0].code}: ${compiled.diagnostics[0].message}`);
   const o = execute(compiled.program);
   if (!o.ok) return bad(`the program fails: ${o.diagnostic.code}: ${o.diagnostic.message}`);
-  // 5.3: from the value to the JSON. A function cannot be data.
+  // 5.2 item 4 (R437): bound the value by the JSONText default text limit
+  // (1,000,000 units = 64,000,063 UTF-16 code units) and depth 1,024 (03 3.10.1 item 4).
   const cls = envClassifier(env);
-  let error: string | null = null;
-  // The copy counts as the decode does, against its default limit (03 3.2.4
-  // item 4, f10 6.1 item 12): a value whose parts are shared is copied at the
-  // size of its tree.
-  const tooLarge = Symbol("too large");
-  let count = 0;
-  const charge = (n: number) => {
-    count += n;
-    if (count > DEFAULT_SIZE_LIMIT) throw tooLarge;
+  const deepErr = Symbol("too deep");
+  const notData = Symbol("not data");
+  let notDataKind = "";
+  const hooks: JsonHooks = {
+    kind: (v) => cls.kind(v),
+    opaque: (v) => {
+      notDataKind = cls.kind(v);
+      throw notData;
+    },
+    badNumber: () => {
+      notDataKind = "number";
+      throw notData;
+    },
+    maxDepth: 1024,
+    deep: () => {
+      throw deepErr;
+    },
   };
-  const walk = (x: unknown, depth: number): Json => {
-    // A string is charged by its length before it is read: making it well formed keeps its length.
-    if (typeof x === "string") {
-      charge(div64(x.length));
-      return readHost(x) as string;
+  try {
+    if (!jsonFits(o.value, hooks, maxWeight(DEFAULT_SIZE_LIMIT))) {
+      return bad(`the value exceeds the JSON text limit of ${DEFAULT_SIZE_LIMIT} units`);
     }
+  } catch (e) {
+    if (e === deepErr) return bad("the value nests deeper than 1,024 levels");
+    if (e === notData) return bad(`the value holds a ${notDataKind}, which is not data`);
+    throw e;
+  }
+  // 5.3: from the value to the JSON. A function cannot be data.
+  const walk = (x: unknown): Json => {
     x = readHost(x);
-    // 03 3.10.1 item 4: the file is invalid; the walk goes no deeper.
-    if (depth > 1024) {
-      if (error === null) error = "the value nests deeper than 1,024 levels";
-      return null;
-    }
     switch (cls.kind(x)) {
       case "null":
         return null;
@@ -1765,35 +1793,19 @@ export function programCaseFile(text: string, dir: string): CaseFile {
       case "number":
         return x as number;
       case "string":
-        charge(div64((x as string).length));
         return x as string;
       case "list":
-        charge(1 + (x as unknown[]).length);
-        return (x as unknown[]).map((y) => walk(y, depth + 1));
+        return (x as unknown[]).map(walk);
       case "map": {
-        // Charged as the keys are read: a map that cannot fit is refused before the rest are read.
-        charge(1);
-        const keys = mapKeysWithin(x as object, DEFAULT_SIZE_LIMIT - count, (k) => 1 + div64(k.length));
-        if (keys === null) throw tooLarge;
-        charge(keys.length + keys.reduce((n, k) => n + div64(k.length), 0));
         const out: JsonObject = Object.create(null);
-        for (const k of keys) out[k] = walk(mapGet(x as object, k), depth + 1);
+        for (const k of mapKeys(x as object)) out[k] = walk(mapGet(x as object, k));
         return out;
       }
       default:
-        if (error === null) error = `the value holds a ${cls.kind(x)}, which is not data`;
         return null;
     }
   };
-  let json: Json;
-  try {
-    json = walk(o.value, 1);
-  } catch (e) {
-    if (e !== tooLarge) throw e;
-    return bad(`the value is larger than the copy limit of ${DEFAULT_SIZE_LIMIT} units`);
-  }
-  if (error !== null) return bad(error);
-  return validateCaseFile(json, dir);
+  return validateCaseFile(walk(o.value), dir, readOpts);
 }
 
 // ---- package F12: the tools (f12 7) -------------------------------------------

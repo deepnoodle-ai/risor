@@ -1732,7 +1732,7 @@ expansion doubles at each line. Its size is bounded.
 | An opaque type's name | 1 plus the size of the name as a string |
 | A literal set | For each string in it, 1 plus the size of the string (`02-evaluation.md` 4 item 2: its weight in UTF-16 code units, divided by 64 and rounded down) |
 | `T[]` | 1 plus the size of T |
-| A record | 1, plus for each field the size of its key as a string and the size of its type, plus the size of its rest. A rest of `never` counts 0. |
+| A record | 1, plus for each field the size of its key as a string, the size of its description as a string (package F16, slice D3), and the size of its type, plus the size of its rest. A rest of `never` counts 0. |
 | A type with several alternatives | The sum of the sizes of its alternatives |
 | A reference to a recursive type (package F17) | 1 plus the size of its name as a string (`spec/packages/f17-recursion.md` 12.6) |
 
@@ -1740,15 +1740,16 @@ The size is that of the type written out by structure, with no sharing. A
 field's mark (required or optional) does not count. **The limit is 100,000.**
 The specification fixes it, and a host cannot change it.
 
-**Text counts.** A string, a key and a name of weight under 64 add nothing,
-so the size of a type with no long text is the count of its parts. A long one
-adds its size, because a type is also printed: a record that holds a literal
+**Text counts.** A string, a key, a description and a name of weight under 64
+add nothing, so the size of a type with no long text is the count of its parts.
+A long one adds its size, because a type is also printed or turned into a JSON
+Schema (`SchemaOf`, package F16 slice D3): a record that holds a literal
 of 65,536 code units, shared twice at each of 12 levels, has 16,383 parts and
 a text of 268 million code units (`ran`). With the text counted its size is
 4,210,687, and the map literal of the seventh level, of size 131,583, is
-`check-limit`. So the
-printed text of a type within the limit weighs at most 64 for each unit of
-its size and a constant for each part (`15-build-rulings.md` R422).
+`check-limit`. So the printed text (and the `SchemaOf` output) of a type within
+the limit weighs at most 64 for each unit of its size and a constant for each
+part (`15-build-rulings.md` R422, R436).
 
 **Where it is tested.** A type is tested when it becomes the type of one of
 these nodes or names. A type over the limit is `check-limit` on the node in the

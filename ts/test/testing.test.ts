@@ -100,13 +100,40 @@ describe("jsonLimit and jsonFails (f06 11.2 items 6 to 8)", () => {
     // f09 6.2 item 5: F is the code the function failed with where the case states json.
     assert.deepEqual(past.differences, [{ name: "json", expected: `"\\"${"a".repeat(126)}\\""`, found: '"allocation-exceeded"' }]);
   });
-  test("a program case file is copied with the decode's copy limit (03 3.2.4 item 4)", () => {
+  test("a program case file is bounded by the JSONText default text limit (f09 5.2 item 4, R437)", () => {
+    // a0 = ["x"] has JSON length 5; a_k has JSON length 2^k * 8 - 3.
+    // a23 is 67,108,861 UTF-16 code units (> 64,000,063 = 1,000,000 units).
     let src = 'const a0 = ["x"];';
-    for (let i = 1; i <= 20; i++) src += ` const a${i} = [a${i - 1}, a${i - 1}];`;
+    for (let i = 1; i <= 23; i++) src += ` const a${i} = [a${i - 1}, a${i - 1}];`;
     const t0 = performance.now();
-    assert.throws(() => caseFileText(`${src} {cases: [{name: "a", source: "1", expect: {value: a20}}]}`, true), /larger than the copy limit of 1000000 units/);
+    assert.throws(() => caseFileText(`${src} {cases: [{name: "a", source: "1", expect: {value: a23}}]}`, true), /JSON text limit of 1000000 units/);
     assert.ok(performance.now() - t0 < 2_000);
+    // 980 rows of 1,000 63-char strings: under 1,000,000 decode copy units (~981,961) but > 64,000,063 UTF-16 code units (~64.68M).
+    const overText = 'const s = "a".repeat(63); const row = range(1000).map(_ => s); const big = range(980).map(_ => row); {cases: [{name: "a", source: "1", expect: {value: big}}]}';
+    assert.throws(() => caseFileText(overText, true), /JSON text limit of 1000000 units/);
     assert.equal(caseFileText(`${src} {cases: [{name: "a", source: "1", expect: {value: a2}}]}`, true).cases.length, 1);
+  });
+  test("update mode handles a 200,000-element list in nesting without stack overflow", () => {
+    const f = caseFileText(JSON.stringify([{ name: "big", source: "range(200000)" }]), false, { update: true });
+    const v = f.cases[0].run();
+    assert.equal(v.status, "updated");
+    const updated = f.updatedText();
+    assert.ok(updated !== null && updated.includes('"value":[0,1,2,'));
+  });
+  test("loadCaseFile and caseFileText forward options.base and options.read for .test.risor files", () => {
+    const base = createEnv({ functions: { twice: { type: "(x: int) => int", call: (_h, x) => (x as number) * 2 } } });
+    const withStub = '{cases: [{name: "stub", source: "twice(1)", functions: {twice: {calls: [{args: [1], result: 5}]}}, expect: {value: 5, type: "int"}}]}';
+    const withFile = '{cases: [{name: "ref", file: "virtual.risor", expect: {value: 42}}]}';
+    const read = (ref: string) => (ref === "virtual.risor" ? "40 + 2" : "");
+    assert.equal(caseFileText(withStub, true, { base }).cases[0].run().status, "pass");
+    assert.equal(caseFileText(withFile, true, { read }).cases[0].run().status, "pass");
+    const dir = mkdtempSync(join(tmpdir(), "risor-testing-prog-"));
+    const pStub = join(dir, "stub.test.risor");
+    const pFile = join(dir, "file.test.risor");
+    writeFileSync(pStub, withStub);
+    writeFileSync(pFile, withFile);
+    assert.equal(loadCaseFile(pStub, { base }).cases[0].run().status, "pass");
+    assert.equal(loadCaseFile(pFile, { read }).cases[0].run().status, "pass");
   });
   test("update mode writes the one of json and jsonFails the outcome has (f09 4.4)", () => {
     const f = caseFileText(JSON.stringify([

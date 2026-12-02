@@ -52,6 +52,8 @@ interface Issue {
 
 /** The copy limit of the plain form: the decode's default, in units (03-host 3.2.4 item 4, f10 6.1 item 12). */
 const COPY_LIMIT = 1_000_000;
+/** The depth limit of the plain form: the decode's default (f10 6.1). */
+const DECODE_MAX_DEPTH = 200;
 
 /**
  * A value that conforms, in its plain form: maps as plain objects, lists as
@@ -60,14 +62,22 @@ const COPY_LIMIT = 1_000_000;
  * map that holds itself are found here, each an issue at its path. The copy
  * counts as the decode's does, 1 + n for a list or map of n and the size of
  * each key and string, at each place a value stands: past the decode's default
- * limit it stops, with one issue and no path, since a value whose parts are
- * shared is copied at the size of its tree.
+ * limit or depth cap it stops, with one issue and no path, since a value whose
+ * parts are shared is copied at the size of its tree.
  */
-function plainOf(v: unknown, cls: Classifier, path: (string | number)[], issues: Issue[], open: Set<object>, copied: { units: number } = { units: 0 }): unknown {
-  if (issues.length >= MAX_ISSUES || copied.units > COPY_LIMIT) return undefined;
+function plainOf(
+  v: unknown,
+  cls: Classifier,
+  path: (string | number)[],
+  issues: Issue[],
+  open: Set<object>,
+  state: { units: number; stopped: boolean } = { units: 0, stopped: false },
+): unknown {
+  if (issues.length >= MAX_ISSUES || state.stopped) return undefined;
   const charge = (n: number): boolean => {
-    copied.units += n;
-    if (copied.units <= COPY_LIMIT) return true;
+    state.units += n;
+    if (state.units <= COPY_LIMIT) return true;
+    state.stopped = true;
     issues.push({ message: messageOf(new RunFailure("allocation-exceeded", undefined, "default", { limit: COPY_LIMIT }), cls) });
     return false;
   };
@@ -86,31 +96,55 @@ function plainOf(v: unknown, cls: Classifier, path: (string | number)[], issues:
     issues.push({ message: "a list or map that holds itself has no plain form", path: [...path] });
     return undefined;
   }
+  if (path.length >= DECODE_MAX_DEPTH) {
+    state.stopped = true;
+    issues.push({ message: messageOf(new RunFailure("depth-exceeded", undefined, "default", { limit: DECODE_MAX_DEPTH }), cls) });
+    return undefined;
+  }
   open.add(x as object);
-  let out: unknown;
-  if (k === "list") {
-    if (!charge(1 + (x as unknown[]).length)) return undefined;
-    out = (x as unknown[]).map((e, i) => plainOf(e, cls, [...path, i], issues, open, copied));
-  } else {
+  try {
+    if (k === "list") {
+      const xs = x as unknown[];
+      if (!charge(1 + xs.length)) return undefined;
+      const out = new Array<unknown>(xs.length);
+      for (let i = 0; i < xs.length; i++) {
+        if (issues.length >= MAX_ISSUES || state.stopped) break;
+        path.push(i);
+        try {
+          out[i] = plainOf(xs[i], cls, path, issues, open, state);
+        } finally {
+          path.pop();
+        }
+      }
+      return out;
+    }
     // 1 + n and the size of each key, charged as the keys are read: a map that
     // cannot fit is refused before the rest of its keys are read.
     if (!charge(1)) return undefined;
-    const keys = mapKeysWithin(x as object, COPY_LIMIT - copied.units, (key) => 1 + Math.floor(key.length / 64));
+    const keys = mapKeysWithin(x as object, COPY_LIMIT - state.units, (key) => 1 + Math.floor(key.length / 64));
     // A map refused by its keys passes the limit: charging all it would need gives the one issue.
     if (keys === null) return charge(Infinity), undefined;
     if (!charge(keys.reduce((n, key) => n + Math.floor(key.length / 64), keys.length))) return undefined;
     const o: Record<string, unknown> = {};
     for (const key of keys) {
+      if (issues.length >= MAX_ISSUES || state.stopped) break;
       const e = mapGet(x as object, key);
       // defineProperty keeps a "__proto__" key as an own property.
       if (e !== ABSENT) {
-        Object.defineProperty(o, key, { value: plainOf(e, cls, [...path, key], issues, open, copied), enumerable: true, writable: true, configurable: true });
+        path.push(key);
+        let val: unknown;
+        try {
+          val = plainOf(e, cls, path, issues, open, state);
+        } finally {
+          path.pop();
+        }
+        Object.defineProperty(o, key, { value: val, enumerable: true, writable: true, configurable: true });
       }
     }
-    out = o;
+    return o;
+  } finally {
+    open.delete(x as object);
   }
-  open.delete(x as object);
-  return out;
 }
 
 /** The union of the TypeScript types of a list of types. */

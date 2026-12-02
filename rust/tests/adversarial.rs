@@ -300,14 +300,13 @@ fn fail_with_shared_dag_is_bounded_inside_program_run() {
         "fail(DAG) took {:?}",
         t0.elapsed()
     );
-    let dag_data = err.first().data.as_deref().expect("expected data");
-    assert!(count_data_nodes(dag_data) <= 100_000);
-    match dag_data {
-        Data::List(top) => assert_eq!(top.len(), 2),
-        other => panic!("expected 2-element top list, got {other:?}"),
-    }
+    assert!(
+        err.first().data.is_none(),
+        "oversized fail(DAG) must drop data as a whole, got {:?}",
+        err.first().data
+    );
 
-    // A container that fits within the 100,000-node/slot budget converts
+    // A container that fits within the 100,000-unit budget converts
     // completely without truncation.
     let p_big = env
         .compile(
@@ -329,18 +328,17 @@ fn fail_with_shared_dag_is_bounded_inside_program_run() {
         other => panic!("expected complete 99,999-element Data::List, got {other:?}"),
     }
 
-    // A container wider than the remaining slot budget collapses as a whole
-    // subtree to Data::Null instead of emitting >100,000 slots or a truncated list.
+    // A container wider than the budget drops data as a whole (`None`) instead
+    // of emitting >100,000 slots or collapsing to Data::Null.
     let mut over_vars = BTreeMap::new();
     over_vars.insert("xs".into(), Data::List(vec![Data::Int(1); 100_005]));
     over_vars.insert("m".into(), Data::Map(BTreeMap::new()));
     let err_over = p_big.run(&over_vars).expect_err("expected fail error");
     assert_eq!(err_over.first().code, "failed");
-    assert_eq!(err_over.first().data.as_deref(), Some(&Data::Null));
+    assert!(err_over.first().data.is_none());
 
-    // Shared wide-container DAG: 100 references to a 5,000-element list emit
-    // at most 100,000 total slots; the first 19 expand completely and the rest
-    // collapse cleanly as Data::Null.
+    // Shared wide-container DAG: 100 references to a 5,000-element list exceed
+    // the budget and drop data as a whole rather than producing a half-Null list.
     let p_wide = env
         .compile(
             &parse(r#"const wide = range(5000); fail("wide", range(100).map(_ => wide))"#).unwrap(),
@@ -350,21 +348,10 @@ fn fail_with_shared_dag_is_bounded_inside_program_run() {
     let t_wide = Instant::now();
     let err_wide = p_wide.run(&empty).expect_err("expected fail error");
     assert!(t_wide.elapsed() < Duration::from_secs(2));
-    let wide_data = err_wide.first().data.as_deref().expect("expected data");
-    assert!(count_data_nodes(wide_data) <= 100_000);
-    match wide_data {
-        Data::List(outer) => {
-            assert_eq!(outer.len(), 100);
-            assert!(matches!(&outer[0], Data::List(inner) if inner.len() == 5_000));
-            assert!(matches!(&outer[18], Data::List(inner) if inner.len() == 5_000));
-            assert_eq!(outer[19], Data::Null);
-            assert_eq!(outer[99], Data::Null);
-        }
-        other => panic!("expected 100-element outer Data::List, got {other:?}"),
-    }
+    assert!(err_wide.first().data.is_none());
 
-    // Map with an expanding subtree keeps all keys and collapses any container
-    // child whose slots exceed the remaining budget.
+    // Map with an expanding subtree drops data as a whole rather than
+    // corrupting sibling fields to Data::Null.
     let mut map_src = String::from("const a0 = [1, 1];\n");
     for i in 1..=17 {
         map_src.push_str(&format!("const a{i} = [a{}, a{}];\n", i - 1, i - 1));
@@ -375,18 +362,9 @@ fn fail_with_shared_dag_is_bounded_inside_program_run() {
         .unwrap();
     let err_map = p_map.run(&empty).expect_err("expected fail error");
     assert_eq!(err_map.first().code, "failed");
-    let map_data = err_map.first().data.as_deref().expect("expected data");
-    assert!(count_data_nodes(map_data) <= 100_000);
-    match map_data {
-        Data::Map(m) => {
-            assert_eq!(m.len(), 2);
-            assert!(m.contains_key("a"));
-            assert_eq!(m.get("b"), Some(&Data::Null));
-        }
-        other => panic!("expected Data::Map, got {other:?}"),
-    }
+    assert!(err_map.first().data.is_none());
 
-    // Oversized host map collapses to Data::Null without enumerating its keys.
+    // Oversized host map drops data as None without enumerating its keys.
     struct PanicKeysMap(usize);
     impl HostMap for PanicKeysMap {
         fn len(&self) -> usize {
@@ -421,7 +399,7 @@ fn fail_with_shared_dag_is_bounded_inside_program_run() {
         .run(&BigMapVars { map: &big_map })
         .expect_err("expected fail error");
     assert_eq!(err_big_map.first().code, "failed");
-    assert_eq!(err_big_map.first().data.as_deref(), Some(&Data::Null));
+    assert!(err_big_map.first().data.is_none());
 }
 
 #[test]
