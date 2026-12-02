@@ -4898,12 +4898,9 @@ fn bind(p: &text::Type, a: &Ty, sol: &mut Solutions) {
     }
     match p {
         text::Type::Var(c) => gain(sol, *c, a),
-        text::Type::Union(alts) if alts.iter().any(|t| matches!(t, text::Type::Null)) => {
-            let rest: Vec<text::Type> = alts
-                .iter()
-                .filter(|t| !matches!(t, text::Type::Null))
-                .cloned()
-                .collect();
+        text::Type::Union(alts) if alts.iter().any(text::Type::is_null_only) => {
+            let rest: Vec<text::Type> =
+                alts.iter().filter(|t| !t.is_null_only()).cloned().collect();
             let p2 = match rest.len() {
                 0 => return,
                 1 => rest[0].clone(),

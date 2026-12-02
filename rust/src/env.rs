@@ -1627,7 +1627,7 @@ fn var_in_bad_union(t: &Type) -> bool {
                 || matches!(&r.rest, Rest::Typed(t) if var_in_bad_union(t))
         }
         Type::Union(alts) if has_var(t) => {
-            let mut non_null = alts.iter().filter(|a| !matches!(a, Type::Null));
+            let mut non_null = alts.iter().filter(|a| !a.is_null_only());
             let first = non_null.next();
             if non_null.next().is_some() {
                 return true;
@@ -1699,4 +1699,53 @@ pub fn check_expected(text: &str) -> Result<(), Diagnostic> {
             format!("expected result: {e}"),
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn var_union_with_parenthesized_nulls() {
+        for sig in [
+            "(x: T | null) => T",
+            "(x: T | (null | null)) => T",
+            "(x: (T | null) | (null | (null | null))) => T",
+            "(x: {a: T | (null | null)} | (null | null)) => T",
+        ] {
+            let env = Env::builder()
+                .function("f", sig, |_, _| Ok(Data::Null))
+                .build();
+            assert!(
+                env.is_ok(),
+                "expected {sig} to be accepted, got {:?}",
+                env.err()
+            );
+        }
+
+        // Calling a function with `T | (null | null)` must also bind `T` cleanly.
+        let env = Env::builder()
+            .var("x", "int | null")
+            .function("f", "(x: T | (null | null)) => T", |_, _| Ok(Data::Null))
+            .build()
+            .unwrap();
+        let x = crate::parse("f(x)").unwrap();
+        let p = env.compile(&x, crate::CompileOptions::default()).unwrap();
+        assert_eq!(p.check_result().unwrap().ty.to_string(), "int");
+
+        for sig in [
+            "(x: T | (null | never)) => T",
+            "(x: T | (null | int)) => T",
+            "(x: (T | int) | (null | null)) => T",
+            "(x: T | (null | Nullish)) => T",
+        ] {
+            let err = Env::builder()
+                .named_type("Nullish", "null")
+                .function("f", sig, |_, _| Ok(Data::Null))
+                .build()
+                .err()
+                .unwrap_or_else(|| panic!("expected {sig} to be rejected"));
+            assert_eq!(err.first().code, code::BAD_SIGNATURE, "{sig}");
+        }
+    }
 }

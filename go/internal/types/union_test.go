@@ -72,3 +72,31 @@ func TestFillsThroughJoin(t *testing.T) {
 	a.Closable = true
 	assert.True(t, joinRec(nil, a, b).Closable)
 }
+
+func TestMapOfVariantsFills(t *testing.T) {
+	// Flattening a tagged union drops schema fills (F1 4.4 item 3, F5 8.2 item 4, R433).
+	v1 := &Record{Fields: []Field{
+		{Key: "k", Type: Lit("a")},
+		{Key: "x", Type: Join(String, Null), Base: String, Fill: Null},
+	}, Rest: Never}
+	v2 := &Record{Fields: []Field{
+		{Key: "k", Type: Lit("b")},
+		{Key: "y", Type: Int},
+	}, Rest: Never}
+	u := MapOfVariants([]*Record{v1, v2})
+	assert.NotNil(t, u.uni)
+	fx, ok := u.Record().Field("x")
+	assert.True(t, ok)
+	assert.True(t, fx.Optional)
+	assert.Nil(t, fx.Fill)
+	// The untagged fallback of MapOfVariants is a plain record Join and keeps fills.
+	a := &Record{Fields: []Field{{Key: "a", Type: Join(String, Null), Base: String, Fill: Null}}, Rest: Never}
+	b := &Record{Fields: []Field{{Key: "b", Type: Int}}, Rest: Never}
+	m := MapOfVariants([]*Record{a, b})
+	assert.Nil(t, m.uni)
+	fa, ok := m.Record().Field("a")
+	assert.True(t, ok)
+	assert.False(t, fa.Optional)
+	assert.NotNil(t, fa.Fill)
+	assert.Equal(t, fa.Fill.String(), "null")
+}

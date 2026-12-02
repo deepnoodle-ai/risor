@@ -16,6 +16,7 @@ import type { Diagnostic } from "../syntax/diagnostic.ts";
 import type { Span } from "../syntax/source.ts";
 import type { Resolution } from "../eval/static.ts";
 import { higherOrder, typedLambda } from "../eval/static.ts";
+import { isNullOnly } from "./typetext.ts";
 import type { SigNode, TypeNode } from "./typetext.ts";
 import {
   ANY, BOOL, FLOAT, INT, NEVER, NULL, STRING, alternatives, depth, falsyPart, finiteValues, fits, fromNode, hasNull,
@@ -2418,13 +2419,13 @@ class Checker {
       return;
     }
     // f05 4.3 item 4: a union of records binds each variant against A's record.
-    if (p.t === "union" && a.map && p.alts.every((x) => x.t === "record" || x.t === "name" || (x.t === "word" && x.word === "null"))) {
+    if (p.t === "union" && a.map && p.alts.every((x) => x.t === "record" || x.t === "name" || isNullOnly(x))) {
       for (const x of p.alts) if (x.t === "record") this.bind(x, nonnull(a), gain);
       return;
     }
-    if (p.t === "union" && p.alts.some((x) => x.t === "word" && x.word === "null")) {
-      const rest = p.alts.filter((x) => !(x.t === "word" && x.word === "null"));
-      this.bind(rest.length === 1 ? rest[0] : { t: "union", alts: rest }, nonnull(a), gain);
+    if (p.t === "union" && p.alts.some(isNullOnly)) {
+      const rest = p.alts.filter((x) => !isNullOnly(x));
+      if (rest.length > 0) this.bind(rest.length === 1 ? rest[0] : { t: "union", alts: rest }, nonnull(a), gain);
       return;
     }
     if (p.t === "list" && a.list) {

@@ -467,3 +467,8 @@ export function arity(sig: SigNode): { min: number; max: number } {
   }
   return { min, max };
 }
+
+/** Whether a `TypeNode` consists only of the literal keyword `null` (including parenthesized null-only unions). */
+export function isNullOnly(n: TypeNode): boolean {
+  return n.t === "word" ? n.word === "null" : n.t === "union" && n.alts.length > 0 && n.alts.every(isNullOnly);
+}

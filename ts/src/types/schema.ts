@@ -228,7 +228,8 @@ class Mapper {
   run(): Type {
     let t = this.map(this.root, ROOT, true, 0).type;
     // Close closable records (f01 4.1) and strip fills (f01 4.4 item 3, R433) before setDefinitions(),
-    // so unfoldMemo never caches an unclosed or fill-bearing definition.
+    // so unfoldMemo never caches an unclosed or fill-bearing definition. Both only arise when an option
+    // is set (`closed`, `defaults-applied`, or `absent-is-null`), so `this.opts.size > 0` gates the pass.
     if (this.opts.size > 0) {
       const memo = new Map<Type, Type>();
       t = close(t, memo);

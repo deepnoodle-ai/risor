@@ -7,7 +7,7 @@
 
 import type { Diagnostic } from "../syntax/diagnostic.ts";
 import { isName, isReserved } from "../syntax/token.ts";
-import { parseEnvRecord, parseSignature, parseType } from "../types/typetext.ts";
+import { isNullOnly, parseEnvRecord, parseSignature, parseType } from "../types/typetext.ts";
 import type { SigNode, TypeNode } from "../types/typetext.ts";
 import { ANY, depth, fromNode, PairLimit, refsReached, refType, sameType, SIZE_LIMIT, soleRef, typeSize, TypeError as TypeRuleError, variantsOver } from "../types/type.ts";
 import type { Ref, Type } from "../types/type.ts";
@@ -206,7 +206,7 @@ function validParamVars(n: TypeNode): boolean {
     case "record": return n.fields.every((f) => validParamVars(f.type)) && (typeof n.rest === "string" || validParamVars(n.rest));
     case "union": {
       if (!n.alts.some(hasVar)) return true;
-      const nonNull = n.alts.filter((a) => !(a.t === "word" && a.word === "null"));
+      const nonNull = n.alts.filter((a) => !isNullOnly(a));
       return nonNull.length === 1 && validParamVars(nonNull[0]);
     }
     default: return true;

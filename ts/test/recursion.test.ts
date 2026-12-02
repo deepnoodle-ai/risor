@@ -250,6 +250,7 @@ describe("recursive types: the review of PR #677", () => {
       ["(x: {a: T | string}) => T", []],
       ["(x: map<T | never>) => T", []],
       ["(x: T | Nullish) => T", [{ name: "Nullish", type: "null" }]],
+      ["(x: T | (null | Nullish)) => T", [{ name: "Nullish", type: "null" }]],
       ["(x: {a: T} | Str) => T", [{ name: "Str", type: "string" }]],
     ];
     for (const [type, namedTypes] of badSigs) {
@@ -265,9 +266,13 @@ describe("recursive types: the review of PR #677", () => {
       "(x: T[] | null) => T | null",
       "(x: {a: T} | null) => T | null",
       "(x: (T | null) | null) => T | null",
+      "(x: T | (null | null)) => T",
     ];
     for (const type of goodSigs) {
       assert.doesNotThrow(() => createEnv({ functions: { f: { type, call: () => null } } }), type);
     }
+    const env = createEnv({ functions: { f: { type: "(x: T | (null | null)) => T", call: () => null } } });
+    assert.equal(env.check(parse("f(1)")).type.toString(), "int");
+    assert.equal(env.check(parse("f(null)")).type.toString(), "never");
   });
 });

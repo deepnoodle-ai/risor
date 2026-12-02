@@ -365,14 +365,25 @@ func findVariant(u *Union, s string) int {
 	return -1
 }
 
-// flatOf is flat(U) (2.3): the Join of the variants as records, folded from
-// the left, each Join of the fold a computation of its own (F17 12.5).
-func flatOf(m *Meter, vs []*Record) *Record { return flatOfTag(m, vs, "", nil) }
+// flatOf is the Join of records folded from the left, each Join of the fold
+// a computation of its own (F17 12.5). Unlike flatOfUnion, it is a plain
+// record Join for records that form no union, so it keeps schema fills
+// (F1 4.4 item 3).
+func flatOf(m *Meter, vs []*Record) *Record {
+	if r, ok := flatPlain(m, vs); ok {
+		return r
+	}
+	r := vs[0]
+	for _, v := range vs[1:] {
+		r = joinRec(m, r, v)
+	}
+	return r
+}
 
-// flatOfUnion is the flat of a union's variants. The Join of their tags is
-// the union's tag type, which flatPlain then does not make again.
-// It keeps the stats of a flat made key by key in u, which is new and not
-// yet shared.
+// flatOfUnion is flat(U) (2.3): the flat of a tagged union's variants. The
+// Join of their tags is the union's tag type, which flatPlain then does not
+// make again. It keeps the stats of a flat made key by key in u, which is new
+// and not yet shared.
 func flatOfUnion(m *Meter, u *Union) *Record {
 	if r, st, ok := flatPlainStats(m, u.Variants, u.Tag, u.tagType); ok {
 		u.stats = st
@@ -381,17 +392,10 @@ func flatOfUnion(m *Meter, u *Union) *Record {
 	return flatOfFold(m, u.Variants)
 }
 
-func flatOfTag(m *Meter, vs []*Record, tag string, tagType *Type) *Record {
-	if r, ok := flatPlainTag(m, vs, tag, tagType); ok {
-		return r
-	}
-	return flatOfFold(m, vs)
-}
-
-// flatOfFold is the fold of flatOf when flatPlain does not apply. Flattening
-// a tagged union drops schema fills (F1 4.4 item 3, F5 8.2 item 4, R433),
-// keeping Closable marks so an outer Join still knows whether the union was
-// closable (F5 8.2 item 3).
+// flatOfFold is the fold of flatOfUnion when flatPlainStats does not apply.
+// Flattening a tagged union drops schema fills (F1 4.4 item 3, F5 8.2 item 4,
+// R433), keeping Closable marks so an outer Join still knows whether the
+// union was closable (F5 8.2 item 3).
 func flatOfFold(m *Meter, vs []*Record) *Record {
 	s := fillStripper{m: m}
 	r := s.rec(vs[0])
