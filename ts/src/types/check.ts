@@ -22,7 +22,7 @@ import {
   ANY, BOOL, FLOAT, INT, NEVER, NULL, STRING, alternatives, depth, falsyPart, finiteValues, fits, fromNode, hasNull,
   hasOpaque, isAny, isNever, join, joinAll, kindCount, lit, listOf, merge, mergeInto, nonnull, overlap, record, recordValues, recordValuesWithin,
   truthyPart, withNull, mapOf, opaque, hasAny, typeSize, SIZE_LIMIT, TypeAcc, surelyFits, disjoint, without, printType, unite, hitVariants, allVariants, variantsType, tagSetOf,
-  unfold, PairLimit, refType, pastBound, printCut, PrintKeys, VARIANT_LIMIT,
+  unfold, PairLimit, refType, pastBound, printCut, cutWith, PrintKeys, VARIANT_LIMIT,
 } from "./type.ts";
 import type { Alts, Field, Fit, Rec, Type, Union } from "./type.ts";
 import { CATALOG } from "../generated/messages.ts";
@@ -493,6 +493,23 @@ export function printFnType(p: A.Param, res: Resolution): string {
   const s = fnSigOf(p, res);
   const t = (x: Type | null) => printType(x ?? NEVER);
   return `(${s.words.map((w, i) => `${w}: ${t(s.params[i])}`).join(", ")}) => ${s.result === "unknown" ? "unknown" : t(s.result)}`;
+}
+
+/** Printed function type cut to `limit` code points, stopping type printing at the cut (f12 3.12 item 1, R440). */
+export function printFnTypeCut(p: A.Param, res: Resolution, limit: number): string {
+  const s = fnSigOf(p, res);
+  return cutWith(limit, (w) => {
+    w.w("(");
+    for (let i = 0; i < s.words.length; i++) {
+      if (i > 0) w.w(", ");
+      w.w(s.words[i]);
+      w.w(": ");
+      w.type(s.params[i] ?? NEVER);
+    }
+    w.w(") => ");
+    if (s.result === "unknown") w.w("unknown");
+    else w.type(s.result ?? NEVER);
+  });
 }
 
 /**

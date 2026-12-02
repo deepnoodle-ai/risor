@@ -1279,7 +1279,7 @@ var implemented = map[string]libFunc{
 		keys := r.sortedKeys(c)
 		out := make([]any, len(keys))
 		for i, k := range keys {
-			out[i] = k
+			out[i] = value.Valid(k)
 		}
 		return out
 	},
@@ -1296,7 +1296,7 @@ var implemented = map[string]libFunc{
 		out := make([]any, len(keys))
 		for i, k := range keys {
 			v, _ := value.Get(c.recv, k)
-			out[i] = map[string]any{"key": k, "value": v}
+			out[i] = map[string]any{"key": value.Valid(k), "value": v}
 		}
 		return out
 	},
@@ -1412,7 +1412,7 @@ func (r *run) pad(c *libCall, start bool) any {
 func (r *run) sortedKeys(c *libCall) []string {
 	n := value.Len(c.recv)
 	r.charge(c, fenv{c: c, n: int64(n), keyMap: c.recv})
-	return value.Keys(c.recv)
+	return value.KeysValid(c.recv)
 }
 
 // fixed writes the exact value of x rounded to d digits after the point,

@@ -911,6 +911,11 @@ When the hole is a string literal, the candidates are string values, kind
 | `lambda` | null; for a parameter with a function type (F17), its printed function type (`spec/packages/f17-recursion.md` 13.7) |
 | `namespace`, `literal`, `type` | null |
 
+1. **Detail length** (`15-build-rulings.md` R440). A candidate is matched
+   against the prefix before its `detail` is formatted. A `detail` longer than
+   256 code points is cut to its first 253 code points followed by `...`, as
+   `03-host.md` 3.8.3 cuts a parameter (stopping type printing at the cut).
+
 ### 3.13 Hover
 
 1. **The token.** Hover is about the token that holds the code point at the

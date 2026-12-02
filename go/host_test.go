@@ -699,3 +699,83 @@ func TestMapSpreadsCountedBeforeBuilt(t *testing.T) {
 	assert.Equal(t, m["k139"], any(9.0))
 	assert.Equal(t, runErr(t, limit(2*141), src, vars).Code, "allocation-exceeded")
 }
+
+// R439 (03-host.md 3.4.5 item 4): host map keys are normalized to well-formed
+// UTF-8 (and ordered by code point of the well-formed text) on every key path.
+func TestHostMapInvalidUTF8Keys(t *testing.T) {
+	fffd := string(rune(0xFFFD))
+	fffdABC := fffd + "abc"
+	m := map[string]any{"\xffabc": 1.0}
+	// U+FFFD sorts between 'a' (U+0061) and U+10000, whereas raw byte 0xff
+	// sorts after 0xf0 (\U00010000).
+	m2 := map[string]any{"\xff": 1.0, "\U00010000": 2.0, "a": 3.0}
+	env, err := risor.NewEnv(
+		risor.VarRecord("{m: map<int>, m2: map<int>}"),
+		risor.Groups("json"),
+	)
+	assert.NoError(t, err)
+	vars := risor.Map{"m": m, "m2": m2}
+
+	// JSONText and json.stringify / string / template agree.
+	jt, err := risor.JSONText(m)
+	assert.NoError(t, err)
+	assert.Equal(t, jt, `{"`+fffdABC+`":1}`)
+	assert.Equal(t, run(t, env, "json.stringify(m)", vars), any(jt))
+	assert.Equal(t, run(t, env, "string(m)", vars), any(jt))
+	assert.Equal(t, run(t, env, "`${m}`", vars), any(jt))
+
+	jt2, err := risor.JSONText(m2)
+	assert.NoError(t, err)
+	assert.Equal(t, jt2, `{"a":3,"`+fffd+`":1,"`+"\U00010000"+`":2}`)
+	assert.Equal(t, run(t, env, "json.stringify(m2)", vars), any(jt2))
+
+	// m.keys(), m.values(), m.entries() normalize keys and use valid order.
+	assert.Equal(t, run(t, env, "m.keys()", vars), any([]any{fffdABC}))
+	assert.Equal(t, run(t, env, "m2.keys()", vars), any([]any{"a", fffd, "\U00010000"}))
+	assert.Equal(t, run(t, env, "m2.values()", vars), any([]any{3.0, 1.0, 2.0}))
+	assert.Equal(t, run(t, env, "m.entries()", vars), any([]any{map[string]any{"key": fffdABC, "value": 1.0}}))
+	assert.Equal(t, run(t, env, "m2.entries().map(e => e.key)", vars), any([]any{"a", fffd, "\U00010000"}))
+
+	// Spreads and rest pattern produce well-formed keys.
+	spread := run(t, env, "{...m}", vars).(map[string]any)
+	assert.Equal(t, spread, map[string]any{fffdABC: 1.0})
+	rest := run(t, env, "const {...r} = m; r", vars).(map[string]any)
+	assert.Equal(t, rest, map[string]any{fffdABC: 1.0})
+
+	// mapValues passes well-formed key to callback and builds map with well-formed key.
+	mv := run(t, env, "m.mapValues((v, k) => k)", vars).(map[string]any)
+	assert.Equal(t, mv, map[string]any{fffdABC: fffdABC})
+	mv2 := run(t, env, "m2.mapValues((v, k) => `${k}=${v}`)", vars).(map[string]any)
+	assert.Equal(t, mv2[fffd], any(fffd+"=1"))
+
+	// Equality agrees in both directions.
+	assert.Equal(t, run(t, env, `m == {"`+fffdABC+`": 1}`, vars), any(true))
+	assert.Equal(t, run(t, env, `{"`+fffdABC+`": 1} == m`, vars), any(true))
+	assert.Equal(t, run(t, env, `m == {...m}`, vars), any(true))
+
+	// Conformance (Conform and ConformAll) reports well-formed extra keys in valid order.
+	emptyRec, err := env.ParseType("{}")
+	assert.NoError(t, err)
+	cerr := risor.Conform(m, emptyRec)
+	var ce *risor.Error
+	assert.True(t, errors.As(cerr, &ce))
+	assert.Equal(t, ce.Diagnostics[0].Path, []any{fffdABC})
+	ds := risor.ConformAll(m2, emptyRec, 10)
+	assert.Equal(t, len(ds), 3)
+	assert.Equal(t, ds[0].Path, []any{"a"})
+	assert.Equal(t, ds[1].Path, []any{fffd})
+	assert.Equal(t, ds[2].Path, []any{"\U00010000"})
+
+	// Decode normalizes keys into map, any, and struct extra-key diagnostics.
+	var dstMap map[string]int
+	assert.NoError(t, risor.Decode(m, &dstMap))
+	assert.Equal(t, dstMap, map[string]int{fffdABC: 1})
+	var dstAny any
+	assert.NoError(t, risor.Decode(m, &dstAny))
+	assert.Equal(t, dstAny, map[string]any{fffdABC: 1.0})
+	var dstStruct struct{}
+	err = risor.Decode(m, &dstStruct)
+	var re *risor.Error
+	assert.True(t, errors.As(err, &re))
+	assert.Equal(t, re.Diagnostics[0].Path, []any{fffdABC})
+}

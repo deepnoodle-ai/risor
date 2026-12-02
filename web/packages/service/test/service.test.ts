@@ -70,6 +70,14 @@ describe("describeSample", () => {
     assert.equal(typeOfJSON({ d: new Date(0), n: 1 }), "{d: any, n: int}");
     assert.deepEqual(describeSample({ user: { name: "a", note: undefined }, absent: undefined }).variables, { user: "{name: string}" });
   });
+
+  test("preserves __proto__ variable in describeSample (#14.2)", () => {
+    const sample = JSON.parse('{"__proto__": 1, "a": "x"}') as Record<string, unknown>;
+    const desc = describeSample(sample);
+    assert.equal(Object.hasOwn(desc.variables, "__proto__"), true);
+    assert.equal(desc.variables["__proto__"], "int");
+    assert.equal(desc.variables.a, "string");
+  });
 });
 
 describe("the JSON tree", () => {

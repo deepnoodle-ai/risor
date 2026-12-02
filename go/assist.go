@@ -269,17 +269,15 @@ func (e *Env) Complete(source string, pos Pos, opts ...CheckOption) (out Complet
 		if end > 0 && (all[end-1].Kind == syntax.Dot || all[end-1].Kind == syntax.OptDot) {
 			return out
 		}
-		items = a.namesContext(nil)
+		items = a.namesContext(nil, prefix)
 	} else {
 		a.analyze(prog, opts)
 		w := &walker{a: a, hole: syntax.Span{Start: hole.Start, End: hole.End}, isString: isString}
 		w.visit(prog, a.exp)
-		items = w.candidates(quote)
+		items = w.candidates(quote, prefix)
 	}
-	for _, it := range items {
-		if strings.HasPrefix(it.Label, prefix) {
-			out.Items = append(out.Items, it)
-		}
+	if len(items) > 0 {
+		out.Items = items
 	}
 	return out
 }
@@ -774,27 +772,27 @@ func (w *walker) visit(n syntax.Node, exp *types.Type) bool {
 	return false
 }
 
-// candidates are the candidates of the context found, before the prefix
-// filters them.
-func (w *walker) candidates(quote rune) []Candidate {
+// candidates are the candidates of the context found, filtered by prefix
+// before any candidate's detail is formatted (F12 3.12 item 1, R440).
+func (w *walker) candidates(quote rune, prefix string) []Candidate {
 	if !w.found {
 		return nil
 	}
 	a := w.a
 	switch w.ctx {
 	case "names":
-		return a.namesContext(w.inScope)
+		return a.namesContext(w.inScope, prefix)
 	case "keys":
-		return a.keysContext(w.mapNode, w.mapExp)
+		return a.keysContext(w.mapNode, w.mapExp, prefix)
 	case "members":
 		if id, ok := w.recv.(*syntax.Ident); ok && a.isNamespace(id.Name) && !bound(w.inScope, id.Name) {
-			return a.namespaceEntries(id.Name)
+			return a.namespaceEntries(id.Name, prefix)
 		}
-		return a.members(a.typeOf(w.recv))
+		return a.members(a.typeOf(w.recv), prefix)
 	case "types":
-		return a.typesContext(w.hole)
+		return a.typesContext(w.hole, prefix)
 	case "strings":
-		return a.stringsContext(w.strType, w.arm, w.hole, quote)
+		return a.stringsContext(w.strType, w.arm, w.hole, quote, prefix)
 	}
 	return nil
 }
@@ -831,9 +829,152 @@ func printed(t *types.Type) *string {
 	return strp(t.String())
 }
 
+const (
+	// detailMaxRunes is the maximum code points of a completion detail (F12
+	// 3.12 item 1, R440): longer details are cut to 253 code points + "...".
+	detailMaxRunes = 256
+	// detailMaxBytes holds at least detailMaxRunes+1 code points whenever the
+	// full text exceeds detailMaxRunes (each code point is at most 4 UTF-8 bytes).
+	detailMaxBytes = detailMaxRunes*4 + 4
+)
+
+func cutDetail(s string) string {
+	n := 0
+	cutAt := -1
+	for i := range s {
+		if n == detailMaxRunes-3 {
+			cutAt = i
+		}
+		if n == detailMaxRunes {
+			return s[:cutAt] + "..."
+		}
+		n++
+	}
+	return s
+}
+
+func detailText(s string) *string {
+	return strp(cutDetail(s))
+}
+
+func detailType(t *types.Type) *string {
+	if t == nil {
+		return nil
+	}
+	return strp(cutDetail(types.CutTextBytes(t, detailMaxBytes)))
+}
+
+// detailSig prints a signature for completion detail, stopping at
+// detailMaxBytes and cutting to detailMaxRunes code points.
+func detailSig(s *types.Sig) *string {
+	if s == nil {
+		return nil
+	}
+	var b strings.Builder
+	write := func(x string) {
+		if b.Len() < detailMaxBytes {
+			b.WriteString(x)
+		}
+	}
+	writeType := func(t *types.Type) {
+		if rem := detailMaxBytes - b.Len(); rem > 0 {
+			b.WriteString(types.CutTextBytes(t, rem))
+		}
+	}
+	write("(")
+	for i, p := range s.Params {
+		if b.Len() >= detailMaxBytes {
+			break
+		}
+		if i > 0 {
+			write(", ")
+		}
+		if p.Rest {
+			write("...")
+		}
+		write(p.Name)
+		if p.Optional {
+			write("?")
+		}
+		write(": ")
+		t := p.Type
+		if p.Rest {
+			t = types.List(t)
+		}
+		writeType(t)
+	}
+	write(") => ")
+	writeType(s.Result)
+	if s.Fails {
+		write(" !")
+	}
+	if len(s.Bounds) > 0 && b.Len() < detailMaxBytes {
+		vs := make([]string, 0, len(s.Bounds))
+		for v := range s.Bounds {
+			vs = append(vs, v)
+		}
+		sort.Strings(vs)
+		write(" where ")
+		for i, v := range vs {
+			if i > 0 {
+				write(", ")
+			}
+			write(v)
+			write(": ")
+			write(s.Bounds[v])
+		}
+	}
+	return printed0(cutDetail(b.String()))
+}
+
+// detailFnSig prints a function-typed parameter's signature for completion
+// detail, stopping at detailMaxBytes and cutting to detailMaxRunes code points.
+func (a *assist) detailFnSig(p *syntax.Param) *string {
+	if p == nil || p.Fn == nil || a.res == nil {
+		return nil
+	}
+	var b strings.Builder
+	write := func(x string) {
+		if b.Len() < detailMaxBytes {
+			b.WriteString(x)
+		}
+	}
+	writeAnn := func(pt *syntax.PType) {
+		rem := detailMaxBytes - b.Len()
+		if rem <= 0 {
+			return
+		}
+		if t, ok := a.res.AnnTypes[pt]; ok {
+			b.WriteString(types.CutTextBytes(t, rem))
+		} else {
+			b.WriteString("never")
+		}
+	}
+	write("(")
+	for i, q := range p.Fn.Params {
+		if b.Len() >= detailMaxBytes {
+			break
+		}
+		if i > 0 {
+			write(", ")
+		}
+		write(q.Name)
+		write(": ")
+		writeAnn(q.Type)
+	}
+	write(") => ")
+	if p.Fn.Result != nil {
+		writeAnn(p.Fn.Result)
+	} else {
+		write("unknown")
+	}
+	return strp(cutDetail(b.String()))
+}
+
 // namesContext is the names context (3.6): the names bound in scope, then
-// the environment's variables, functions and namespaces.
-func (a *assist) namesContext(scopes [][]binding) []Candidate {
+// the environment's variables, functions and namespaces, filtered by prefix
+// before formatting any detail (3.12 item 1).
+func (a *assist) namesContext(scopes [][]binding, prefix string) []Candidate {
 	var out []Candidate
 	seen := map[string]bool{}
 	add := func(c Candidate) {
@@ -845,7 +986,7 @@ func (a *assist) namesContext(scopes [][]binding) []Candidate {
 	}
 	for i := len(scopes) - 1; i >= 0; i-- {
 		for _, b := range scopes[i] {
-			if seen[b.name] {
+			if seen[b.name] || !strings.HasPrefix(b.name, prefix) {
 				continue
 			}
 			c := Candidate{Label: b.name, Kind: "name"}
@@ -853,30 +994,32 @@ func (a *assist) namesContext(scopes [][]binding) []Candidate {
 			case b.lambda:
 				c.Kind = "lambda"
 			case b.fn != nil:
-				c.Kind, c.Detail = "lambda", a.fnSig(b.fn)
+				c.Kind, c.Detail = "lambda", a.detailFnSig(b.fn)
 			default:
-				c.Detail = printed(a.slotType(b.key))
+				c.Detail = detailType(a.slotType(b.key))
 			}
 			add(c)
 		}
 	}
 	vars := make([]string, 0, len(a.e.vars))
 	for n := range a.e.vars {
-		vars = append(vars, n)
+		if !seen[n] && strings.HasPrefix(n, prefix) {
+			vars = append(vars, n)
+		}
 	}
 	sort.Strings(vars)
 	for _, n := range vars {
-		add(Candidate{Label: n, Kind: "variable", Detail: printed(a.e.varTypes[n])})
+		add(Candidate{Label: n, Kind: "variable", Detail: detailType(a.e.varTypes[n])})
 	}
 	var fns []Candidate
 	for n, en := range library.Functions {
-		if !a.e.removed[n] {
-			fns = append(fns, Candidate{Label: n, Kind: "function", Detail: strp(en.Signature)})
+		if !a.e.removed[n] && !seen[n] && strings.HasPrefix(n, prefix) {
+			fns = append(fns, Candidate{Label: n, Kind: "function", Detail: detailText(en.Signature)})
 		}
 	}
 	for n, f := range a.e.funcs {
-		if f.ns == "" {
-			fns = append(fns, Candidate{Label: n, Kind: "function", Detail: printed0(sigText(a.e.hostSigs[n]))})
+		if f.ns == "" && !seen[n] && strings.HasPrefix(n, prefix) {
+			fns = append(fns, Candidate{Label: n, Kind: "function", Detail: detailSig(a.e.hostSigs[n])})
 		}
 	}
 	sort.SliceStable(fns, func(i, j int) bool { return fns[i].Label < fns[j].Label })
@@ -885,10 +1028,12 @@ func (a *assist) namesContext(scopes [][]binding) []Candidate {
 	}
 	nss := map[string]bool{}
 	for g := range a.e.groups {
-		nss[g] = true
+		if strings.HasPrefix(g, prefix) {
+			nss[g] = true
+		}
 	}
 	for _, f := range a.e.funcs {
-		if f.ns != "" {
+		if f.ns != "" && strings.HasPrefix(f.ns, prefix) {
 			nss[f.ns] = true
 		}
 	}
@@ -938,24 +1083,30 @@ func sortedKeys(m map[string]bool) []string {
 	return out
 }
 
-// namespaceEntries are the entries of a namespace (3.8).
-func (a *assist) namespaceEntries(ns string) []Candidate {
+// namespaceEntries are the entries of a namespace (3.8), filtered by prefix.
+func (a *assist) namespaceEntries(ns, prefix string) []Candidate {
 	var out []Candidate
 	if a.e.groups[ns] {
 		for n, en := range library.GroupFunctions {
 			if library.Namespace(n) == ns && !a.e.removed[n] {
-				out = append(out, Candidate{Label: strings.TrimPrefix(n, ns+"."), Kind: "function", Detail: strp(en.Signature)})
+				label := strings.TrimPrefix(n, ns+".")
+				if strings.HasPrefix(label, prefix) {
+					out = append(out, Candidate{Label: label, Kind: "function", Detail: detailText(en.Signature)})
+				}
 			}
 		}
 		for n, en := range library.Constants {
 			if library.Namespace(n) == ns && !a.e.removed[n] {
-				out = append(out, Candidate{Label: strings.TrimPrefix(n, ns+"."), Kind: "constant", Detail: strp(en.Type)})
+				label := strings.TrimPrefix(n, ns+".")
+				if strings.HasPrefix(label, prefix) {
+					out = append(out, Candidate{Label: label, Kind: "constant", Detail: detailText(en.Type)})
+				}
 			}
 		}
 	}
 	for n, f := range a.e.funcs {
-		if f.ns == ns {
-			out = append(out, Candidate{Label: f.name, Kind: "function", Detail: printed0(sigText(a.e.hostSigs[n]))})
+		if f.ns == ns && strings.HasPrefix(f.name, prefix) {
+			out = append(out, Candidate{Label: f.name, Kind: "function", Detail: detailSig(a.e.hostSigs[n])})
 		}
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].Label < out[j].Label })
@@ -965,8 +1116,9 @@ func (a *assist) namespaceEntries(ns string) []Candidate {
 	return out
 }
 
-// members are the fields and the methods of a receiver's type (3.7).
-func (a *assist) members(r *types.Type) []Candidate {
+// members are the fields and the methods of a receiver's type (3.7), filtered
+// by prefix before formatting any detail.
+func (a *assist) members(r *types.Type, prefix string) []Candidate {
 	if r == nil {
 		return nil
 	}
@@ -978,7 +1130,7 @@ func (a *assist) members(r *types.Type) []Candidate {
 	fields := map[string]*types.Type{}
 	for _, rec := range types.Variants(r) {
 		for _, f := range rec.Fields {
-			if !value.IsWord(f.Key) {
+			if !value.IsWord(f.Key) || !strings.HasPrefix(f.Key, prefix) {
 				continue
 			}
 			if t, ok := fields[f.Key]; ok {
@@ -994,17 +1146,10 @@ func (a *assist) members(r *types.Type) []Candidate {
 	}
 	sort.Strings(keys)
 	for _, k := range keys {
-		out = append(out, Candidate{Label: k, Kind: "field", Detail: printed(fields[k]), Insert: k})
+		out = append(out, Candidate{Label: k, Kind: "field", Detail: detailType(fields[k]), Insert: k})
 	}
 	methods := map[string]*string{}
 	var order []string
-	addMethod := func(name string, detail *string) {
-		if _, ok := methods[name]; ok {
-			return
-		}
-		methods[name] = detail
-		order = append(order, name)
-	}
 	var kinds []value.Kind
 	if r.HasString() {
 		kinds = append(kinds, value.String)
@@ -1017,11 +1162,15 @@ func (a *assist) members(r *types.Type) []Candidate {
 	}
 	for _, k := range kinds {
 		for _, name := range methodNames(k) {
+			if _, seen := methods[name]; seen || !strings.HasPrefix(name, prefix) {
+				continue
+			}
 			en, ok := library.Method(k, name)
 			if !ok || a.e.removed[en.EntryName()] {
 				continue
 			}
-			addMethod(name, strp(en.Signature))
+			methods[name] = detailText(en.Signature)
+			order = append(order, name)
 		}
 	}
 	ops := append([]string(nil), r.OpaqueNames()...)
@@ -1033,11 +1182,14 @@ func (a *assist) members(r *types.Type) []Candidate {
 		}
 		var ms []string
 		for m := range o.methods {
-			ms = append(ms, m)
+			if _, seen := methods[m]; !seen && strings.HasPrefix(m, prefix) {
+				ms = append(ms, m)
+			}
 		}
 		sort.Strings(ms)
 		for _, m := range ms {
-			addMethod(m, printed0(sigText(a.e.methodSigs[tn][m])))
+			methods[m] = detailSig(a.e.methodSigs[tn][m])
+			order = append(order, m)
 		}
 	}
 	sort.Strings(order)
@@ -1061,8 +1213,8 @@ func methodNames(k value.Kind) []string {
 }
 
 // keysContext lists the keys of a map's expected records that it does not
-// write yet (3.9 items 1 and 2).
-func (a *assist) keysContext(m *syntax.Map, exp *types.Type) []Candidate {
+// write yet (3.9 items 1 and 2), filtered by prefix before formatting details.
+func (a *assist) keysContext(m *syntax.Map, exp *types.Type, prefix string) []Candidate {
 	written := map[string]bool{}
 	for _, x := range m.Entries {
 		if en, ok := x.(*syntax.Entry); ok && en.KeyForm != syntax.KeyComputed && en.Key != syntax.HoleText {
@@ -1072,7 +1224,7 @@ func (a *assist) keysContext(m *syntax.Map, exp *types.Type) []Candidate {
 	keys := map[string]*types.Type{}
 	for _, rec := range types.Variants(exp) {
 		for _, f := range rec.Fields {
-			if written[f.Key] {
+			if written[f.Key] || !strings.HasPrefix(f.Key, prefix) {
 				continue
 			}
 			if t, ok := keys[f.Key]; ok {
@@ -1088,7 +1240,7 @@ func (a *assist) keysContext(m *syntax.Map, exp *types.Type) []Candidate {
 		if !value.IsWord(k) {
 			ins = value.QuoteJSON(k)
 		}
-		out = append(out, Candidate{Label: k, Kind: "key", Detail: printed(keys[k]), Insert: ins})
+		out = append(out, Candidate{Label: k, Kind: "key", Detail: detailType(keys[k]), Insert: ins})
 	}
 	return out
 }
@@ -1104,16 +1256,22 @@ func sortedTypeKeys(m map[string]*types.Type) []string {
 
 // typesContext is the types context (3.10). With package F16, the names
 // of the type lines that end before the hole are candidates too (F16 7.2).
-func (a *assist) typesContext(hole syntax.Span) []Candidate {
+func (a *assist) typesContext(hole syntax.Span, prefix string) []Candidate {
 	names := map[string]bool{}
 	for _, w := range []string{"any", "bool", "float", "int", "map", "never", "null", "string"} {
-		names[w] = true
+		if strings.HasPrefix(w, prefix) {
+			names[w] = true
+		}
 	}
 	for _, d := range a.e.named {
-		names[d.name] = true
+		if strings.HasPrefix(d.name, prefix) {
+			names[d.name] = true
+		}
 	}
 	for n := range a.e.opaque {
-		names[n] = true
+		if strings.HasPrefix(n, prefix) {
+			names[n] = true
+		}
 	}
 	if a.prog != nil {
 		// In the type of a type line, every type line is a candidate, its
@@ -1129,7 +1287,7 @@ func (a *assist) typesContext(hole syntax.Span) []Candidate {
 			// Elsewhere, a line that ends before the hole. The repair's
 			// tokens stand at the hole, so a line whose type is the hole
 			// may end there too (F16 7.2 item 1).
-			if inLine || t.Span.End <= hole.Start {
+			if (inLine || t.Span.End <= hole.Start) && strings.HasPrefix(t.Name, prefix) {
 				names[t.Name] = true
 			}
 		}
@@ -1142,7 +1300,7 @@ func (a *assist) typesContext(hole syntax.Span) []Candidate {
 }
 
 // stringsContext is the strings context (3.11).
-func (a *assist) stringsContext(t *types.Type, m *syntax.Match, hole syntax.Span, quote rune) []Candidate {
+func (a *assist) stringsContext(t *types.Type, m *syntax.Match, hole syntax.Span, quote rune, prefix string) []Candidate {
 	if t == nil || t.IsAny() {
 		return nil
 	}
@@ -1163,7 +1321,7 @@ func (a *assist) stringsContext(t *types.Type, m *syntax.Match, hole syntax.Span
 	}
 	var out []Candidate
 	for _, s := range t.Lits() {
-		if listed[s] {
+		if listed[s] || !strings.HasPrefix(s, prefix) {
 			continue
 		}
 		out = append(out, Candidate{Label: s, Kind: "literal", Insert: stringContent(s, quote)})

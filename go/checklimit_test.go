@@ -362,3 +362,25 @@ func TestStopWhileResultAssembled(t *testing.T) {
 	assert.NoError(t, err)
 	assert.True(t, env.Hover(src, risor.Pos{Line: 1, Column: 2}) != nil)
 }
+
+// Cancellation and check deadline are tested before host cap limits such as
+// ChainOver, so a pre-cancelled context on a program over the chain limit
+// reports cancelled rather than chain.
+func TestCheckCancelBeforeChainLimit(t *testing.T) {
+	env, err := risor.NewEnv(risor.Limits{Chain: 2})
+	assert.NoError(t, err)
+	x, err := risor.Parse("1 + 2 + 3 + 4")
+	assert.NoError(t, err)
+
+	done, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err = env.CheckContext(done, x)
+	stopped(t, err, "cancelled")
+	_, err = env.CompileContext(done, x)
+	stopped(t, err, "cancelled")
+
+	zero, err := env.With(risor.Limits{CheckDeadline: risor.ZeroLimit})
+	assert.NoError(t, err)
+	_, err = zero.Check(x)
+	stopped(t, err, "deadline")
+}

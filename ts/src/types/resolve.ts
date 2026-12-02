@@ -2,6 +2,7 @@
 // then depth, the count of variants (f05 2.6) and size. Used in every compile, the static rules alone included.
 
 import type { Span } from "../syntax/source.ts";
+import { tick } from "./budget.ts";
 import type { TypeNode } from "./typetext.ts";
 import { depth, findTag, fromNode, isAny, PairLimit, SIZE_LIMIT, typeSize, TypeError as RuleError, unionParts, VARIANT_LIMIT, variantsOf, variantsOver } from "./type.ts";
 import type { FromContext, Type } from "./type.ts";
@@ -26,6 +27,7 @@ export type Resolved = { ok: true; type: Type } | { ok: false; diagnostics: Type
 export function undefinedNames(node: TypeNode, spans: ReadonlyMap<TypeNode, Span>, defined: (name: string) => boolean): TypeDiag[] {
   const out: TypeDiag[] = [];
   const visit = (n: TypeNode): void => {
+    tick();
     switch (n.t) {
       case "name":
         if (!defined(n.name)) out.push({ code: "undefined-name", span: spans.get(n)!, template: "type", params: { name: n.name } });
@@ -64,6 +66,7 @@ export function resolveText(node: TypeNode, typeSpan: Span, spans: ReadonlyMap<T
     const unions: TypeDiag[] = [];
     // `guarded`: inside a list's element, a field, a rest or a map's value (f17 12.1).
     const visit = (n: TypeNode, guarded: boolean): boolean => {
+      tick();
       switch (n.t) {
         case "list": return visit(n.elem, true);
         case "map": return visit(n.rest, true);

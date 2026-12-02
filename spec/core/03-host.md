@@ -453,6 +453,10 @@ with `==`, use them as keys and render them, as any text.
    by item 1. A binding that takes UTF-16 text decodes it by item 2. Positions
    are counted in the decoded text (3.7.7), and so is its size
    (`01-language.md` 2.1 item 4).
+4. **Host map keys.** Items 1 and 2 apply to host map keys on every key path
+   (`keys`, `entries`, spreads, `json.stringify`, `JSONText`, equality,
+   conformance, and decode), ordered by code point of their well-formed text
+   (`15-build-rulings.md` R439).
 
 ### 3.4.6 Opaque values
 

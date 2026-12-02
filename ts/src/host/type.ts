@@ -18,7 +18,7 @@ import * as T from "../types/type.ts";
 import type { Alts, Rec } from "../types/type.ts";
 import { CANNOT_ENTER, conformAllWalk } from "../eval/conform.ts";
 import { messageOf, RunFailure } from "../eval/failure.ts";
-import { ABSENT, BAD_NUMBER, Classifier, DEFAULT_CLASSIFIER, compareText, mapGet, mapKeysWithin, readHost } from "../value/value.ts";
+import { ABSENT, BAD_NUMBER, Classifier, DEFAULT_CLASSIFIER, compareText, mapGet, readHost, sortedMapKeysWithin } from "../value/value.ts";
 import { declareError, RisorError } from "./error.ts";
 import type { OpaqueOf, RecordOf } from "./infer.ts";
 import type { StandardSchemaV1 } from "./standard.ts";
@@ -121,14 +121,16 @@ function plainOf(
     // 1 + n and the size of each key, charged as the keys are read: a map that
     // cannot fit is refused before the rest of its keys are read.
     if (!charge(1)) return undefined;
-    const keys = mapKeysWithin(x as object, COPY_LIMIT - state.units, (key) => 1 + Math.floor(key.length / 64));
+    const mk = sortedMapKeysWithin(x as object, COPY_LIMIT - state.units, (key) => 1 + Math.floor(key.length / 64));
     // A map refused by its keys passes the limit: charging all it would need gives the one issue.
-    if (keys === null) return charge(Infinity), undefined;
-    if (!charge(keys.reduce((n, key) => n + Math.floor(key.length / 64), keys.length))) return undefined;
+    if (mk === null) return charge(Infinity), undefined;
+    if (!charge(mk.keys.reduce((n, key) => n + Math.floor(key.length / 64), mk.keys.length))) return undefined;
     const o: Record<string, unknown> = {};
-    for (const key of keys) {
+    for (let i = 0; i < mk.keys.length; i++) {
       if (issues.length >= MAX_ISSUES || state.stopped) break;
-      const e = mapGet(x as object, key);
+      const key = mk.keys[i];
+      const raw = mk.raw === null ? key : mk.raw[i];
+      const e = mapGet(x as object, raw);
       // defineProperty keeps a "__proto__" key as an own property.
       if (e !== ABSENT) {
         path.push(key);

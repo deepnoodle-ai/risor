@@ -163,11 +163,12 @@ func mapValues(r *run, c *libCall) any {
 	n := value.Len(c.recv)
 	f := fenv{c: c, n: int64(n), keyMap: c.recv}
 	r.libSteps(c, f, 2*int64(n))
-	keys := value.Keys(c.recv)
+	keys := value.KeysValid(c.recv)
 	out := make(map[string]any, n)
 	for i, k := range keys {
 		v, _ := value.Get(c.recv, k)
 		v = r.read(v, c.span)
+		vk := value.Valid(k)
 		r.step(2)
 		c.idx = i // F8 4.2 item 2: the key's position
 		r.enterCall(c.measure)
@@ -176,9 +177,9 @@ func mapValues(r *run, c *libCall) any {
 			lam.bind(r, 0, v, true)
 		}
 		if lam.nparams > 1 {
-			lam.bind(r, 1, k, true)
+			lam.bind(r, 1, vk, true)
 		}
-		out[k] = lam.body(r)
+		out[vk] = lam.body(r)
 		r.depth -= c.measure
 	}
 	r.libUnits(c, f)

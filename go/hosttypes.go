@@ -387,12 +387,40 @@ func (d *deriver) derive(rt reflect.Type) (*types.Type, error) {
 	return nil, fmt.Errorf("no rule of the binding covers %v", rt)
 }
 
+// errOpaquePointer is the error of two or more pointer levels over an opaque
+// type (F1 6.2 item 8, R438). TypeOf reports it as bad-type; Func and Methods
+// report it as bad-signature.
+var errOpaquePointer = errors.New("opaque types take at most one pointer level")
+
+// isOpaquePointerChain reports whether rt has two or more pointer levels over
+// an opaque type (whether T or *T implements Opaque).
+func isOpaquePointerChain(rt reflect.Type) bool {
+	if rt.Kind() != reflect.Pointer || rt.Elem().Kind() != reflect.Pointer {
+		return false
+	}
+	seen := map[reflect.Type]bool{rt: true}
+	for cur := rt.Elem(); cur.Kind() == reflect.Pointer; cur = cur.Elem() {
+		if seen[cur] {
+			return false
+		}
+		seen[cur] = true
+		if cur.Implements(opaqueIface) || cur.Elem().Implements(opaqueIface) {
+			return true
+		}
+	}
+	return false
+}
+
 // pointer derives *T as T or null (R411): a nil pointer is presented as
 // null, whatever *T implements. When *T implements Opaque and T does not,
 // T is the opaque name, asked of the nil pointer; when *T implements
 // encoding.TextMarshaler and T implements neither interface, T is string.
-// Otherwise T is derived by the rows, from T.
+// Otherwise T is derived by the rows, from T. Two or more pointer levels over
+// an opaque type are refused (F1 6.2 item 8, R438).
 func (d *deriver) pointer(rt reflect.Type) (*types.Type, error) {
+	if isOpaquePointerChain(rt) {
+		return nil, errOpaquePointer
+	}
 	el, elem := (*types.Type)(nil), rt.Elem()
 	switch {
 	case rt.Implements(opaqueIface) && !elem.Implements(opaqueIface):

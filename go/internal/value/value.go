@@ -606,6 +606,37 @@ func sortValid(keys []string) []string {
 	return out
 }
 
+// MapLookupValid looks up key k (possibly ill-formed UTF-8) in map b under
+// normalized UTF-8 key equivalence (03-host.md 3.4.5 item 4, R439). index
+// caches Valid(bk) -> bk for invalid keys of b across lookups on b.
+func MapLookupValid(b any, k string, index *map[string]string) (any, bool) {
+	if v, ok := Get(b, k); ok {
+		return v, true
+	}
+	vk := Valid(k)
+	if vk != k {
+		if v, ok := Get(b, vk); ok {
+			return v, true
+		}
+	}
+	if !strings.ContainsRune(vk, utf8.RuneError) {
+		return nil, false
+	}
+	if *index == nil {
+		m := map[string]string{}
+		ForEachKey(b, func(bk string) {
+			if !utf8.ValidString(bk) {
+				m[Valid(bk)] = bk
+			}
+		})
+		*index = m
+	}
+	if bk, ok := (*index)[vk]; ok {
+		return Get(b, bk)
+	}
+	return nil, false
+}
+
 // ForEachKey calls fn for each key of a map, in no particular order.
 func ForEachKey(v any, fn func(k string)) {
 	if m, ok := v.(map[string]any); ok {
@@ -678,24 +709,64 @@ func WeightTo(s string, limit int64) (int64, bool) {
 	return w, w <= limit
 }
 
-// weigh counts the weight of s from byte i, a code point's start, to byte
-// end or just past it. It gives the weight and the byte where it stopped.
+// weigh counts the weight of s (as normalized UTF-8 by ReplaceInvalid,
+// 03-host.md 3.4.5, R439) from byte i, a code point or maximal subpart start,
+// to byte end or just past it. It gives the weight and the byte where it
+// stopped.
 func weigh(s string, i, end int) (int64, int) {
 	var w int64
 	for i < end {
 		c := s[i]
-		switch {
-		case c < 0x80:
+		if c < 0x80 {
 			i++
-		case c < 0xE0:
-			i += 2
-		case c < 0xF0:
-			i += 3
+			w++
+			continue
+		}
+		n, lo, hi := 0, byte(0x80), byte(0xBF)
+		switch {
+		case c >= 0xC2 && c <= 0xDF:
+			n = 1
+		case c == 0xE0:
+			n, lo = 2, 0xA0
+		case c >= 0xE1 && c <= 0xEC, c == 0xEE, c == 0xEF:
+			n = 2
+		case c == 0xED:
+			n, hi = 2, 0x9F
+		case c == 0xF0:
+			n, lo = 3, 0x90
+		case c >= 0xF1 && c <= 0xF3:
+			n = 3
+		case c == 0xF4:
+			n, hi = 3, 0x8F
 		default:
-			i += 4
+			i++
+			w++
+			continue
+		}
+		j := i + 1
+		ok := true
+		for k := 0; k < n; k++ {
+			if j >= len(s) {
+				ok = false
+				break
+			}
+			d := s[j]
+			l, h := byte(0x80), byte(0xBF)
+			if k == 0 {
+				l, h = lo, hi
+			}
+			if d < l || d > h {
+				ok = false
+				break
+			}
+			j++
+		}
+		i = j
+		if ok && n == 3 {
+			w += 2
+		} else {
 			w++
 		}
-		w++
 	}
 	return w, i
 }
@@ -994,8 +1065,9 @@ func Equal(a, b any) bool {
 		if Len(a) != Len(b) {
 			return false
 		}
-		for _, k := range Keys(a) {
-			bv, ok := Get(b, k)
+		var bIdx map[string]string
+		for _, k := range KeysValid(a) {
+			bv, ok := MapLookupValid(b, k, &bIdx)
 			if !ok {
 				return false
 			}
@@ -1039,12 +1111,12 @@ func Debug(v any) string {
 	case Map:
 		var b strings.Builder
 		b.WriteByte('{')
-		for i, k := range Keys(v) {
+		for i, k := range KeysValid(v) {
 			if i > 0 {
 				b.WriteByte(',')
 			}
 			x, _ := Get(v, k)
-			b.WriteString(QuoteJSON(k) + ":" + Debug(x))
+			b.WriteString(QuoteJSON(Valid(k)) + ":" + Debug(x))
 		}
 		b.WriteByte('}')
 		return b.String()

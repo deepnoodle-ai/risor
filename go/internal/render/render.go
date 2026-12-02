@@ -395,11 +395,11 @@ func (w *dataWriter) walk(v any, depth int) bool {
 			return false
 		}
 		w.b.WriteByte('{')
-		for i, k := range value.Keys(v) {
+		for i, k := range value.KeysValid(v) {
 			if i > 0 {
 				w.b.WriteByte(',')
 			}
-			if !w.str(k) {
+			if !w.str(value.Valid(k)) {
 				return false
 			}
 			w.b.WriteByte(':')

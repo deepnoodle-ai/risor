@@ -6,7 +6,7 @@
 
 import { isAny, isNever, printCut, tagSetOf, unfold } from "../types/type.ts";
 import type { Alts, Rec, Type, Union } from "../types/type.ts";
-import { ABSENT, BAD_NUMBER, Classifier, compareText, mapGet, mapKeys, readHost, size, div64, wellFormed } from "../value/value.ts";
+import { ABSENT, BAD_NUMBER, Classifier, compareText, mapGet, readHost, size, sortedMapKeys, div64, wellFormed } from "../value/value.ts";
 
 /** The value of `found` for a host number that cannot enter the language (f04 4.4 item 3). */
 export const CANNOT_ENTER: unique symbol = Symbol("a number that cannot enter");
@@ -213,26 +213,35 @@ class Walker {
       if (f !== null) return f;
     }
     if (isAny(r.rest)) return null;
-    const keys = mapKeys(m);
-    if (keys.length - present === 0) return null;
-    const others = keys.filter((x) => !r.fields.has(x)).sort(compareText);
+    const mk = sortedMapKeys(m);
+    if (mk.keys.length - present === 0) return null;
+    const othersWf: string[] = [];
+    const othersRaw: string[] = [];
     let together = 0;
-    for (const x of others) together += x.length;
+    for (let i = 0; i < mk.keys.length; i++) {
+      const wf = mk.keys[i];
+      const raw = mk.raw === null ? wf : mk.raw[i];
+      if (!r.fields.has(raw)) {
+        othersWf.push(wf);
+        othersRaw.push(raw);
+        together += wf.length;
+      }
+    }
     const sz = div64(together);
     if (isNever(r.rest)) {
       // An exact record (4.3 step 4).
-      ctx.charge(others.length + sz);
-      this.path.push(others[0]);
-      const f = this.fail("extra", { key: others[0] });
+      ctx.charge(othersWf.length + sz);
+      this.path.push(othersWf[0]);
+      const f = this.fail("extra", { key: othersWf[0] });
       this.path.pop();
       return f;
     }
     // Another rest (4.3 step 5): every other key, each to its end.
     ctx.charge(sz);
     let first: ConformFailure | null = null;
-    for (const x of others) {
-      this.path.push(x);
-      const f = this.test(mapGet(m, x), r.rest);
+    for (let i = 0; i < othersWf.length; i++) {
+      this.path.push(othersWf[i]);
+      const f = this.test(mapGet(m, othersRaw[i]), r.rest);
       this.path.pop();
       if (f !== null && first === null) first = f;
     }
@@ -395,16 +404,28 @@ export function conformAllWalk(v: unknown, t: Type, cls: Classifier, max: number
       at(key, () => all(val, fl.type, true));
     }
     if (isAny(r.rest) || full()) return;
-    const others = mapKeys(m).filter((x) => !r.fields.has(x)).sort(compareText);
+    const mk = sortedMapKeys(m);
+    const othersWf: string[] = [];
+    const othersRaw: string[] = [];
+    let together = 0;
+    for (let i = 0; i < mk.keys.length; i++) {
+      const wf = mk.keys[i];
+      const raw = mk.raw === null ? wf : mk.raw[i];
+      if (!r.fields.has(raw)) {
+        othersWf.push(wf);
+        othersRaw.push(raw);
+        together += wf.length;
+      }
+    }
     const exact = isNever(r.rest);
     // f08 6.4 step 2: the other keys, charged as f04 4.3 steps 4 and 5 charge them.
-    let together = 0;
-    for (const x of others) together += x.length;
-    meter.charge((exact ? others.length : 0) + div64(together));
-    for (const key of others) {
+    meter.charge((exact ? othersWf.length : 0) + div64(together));
+    for (let i = 0; i < othersWf.length; i++) {
       if (full()) return;
+      const key = othersWf[i];
+      const raw = othersRaw[i];
       if (exact) at(key, () => add("extra", { key }));
-      else at(key, () => all(mapGet(m, key), r.rest));
+      else at(key, () => all(mapGet(m, raw), r.rest));
     }
   };
   try {

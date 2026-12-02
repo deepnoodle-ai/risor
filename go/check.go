@@ -465,6 +465,14 @@ func (e *Env) analyze(ctx context.Context, x *Expr, names *static.Names, varName
 			}
 		}
 	}
+	// Test cancellation and check deadline before host cap limits (ChainOver)
+	// so a pre-cancelled context or elapsed deadline reports cancelled/deadline
+	// rather than chain.
+	if checked {
+		if tmpl := m.Stopped(); tmpl != "" {
+			return nil, nil, &Error{Diagnostics: []Diagnostic{stoppedDiag(tmpl)}}
+		}
+	}
 	// A host's lower chain length: a chain past it is the one diagnostic of
 	// the check, tested before any other rule (05-types.md 20.9). The parse
 	// applied 256; without a check that is the only limit.

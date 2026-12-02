@@ -2125,20 +2125,38 @@ pub enum FiniteValue {
 
 /// The text of a type as it is written: whole, or up to a number of code
 /// points. Past that number a write fails, and the printing stops there, so
-/// a large type is not written whole to be cut (issue #752).
-struct Text {
+/// a large type is not written whole to be cut (issue #752, R440).
+pub(crate) struct Text {
     s: String,
     /// The code points that may still be written; `None` for no limit.
     left: Option<usize>,
 }
 
 /// A write that fails once the text is full.
-type Put = Result<(), ()>;
+pub(crate) type Put = Result<(), ()>;
 
 impl Text {
+    pub(crate) fn unlimited() -> Self {
+        Self {
+            s: String::new(),
+            left: None,
+        }
+    }
+
+    pub(crate) fn limited(limit: usize) -> Self {
+        Self {
+            s: String::new(),
+            left: Some(limit),
+        }
+    }
+
+    pub(crate) fn finish(self) -> String {
+        self.s
+    }
+
     /// A write; it fails once the text is full, and past the check deadline
     /// (`05-types.md` 20.8 item 3), so printing stops there.
-    fn put(&mut self, x: &str) -> Put {
+    pub(crate) fn put(&mut self, x: &str) -> Put {
         if tick() {
             return Err(());
         }
@@ -2154,6 +2172,11 @@ impl Text {
             *left -= 1;
         }
         Ok(())
+    }
+
+    /// Write a type into this text, stopping once full.
+    pub(crate) fn ty(&mut self, t: &Ty) -> Put {
+        write_ty(t, self)
     }
 
     /// A string in its JSON form (`01-language.md` 12).
@@ -2200,24 +2223,24 @@ fn parts(t: &Ty) -> usize {
 }
 
 pub fn print(t: &Ty) -> String {
-    let mut out = Text {
-        s: String::new(),
-        left: None,
-    };
+    let mut out = Text::unlimited();
     let _ = write_ty(t, &mut out);
-    out.s
+    out.finish()
+}
+
+/// The type text up to `limit` code points: printing stops once `limit`
+/// code points have been written (issue #752, R440).
+pub fn print_limit(t: &Ty, limit: usize) -> String {
+    let mut out = Text::limited(limit);
+    let _ = write_ty(t, &mut out);
+    out.finish()
 }
 
 /// The type text up to its 65th code point: all that the cut of a
 /// parameter of a message reads (`03-host.md` 3.8.3), which keeps the first
 /// 61 code points of a text longer than 64.
 pub fn print_short(t: &Ty) -> String {
-    let mut out = Text {
-        s: String::new(),
-        left: Some(65),
-    };
-    let _ = write_ty(t, &mut out);
-    out.s
+    print_limit(t, 65)
 }
 
 fn write_ty(t: &Ty, o: &mut Text) -> Put {

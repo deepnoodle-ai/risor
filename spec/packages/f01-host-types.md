@@ -720,6 +720,10 @@ first that applies gives the type.
    instead, `Var("s", "Session")`. A nil pointer there breaks the declared
    type (`03-host.md` 3.4.8), and the run fails where it reads it with class
    `environment`.
+8. **At most one pointer level over an opaque type** (`15-build-rulings.md`
+   R438). `**T` and deeper indirections over an opaque type (whether `T` or
+   `*T` implements `Opaque`) are refused when the environment is built:
+   `bad-type` in `TypeOf`, `bad-signature` in `Func` and `Methods`.
 
 ### 6.3 Rust (binding rules)
 

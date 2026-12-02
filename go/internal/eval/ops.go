@@ -3,7 +3,6 @@ package eval
 import (
 	"math"
 	"math/bits"
-	"sort"
 	"strings"
 
 	"github.com/deepnoodle-ai/risor/go/v3/internal/messages"
@@ -722,13 +721,14 @@ func (r *run) mapEqual(a, b any, sp syntax.Span) bool {
 		}
 	})
 	if nested {
-		sort.Strings(keys)
+		keys = value.KeysValid(a)
 	}
 	r.step(w / 64)
 	eq := true
+	var bIdx map[string]string
 	for _, k := range keys {
 		r.step(1)
-		bv, ok := value.Get(b, k)
+		bv, ok := value.MapLookupValid(b, k, &bIdx)
 		if !ok {
 			eq = false
 			continue
@@ -1049,7 +1049,7 @@ func (b *renderer) json(v any) {
 		if !b.paid() {
 			r.enterWalk()
 		}
-		keys := value.Keys(v)
+		keys := value.KeysValid(v)
 		if !b.paid() {
 			n := int64(len(keys))
 			var w int64
@@ -1063,7 +1063,7 @@ func (b *renderer) json(v any) {
 			if i > 0 {
 				b.write(",")
 			}
-			b.quote(k)
+			b.quote(value.Valid(k))
 			b.write(":")
 			x, _ := value.Get(v, k)
 			b.json(r.read(x, b.span))

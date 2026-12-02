@@ -6,7 +6,7 @@
 
 import type * as A from "../syntax/ast.ts";
 import type { Env, Expected } from "../host/api.ts";
-import { envAssistCheck, envCheckDeadlineMs, envDocOf, envExpectedType, envOf, printSignature } from "../host/api.ts";
+import { envAssistCheck, envCheckDeadlineMs, envDocOf, envExpectedType, envOf, printSignature, printSignatureCut } from "../host/api.ts";
 import { CheckStop, tickNow, withCheckBudget } from "../types/budget.ts";
 import { ChainError } from "../syntax/chains.ts";
 import { ParseError } from "../syntax/diagnostic.ts";
@@ -17,13 +17,13 @@ import type { LineSpan, Position, Span } from "../syntax/source.ts";
 import { HOLE } from "../syntax/token.ts";
 import type { Token } from "../syntax/token.ts";
 import { FUNCTIONS, GROUP_CONSTANTS, GROUP_FUNCTIONS, METHODS } from "../library/registry.ts";
-import { fromNode, isAny, isNever, join, joinAll, nonnull, opaque, PairLimit, printType, printUnfolded, soleRef, unfold } from "../types/type.ts";
+import { fromNode, isAny, isNever, join, joinAll, nonnull, opaque, PairLimit, printCut, printType, printUnfolded, soleRef, unfold } from "../types/type.ts";
 import type { TypeNode } from "../types/typetext.ts";
 import type { Alts, Rec, Type } from "../types/type.ts";
 import type { Resolution } from "../eval/static.ts";
 import type { CheckResult } from "../types/check.ts";
-import { printFnType } from "../types/check.ts";
-import { compareText } from "../value/value.ts";
+import { printFnType, printFnTypeCut } from "../types/check.ts";
+import { compareText, cutText } from "../value/value.ts";
 import { GROUP_LIBRARY } from "../generated/library-groups.ts";
 import { MATH_LIBRARY } from "../generated/library-math.ts";
 
@@ -55,6 +55,8 @@ export interface HoverResult {
 
 const WORD = /[A-Za-z0-9_]/;
 const FAR = 1 << 30;
+/** The most code points of a completion candidate's `detail` (f12 3.12 item 1, R440). */
+const DETAIL_LIMIT = 256;
 
 // ---- the cut and the repair (f12 3.2, 3.3) -------------------------------------
 
@@ -425,10 +427,10 @@ function records(t: Type): Rec[] {
   return [a.map];
 }
 
-/** The keys the records list, each with the Join of its field types. */
-function keysOf(recs: Rec[]): Map<string, Type> {
+/** The keys the records list that pass `keep`, each with the Join of its field types. */
+function keysOf(recs: Rec[], keep: (k: string) => boolean): Map<string, Type> {
   const out = new Map<string, Type>();
-  for (const r of recs) for (const [k, f] of r.fields) out.set(k, out.has(k) ? join(out.get(k)!, f.type) : f.type);
+  for (const r of recs) for (const [k, f] of r.fields) if (keep(k)) out.set(k, out.has(k) ? join(out.get(k)!, f.type) : f.type);
   return out;
 }
 
@@ -534,7 +536,7 @@ function complete0(env: Env, text: string, pos: Position, returns?: Expected): C
     list.splice(endIdx, 0, hole);
   }
   const prefix = holeString !== null ? holeString.value : src.slice(prefixStart, cut);
-  const result = (items: Candidate[]): CompletionResult => ({ span: span(prefixStart, cut), items: items.filter((c) => c.label.startsWith(prefix)) });
+  const result = (items: Candidate[]): CompletionResult => ({ span: span(prefixStart, cut), items });
   if (holeString !== null && holeString.value.includes("\\")) {
     // f12 3.2 item 5: a `\` before the cut, unless the context is strings; checked below.
   }
@@ -547,10 +549,10 @@ function complete0(env: Env, text: string, pos: Position, returns?: Expected): C
     const idx = list.indexOf(hole);
     const prev = list[idx - 1];
     if (prev !== undefined && prev.kind === "punct" && (prev.text === "." || prev.text === "?.")) return result([]);
-    return result(envNames(env, new Set()));
+    return result(envNames(env, new Set(), prefix));
   }
   const { resolution, check } = assistCheck(env, prog, returns, before.length);
-  const ctx = new Context(env, prog, resolution, check, returns);
+  const ctx = new Context(env, prog, resolution, check, returns, prefix);
   if (holeString !== null) ctx.holeQuote = holeString.quote;
   return result(ctx.candidates(hole, holeString !== null));
 }
@@ -575,8 +577,8 @@ function inComment(tail: string): boolean {
   return false;
 }
 
-/** The names of the environment alone (f12 3.6 items 4 to 6). */
-function envNames(env: Env, taken: Set<string>): Candidate[] {
+/** The names of the environment alone (f12 3.6 items 4 to 6), filtered by prefix before formatting detail (3.12 item 1, R440). */
+function envNames(env: Env, taken: Set<string>, prefix: string): Candidate[] {
   const e = envOf(env);
   const out: Candidate[] = [];
   const seen = new Set(taken);
@@ -585,14 +587,19 @@ function envNames(env: Env, taken: Set<string>): Candidate[] {
     seen.add(c.label);
     out.push(c);
   };
-  for (const k of [...e.variableTypes.keys()].sort(compareText)) add({ label: k, kind: "variable", detail: printType(e.variableTypes.get(k)!), insert: k });
-  const fns: Candidate[] = [];
-  for (const [k, f] of FUNCTIONS) if (!e.removed.has(k)) fns.push({ label: k, kind: "function", detail: f.record.signature, insert: k });
-  for (const [k, f] of e.functions) if (f.namespace === null) fns.push({ label: k, kind: "function", detail: printSignature(f.sig, (f.scope ?? e).opaque, (f.scope ?? e).named), insert: k });
-  fns.sort((a, b) => compareText(a.label, b.label));
-  for (const c of fns) add(c);
+  for (const k of [...e.variableTypes.keys()].filter((k) => k.startsWith(prefix) && !seen.has(k)).sort(compareText)) {
+    add({ label: k, kind: "variable", detail: printCut(e.variableTypes.get(k)!, DETAIL_LIMIT), insert: k });
+  }
+  const fnNames: { label: string; detail: () => string }[] = [];
+  for (const [k, f] of FUNCTIONS) if (!e.removed.has(k) && k.startsWith(prefix) && !seen.has(k)) fnNames.push({ label: k, detail: () => cutText(f.record.signature, DETAIL_LIMIT) });
+  for (const [k, f] of e.functions) if (f.namespace === null && k.startsWith(prefix) && !seen.has(k)) fnNames.push({ label: k, detail: () => printSignatureCut(f.sig, (f.scope ?? e).opaque, (f.scope ?? e).named, DETAIL_LIMIT) });
+  fnNames.sort((a, b) => compareText(a.label, b.label));
+  for (const f of fnNames) {
+    if (seen.has(f.label)) continue;
+    add({ label: f.label, kind: "function", detail: f.detail(), insert: f.label });
+  }
   const ns = new Set<string>([...e.groups, ...e.namespaces]);
-  for (const k of [...ns].sort(compareText)) add({ label: k, kind: "namespace", detail: null, insert: k });
+  for (const k of [...ns].filter((k) => k.startsWith(prefix) && !seen.has(k)).sort(compareText)) add({ label: k, kind: "namespace", detail: null, insert: k });
   return out;
 }
 
@@ -602,13 +609,15 @@ class Context {
   private readonly res: Resolution;
   private readonly chk: CheckResult;
   private readonly returns: Expected | undefined;
+  private readonly prefix: string;
 
-  constructor(env: Env, prog: A.Program, res: Resolution, chk: CheckResult, returns: Expected | undefined) {
+  constructor(env: Env, prog: A.Program, res: Resolution, chk: CheckResult, returns: Expected | undefined, prefix: string) {
     this.env = env;
     this.prog = prog;
     this.res = res;
     this.chk = chk;
     this.returns = returns;
+    this.prefix = prefix;
   }
 
   private typeOf(e: object): Type | undefined {
@@ -689,42 +698,60 @@ class Context {
     const scopes = scopesAt(this.prog, at) ?? [];
     const out: Candidate[] = [];
     const seen = new Set<string>();
+    const prefix = this.prefix;
     for (const scope of scopes) {
       for (const b of scope) {
         if (seen.has(b.name)) continue;
         seen.add(b.name);
+        if (!b.name.startsWith(prefix)) continue;
         if (b.lambda) out.push({ label: b.name, kind: "lambda", detail: null, insert: b.name });
         else {
           const slot = b.node instanceof Object && "kind" in b.node && (b.node as A.Try).kind === "Try" ? this.res.catchSlots.get(b.node as A.Try) : this.res.slots.get(b.node);
           // f17 13.7 item 2: a function parameter is of kind lambda, its detail the printed function type.
           const fp = slot === undefined ? undefined : this.res.fnSlots.get(slot);
           if (fp !== undefined) {
-            out.push({ label: b.name, kind: "lambda", detail: printFnType(fp, this.res), insert: b.name });
+            out.push({ label: b.name, kind: "lambda", detail: printFnTypeCut(fp, this.res, DETAIL_LIMIT), insert: b.name });
             continue;
           }
           const t = slot === undefined ? undefined : this.chk.slotTypes[slot];
-          out.push({ label: b.name, kind: "name", detail: t === undefined ? null : printType(t), insert: b.name });
+          out.push({ label: b.name, kind: "name", detail: t === undefined ? null : printCut(t, DETAIL_LIMIT), insert: b.name });
         }
       }
     }
-    return [...out, ...envNames(this.env, seen)];
+    return [...out, ...envNames(this.env, seen, prefix)];
   }
 
   private members(m: A.Member): Candidate[] {
     const e = envOf(this.env);
     const recv = m.x;
+    const prefix = this.prefix;
     // A namespace (f12 3.7 item 4).
     if (recv.kind === "Ident" && !recv.parens && this.res.refs.get(recv) === undefined) {
       const ns = recv.name;
       if (e.groups.has(ns)) {
         const out: Candidate[] = [];
-        for (const [k, f] of GROUP_FUNCTIONS) if (f.group === ns && !e.removed.has(k)) out.push({ label: k.slice(ns.length + 1), kind: "function", detail: f.record.signature, insert: k.slice(ns.length + 1) });
-        for (const [k, c] of GROUP_CONSTANTS) if (c.group === ns) out.push({ label: k.slice(ns.length + 1), kind: "constant", detail: c.type, insert: k.slice(ns.length + 1) });
+        for (const [k, f] of GROUP_FUNCTIONS) {
+          if (f.group === ns && !e.removed.has(k)) {
+            const label = k.slice(ns.length + 1);
+            if (label.startsWith(prefix)) out.push({ label, kind: "function", detail: cutText(f.record.signature, DETAIL_LIMIT), insert: label });
+          }
+        }
+        for (const [k, c] of GROUP_CONSTANTS) {
+          if (c.group === ns) {
+            const label = k.slice(ns.length + 1);
+            if (label.startsWith(prefix)) out.push({ label, kind: "constant", detail: cutText(c.type, DETAIL_LIMIT), insert: label });
+          }
+        }
         return out.sort((a, b) => compareText(a.label, b.label));
       }
       if (e.namespaces.has(ns)) {
         const out: Candidate[] = [];
-        for (const [k, f] of e.functions) if (f.namespace === ns) out.push({ label: k.slice(ns.length + 1), kind: "function", detail: printSignature(f.sig, (f.scope ?? e).opaque, (f.scope ?? e).named), insert: k.slice(ns.length + 1) });
+        for (const [k, f] of e.functions) {
+          if (f.namespace === ns) {
+            const label = k.slice(ns.length + 1);
+            if (label.startsWith(prefix)) out.push({ label, kind: "function", detail: printSignatureCut(f.sig, (f.scope ?? e).opaque, (f.scope ?? e).named, DETAIL_LIMIT), insert: label });
+          }
+        }
         return out.sort((a, b) => compareText(a.label, b.label));
       }
     }
@@ -734,17 +761,17 @@ class Context {
     if (t === null || isNever(t)) return [];
     const a = t;
     const out: Candidate[] = [];
-    const keys = keysOf(records(t));
-    for (const k of [...keys.keys()].filter(isWord).sort(compareText)) out.push({ label: k, kind: "field", detail: printType(keys.get(k)!), insert: k });
+    const keys = keysOf(records(t), (k) => isWord(k) && k.startsWith(prefix));
+    for (const k of [...keys.keys()].sort(compareText)) out.push({ label: k, kind: "field", detail: printCut(keys.get(k)!, DETAIL_LIMIT), insert: k });
     const methods = new Map<string, string>();
     const addKind = (kind: "string" | "list" | "map") => {
-      for (const [k, m] of METHODS.get(kind)!) if (!e.removed.has(`${kind}.${k}`) && !methods.has(k)) methods.set(k, m.record.signature);
+      for (const [k, md] of METHODS.get(kind)!) if (k.startsWith(prefix) && !e.removed.has(`${kind}.${k}`) && !methods.has(k)) methods.set(k, cutText(md.record.signature, DETAIL_LIMIT));
     };
     if (a.str !== undefined) addKind("string");
     if (a.list !== undefined) addKind("list");
     if (a.map !== undefined) addKind("map");
     for (const o of [...(a.opaque ?? [])].sort(compareText)) {
-      for (const md of e.methods.values()) if (md.type === o && !methods.has(md.name)) methods.set(md.name, printSignature({ ...md.sig }, (md.scope ?? e).opaque, (md.scope ?? e).named));
+      for (const md of e.methods.values()) if (md.type === o && md.name.startsWith(prefix) && !methods.has(md.name)) methods.set(md.name, printSignatureCut(md.sig, (md.scope ?? e).opaque, (md.scope ?? e).named, DETAIL_LIMIT));
     }
     for (const k of [...methods.keys()].sort(compareText)) out.push({ label: k, kind: "method", detail: methods.get(k)!, insert: k });
     return out;
@@ -756,7 +783,10 @@ class Context {
     // line's type, every line of the repaired program, its own included (f17 12.8 item 3).
     const lines = this.prog.types.filter((l) => (inLine ? l.span.start <= hole.start : l.span.end <= hole.start)).map((l) => l.name);
     const words = ["any", "bool", "float", "int", "map", "never", "null", "string", ...e.named.keys(), ...e.opaque, ...lines];
-    return [...new Set(words)].sort(compareText).map((w) => ({ label: w, kind: "type", detail: null, insert: w }));
+    return [...new Set(words)]
+      .filter((w) => w.startsWith(this.prefix))
+      .sort(compareText)
+      .map((w) => ({ label: w, kind: "type", detail: null, insert: w }));
   }
 
   private keys(map: A.MapLit, exp: Type): Candidate[] {
@@ -766,11 +796,11 @@ class Context {
       if (en.key.kind === "word") written.add(en.key.text);
       else if (en.key.kind === "string") written.add(en.key.value);
     }
-    const keys = keysOf(records(exp));
+    const prefix = this.prefix;
+    const keys = keysOf(records(exp), (k) => !written.has(k) && k.startsWith(prefix));
     return [...keys.keys()]
-      .filter((k) => !written.has(k))
       .sort(compareText)
-      .map((k) => ({ label: k, kind: "key", detail: printType(keys.get(k)!), insert: isWord(k) ? k : JSON.stringify(k) }));
+      .map((k) => ({ label: k, kind: "key", detail: printCut(keys.get(k)!, DETAIL_LIMIT), insert: isWord(k) ? k : JSON.stringify(k) }));
   }
 
   private strings(lit: A.StringLit, parents: A.Node[], _isString: boolean): Candidate[] {
@@ -797,8 +827,9 @@ class Context {
     const s = a.str;
     if (s === undefined || s === "string") return [];
     const quote = this.holeQuote ?? '"';
+    const prefix = this.prefix;
     return [...s]
-      .filter((v) => !exclude.has(v))
+      .filter((v) => !exclude.has(v) && v.startsWith(prefix))
       .sort(compareText)
       .map((v) => ({ label: v, kind: "literal", detail: null, insert: escapeIn(v, quote) }));
   }

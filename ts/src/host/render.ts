@@ -5,7 +5,7 @@
 import { visible } from "../eval/failure.ts";
 import type { LineSpan } from "../syntax/source.ts";
 import { numberToText } from "../value/number.ts";
-import { BAD_NUMBER, Classifier, compareText, jsonString, mapGet, mapKeysWithin, readHost } from "../value/value.ts";
+import { BAD_NUMBER, Classifier, jsonString, mapGet, readHost, sortedMapKeysWithin } from "../value/value.ts";
 
 export interface RenderTrace {
   span: LineSpan;
@@ -228,19 +228,20 @@ function dataJSON(v: unknown, cls: Classifier): string {
           return;
         }
         // Each entry takes at least `""` + ceil(k.length/2) + `:` + 1-cp value + `,` (or `}`), plus `{`.
-        const keys = mapKeysWithin(x as object, LIMIT - cps - 1, (k) => Math.ceil(k.length / 2) + 5);
-        if (keys === null) {
+        const mk = sortedMapKeysWithin(x as object, LIMIT - cps - 1, (k) => Math.ceil(k.length / 2) + 5);
+        if (mk === null) {
           over = true;
           return;
         }
-        keys.sort(compareText);
         pushAscii("{");
-        for (let i = 0; i < keys.length && !over; i++) {
+        for (let i = 0; i < mk.keys.length && !over; i++) {
           if (i > 0) pushAscii(",");
-          pushString(keys[i]);
+          const wf = mk.keys[i];
+          const raw = mk.raw === null ? wf : mk.raw[i];
+          pushString(wf);
           if (over) return;
           pushAscii(":");
-          walk(mapGet(x as object, keys[i]), depth + 1);
+          walk(mapGet(x as object, raw), depth + 1);
         }
         if (!over) pushAscii("}");
         break;

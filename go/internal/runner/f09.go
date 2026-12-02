@@ -742,13 +742,13 @@ func toData(v any, depth int) (any, error) {
 		return out, nil
 	case value.Map:
 		out := map[string]any{}
-		for _, k := range value.Keys(v) {
+		for _, k := range value.KeysValid(v) {
 			x, _ := value.Get(v, k)
 			d, err := toData(x, depth+1)
 			if err != nil {
 				return nil, err
 			}
-			out[k] = d
+			out[value.Valid(k)] = d
 		}
 		return out, nil
 	}

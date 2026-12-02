@@ -219,6 +219,37 @@ describe("cancelling a check (05 20.8)", () => {
     assert.deepEqual(diagnostics(() => env.compile(parse("1"), { signal: ac.signal })), [CANCELLED]);
     assert.deepEqual(diagnostics(() => env.compile(parse("1"), { signal: abortedAtRead(1_000_000).signal })), [PASSED]);
   });
+
+  test("staticRules (type lines, annotations, as/is) runs inside withCheckBudget (#6.1)", () => {
+    const env = createEnv({ vars: { x: "any" } });
+    // Compare signal reads: with staticRules inside withCheckBudget, resolving a large type line
+    // polls the signal BEFORE check() starts; outside withCheckBudget, staticRules does all the
+    // work unpolled and signal is only read in check().
+    const heavyTypes = ands(48, (j) => `type U${j} = ` + ands(256, (i) => `{k: "a${i}", v: int}`, " | ") + ";", " ") + " 1";
+    const heavy = parse(heavyTypes);
+    const countHeavy = abortedAtRead(Infinity);
+    env.check(heavy, undefined, undefined, { signal: countHeavy.signal });
+    const countPlain = abortedAtRead(Infinity);
+    env.check(parse("1"), undefined, undefined, { signal: countPlain.signal });
+    // 48 * 256 union variants resolved in staticRules must tick many times more than checking `1` alone.
+    assert.ok(countHeavy.reads() > countPlain.reads() + 10, `expected staticRules to poll signal: heavy=${countHeavy.reads()}, plain=${countPlain.reads()}`);
+
+    // Pre-aborted signal aborts during staticRules in check() and compile() on the first poll,
+    // without resolving all 48 * 256 union variants.
+    const t0 = performance.now();
+    const s1 = abortedAtRead(1);
+    assert.deepEqual(diagnostics(() => env.check(heavy, undefined, undefined, { signal: s1.signal })), [CANCELLED]);
+    const ms1 = performance.now() - t0;
+    assert.equal(s1.reads(), 1);
+    assert.ok(ms1 < 25, `pre-aborted check on 48x256 type lines took ${ms1.toFixed(1)} ms`);
+
+    const t1 = performance.now();
+    const s2 = abortedAtRead(1);
+    assert.deepEqual(diagnostics(() => env.compile(heavy, { signal: s2.signal })), [CANCELLED]);
+    const ms2 = performance.now() - t1;
+    assert.equal(s2.reads(), 1);
+    assert.ok(ms2 < 25, `pre-aborted compile on 48x256 type lines took ${ms2.toFixed(1)} ms`);
+  });
 });
 
 describe("the check deadline is one second by default (05 20.8 item 1, R431)", () => {

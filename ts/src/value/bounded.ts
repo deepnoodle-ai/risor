@@ -27,8 +27,8 @@
 // before an opaque value or a depth inside it is met (03 3.2.4 item 2).
 
 import { numberToText } from "./number.ts";
-import { BAD_NUMBER, jsonString, mapGet, mapKeysWithin, readHost, sortKeys } from "./value.ts";
-import type { Kind } from "./value.ts";
+import { BAD_NUMBER, jsonString, mapGet, readHost, sortedMapKeysWithin } from "./value.ts";
+import type { Kind, MapKeys } from "./value.ts";
 
 /** The default text limit and copy limit: the default allocation limit, in units (03 3.2.4 item 1). */
 export const DEFAULT_SIZE_LIMIT = 1_000_000;
@@ -71,10 +71,10 @@ const PAST: unique symbol = Symbol("past the limit");
  * left can hold them: its text weighs at least 1 + the sum of each key's length
  * + 5. Throws PAST otherwise, before the rest of the keys are read.
  */
-function keysIn(o: object, room: number): string[] {
-  const keys = mapKeysWithin(o, room - 1, (k) => k.length + 5);
-  if (keys === null) throw PAST;
-  return sortKeys(keys);
+function keysIn(o: object, room: number): MapKeys {
+  const mk = sortedMapKeysWithin(o, room - 1, (k) => k.length + 5);
+  if (mk === null) throw PAST;
+  return mk;
 }
 
 /** A list or map whose text weighs less than this is counted again at each place it stands. */
@@ -164,12 +164,14 @@ function fits(value: unknown, hooks: JsonHooks, max: number): boolean {
         h = Math.max(h, count(xs[i], depth + 1));
       }
     } else {
-      const keys = keysIn(o, max - start);
-      for (let i = 0; i < keys.length; i++) {
+      const mk = keysIn(o, max - start);
+      for (let i = 0; i < mk.keys.length; i++) {
         if (i > 0) add(1);
-        text(keys[i]);
+        const k = mk.keys[i];
+        const raw = mk.raw === null ? k : mk.raw[i];
+        text(k);
         add(1);
-        h = Math.max(h, count(mapGet(o, keys[i]), depth + 1));
+        h = Math.max(h, count(mapGet(o, raw), depth + 1));
       }
     }
     add(1);
@@ -239,13 +241,15 @@ function write(value: unknown, hooks: JsonHooks, max: number): string | null {
       put("]");
       return;
     }
-    const keys = keysIn(o, max - length);
+    const mk = keysIn(o, max - length);
     put("{");
-    for (let i = 0; i < keys.length; i++) {
+    for (let i = 0; i < mk.keys.length; i++) {
       if (i > 0) put(",");
-      text(keys[i]);
+      const k = mk.keys[i];
+      const raw = mk.raw === null ? k : mk.raw[i];
+      text(k);
       put(":");
-      walk(mapGet(o, keys[i]), depth + 1);
+      walk(mapGet(o, raw), depth + 1);
     }
     put("}");
   };

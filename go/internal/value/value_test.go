@@ -158,3 +158,28 @@ func TestKeysValid(t *testing.T) {
 	assert.Equal(t, KeysValid(map[string]any{"\x81": 1, "é": 2, "\x80": 3, "z": 4}),
 		[]string{"z", "é", "\x80", "\x81"})
 }
+
+func TestWeightInvalidUTF8(t *testing.T) {
+	// Weight must measure the well-formed text (each maximal ill-formed
+	// subpart is one U+FFFD, weight 1).
+	for _, s := range []string{
+		"\xffabc",
+		"\xff",
+		"\xe2\x82A",
+		"\xf0\x9f\x98",
+		"\xf0\x9f\x98\x80",
+		"\xed\xa0\x80",
+		"a\xc0\xafb",
+		"\xf4\x90\x80\x80",
+		strings.Repeat("\xff", 64),
+	} {
+		want := Weight(Valid(s))
+		assert.Equal(t, Weight(s), want, "%q", s)
+	}
+	assert.Equal(t, Weight("\xffabc"), int64(4))
+	assert.Equal(t, Weight("\xe2\x82A"), int64(2))
+	assert.Equal(t, Weight("\xf0\x9f\x98"), int64(1))
+	assert.Equal(t, Size(strings.Repeat("\xff", 64)), int64(1))
+	w, ok := WeightTo("\xffabc", 3)
+	assert.True(t, !ok && w == 4)
+}
