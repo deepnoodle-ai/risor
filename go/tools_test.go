@@ -2,8 +2,11 @@ package risor_test
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
+	"time"
+	"unicode/utf8"
 
 	"github.com/deepnoodle-ai/risor/go/v3/internal/assert"
 
@@ -258,4 +261,56 @@ func TestAssistLongChain(t *testing.T) {
 	c := env.Complete("const a = 1 1; ta", risor.Pos{Line: 1, Column: 18})
 	assert.Equal(t, len(c.Items), 1)
 	assert.Equal(t, c.Items[0].Label, "target")
+}
+
+// R440 (F12 3.12 item 1): completion filters by prefix before formatting any
+// detail, and cuts each detail to at most 256 code points (first 253 + "..."),
+// stopping the type printer at the cut so a shared record DAG does not expand.
+func TestCompletePrefixBeforeDetailAndCut(t *testing.T) {
+	// 14-level shared record DAG (2^14 = 16,384 leaves; full printed type is
+	// ~200 KB per binding) referenced across 200 bindings.
+	var b strings.Builder
+	b.WriteString("const a0 = {l: 1, r: 2};\n")
+	for i := 1; i <= 13; i++ {
+		fmt.Fprintf(&b, "const a%d = {l: a%d, r: a%d};\n", i, i-1, i-1)
+	}
+	for i := 0; i < 200; i++ {
+		fmt.Fprintf(&b, "const b%03d = a13;\n", i)
+	}
+	line := 14 + 200 + 1
+	env, err := risor.NewEnv(risor.Limits{CheckDeadline: risor.NoLimit})
+	assert.NoError(t, err)
+
+	// Non-matching prefix "z" must not print any of the 200 shared DAG types.
+	start := time.Now()
+	c := env.Complete(b.String()+"z", risor.Pos{Line: line, Column: 2})
+	elapsed := time.Since(start)
+	assert.Equal(t, len(c.Items), 0)
+	assert.True(t, elapsed < 2*time.Second, "completion took %v", elapsed)
+
+	// Matching prefix "b000" must cut detail to 256 code points ending in "...".
+	start = time.Now()
+	c = env.Complete(b.String()+"b000", risor.Pos{Line: line, Column: 5})
+	elapsed = time.Since(start)
+	assert.Equal(t, len(c.Items), 1)
+	assert.Equal(t, c.Items[0].Label, "b000")
+	assert.NotNil(t, c.Items[0].Detail)
+	assert.Equal(t, utf8.RuneCountInString(*c.Items[0].Detail), 256)
+	assert.True(t, strings.HasSuffix(*c.Items[0].Detail, "..."))
+	assert.True(t, elapsed < 2*time.Second, "completion took %v", elapsed)
+
+	// Multi-byte UTF-8 code points in detail: 256 code points, not 256 bytes.
+	// `"é...é"` with 254 'é' runes has printed type of 256 code points (no cut);
+	// 255 'é' runes has 257 code points -> cut to 253 code points + "...".
+	src256 := `const s256 = "` + strings.Repeat("é", 254) + `";` + "\ns25"
+	c = env.Complete(src256, risor.Pos{Line: 2, Column: 4})
+	assert.Equal(t, len(c.Items), 1)
+	assert.Equal(t, utf8.RuneCountInString(*c.Items[0].Detail), 256)
+	assert.False(t, strings.HasSuffix(*c.Items[0].Detail, "..."))
+
+	src257 := `const s257 = "` + strings.Repeat("é", 255) + `";` + "\ns25"
+	c = env.Complete(src257, risor.Pos{Line: 2, Column: 4})
+	assert.Equal(t, len(c.Items), 1)
+	assert.Equal(t, utf8.RuneCountInString(*c.Items[0].Detail), 256)
+	assert.Equal(t, *c.Items[0].Detail, `"`+strings.Repeat("é", 252)+`...`)
 }

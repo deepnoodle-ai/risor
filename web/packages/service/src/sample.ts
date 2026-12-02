@@ -136,12 +136,13 @@ export function typeOfJSON(v: unknown): string {
  * for a key that cannot be a variable name.
  */
 export function describeSample(sample: Record<string, unknown>, options: { groups?: string[] } = {}): Description {
-  const variables: Record<string, string> = {};
+  const variablesAcc: Record<string, string> = Object.create(null);
   for (const k of Object.keys(sample).sort(compareCodePoints)) {
-    if (sample[k] === undefined) continue;
+    if (!Object.hasOwn(sample, k) || sample[k] === undefined) continue;
     if (!isName(k)) throw new RangeError(`"${k}" cannot be a variable name: a name is a word that is not reserved`);
-    variables[k] = typeOfJSON(sample[k]);
+    variablesAcc[k] = typeOfJSON(sample[k]);
   }
+  const variables: Record<string, string> = Object.fromEntries(Object.entries(variablesAcc));
   const d: Description = {
     version: "3.0",
     variables,

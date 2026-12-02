@@ -5,7 +5,7 @@
 import { boundedJson, jsonFits, maxWeight } from "../value/bounded.ts";
 import type { JsonHooks } from "../value/bounded.ts";
 import { numberToText } from "../value/number.ts";
-import { BAD_NUMBER, Classifier, compareText, jsonString, mapGet, mapKeys, readHost } from "../value/value.ts";
+import { BAD_NUMBER, Classifier, compareText, jsonString, mapGet, readHost, sortedMapKeys } from "../value/value.ts";
 import type { Json } from "./json.ts";
 
 /** An opaque value of a case file: its type and id (03 3.10.3 item 7). */
@@ -43,8 +43,8 @@ export function valueForm(v: unknown, cls: Classifier, opaqueOf: (x: unknown) =>
     case "list":
       return "[" + (v as unknown[]).map((x) => valueForm(x, cls, opaqueOf)).join(",") + "]";
     case "map": {
-      const keys = mapKeys(v as object).sort(compareText);
-      return "{" + keys.map((k) => jsonString(k) + ":" + valueForm(mapGet(v as object, k), cls, opaqueOf)).join(",") + "}";
+      const mk = sortedMapKeys(v as object);
+      return "{" + mk.keys.map((wf, i) => jsonString(wf) + ":" + valueForm(mapGet(v as object, mk.raw === null ? wf : mk.raw[i]), cls, opaqueOf)).join(",") + "}";
     }
     default:
       return "null";
@@ -117,9 +117,12 @@ export function valueData(v: unknown, cls: Classifier, opaqueOf: (x: unknown) =>
       case "map": {
         if (depth >= FORM_DEPTH) return null;
         const out: { [k: string]: Json } = Object.create(null);
-        for (const k of mapKeys(x as object)) {
-          if (k === "$opaque") bad = true;
-          out[k] = walk(mapGet(x as object, k), depth + 1);
+        const mk = sortedMapKeys(x as object);
+        for (let i = 0; i < mk.keys.length; i++) {
+          const wf = mk.keys[i];
+          const raw = mk.raw === null ? wf : mk.raw[i];
+          if (wf === "$opaque") bad = true;
+          out[wf] = walk(mapGet(x as object, raw), depth + 1);
         }
         return out;
       }

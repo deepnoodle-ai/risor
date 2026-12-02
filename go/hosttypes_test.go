@@ -605,3 +605,87 @@ func TestOmitZeroAsEncodingJSON(t *testing.T) {
 		assert.Equal(t, n, any(float64(len(fields))), text)
 	}
 }
+
+type opHandle struct{ id int }
+
+func (opHandle) OpaqueType() string { return "Handle" }
+
+type opSession struct{ id int }
+
+func (*opSession) OpaqueType() string { return "Session" }
+
+func (opHandle) BadArg(h **opHandle) int        { return 0 }
+func (*opSession) BadRet() **opSession          { return nil }
+func (*opSession) BadDeepArg(s ***opSession)    {}
+func (*opSession) GoodArg(s *opSession) *opSession { return s }
+
+// R438 (F1 6.2 item 8): at most one pointer level over an opaque type, whether
+// T or *T implements Opaque. **T and deeper indirections are refused with
+// bad-type in TypeOf and bad-signature in Func and Methods.
+func TestOpaqueDoublePointerRejected(t *testing.T) {
+	// Single pointers remain allowed.
+	assert.Equal(t, typeOf[opHandle](t), "Handle")
+	assert.Equal(t, typeOf[*opHandle](t), "Handle | null")
+	assert.Equal(t, typeOf[*opSession](t), "Session | null")
+
+	// Double and deeper pointers are bad-type in TypeOf (top-level and nested).
+	for name, fn := range map[string]func() (risor.Type, error){
+		"**Handle":       func() (risor.Type, error) { return risor.TypeOf[**opHandle]() },
+		"***Handle":      func() (risor.Type, error) { return risor.TypeOf[***opHandle]() },
+		"**Session":      func() (risor.Type, error) { return risor.TypeOf[**opSession]() },
+		"***Session":     func() (risor.Type, error) { return risor.TypeOf[***opSession]() },
+		"struct **H":     func() (risor.Type, error) { return risor.TypeOf[struct{ H **opHandle }]() },
+		"slice **S":      func() (risor.Type, error) { return risor.TypeOf[[]**opSession]() },
+		"map **H":        func() (risor.Type, error) { return risor.TypeOf[map[string]**opHandle]() },
+	} {
+		_, err := fn()
+		var e *risor.Error
+		assert.True(t, errors.As(err, &e), "%s: expected error, got nil", name)
+		assert.Equal(t, e.Phase(), risor.PhaseDeclare, name)
+		assert.Equal(t, e.Diagnostics[0].Code, "bad-type", name)
+	}
+
+	// Single pointers in Func remain allowed.
+	_, err := risor.NewEnv(
+		risor.OpaqueType{Name: "Handle"},
+		risor.OpaqueType{Name: "Session"},
+		risor.Func("fh", func(h *opHandle) *opHandle { return h }),
+		risor.Func("fs", func(s *opSession) *opSession { return s }),
+	)
+	assert.NoError(t, err)
+
+	// Double and deeper pointers in Func are bad-signature (even with explicit Signature).
+	for name, f := range map[string]risor.Function{
+		"arg **Handle":    risor.Func("f", func(h **opHandle) int { return 0 }),
+		"ret **Handle":    risor.Func("f", func() **opHandle { return nil }),
+		"arg **Session":   risor.Func("f", func(s **opSession) int { return 0 }),
+		"arg ***Session":  risor.Func("f", func(s ***opSession) int { return 0 }),
+		"ret ***Session":  risor.Func("f", func() ***opSession { return nil }),
+		"varargs **H":     risor.Func("f", func(hs ...**opHandle) int { return len(hs) }),
+		"explicit sig":    risor.Func("f", func(h **opHandle) int { return 0 }, risor.Signature("(h: Handle | null) => int")),
+	} {
+		_, err := risor.NewEnv(risor.OpaqueType{Name: "Handle"}, risor.OpaqueType{Name: "Session"}, f)
+		var e *risor.Error
+		assert.True(t, errors.As(err, &e), "%s: expected error, got nil", name)
+		assert.Equal(t, e.Phase(), risor.PhaseDeclare, name)
+		assert.Equal(t, e.Diagnostics[0].Code, "bad-signature", name)
+	}
+
+	// Methods with **Handle / **Session / ***Session in method signatures or receiver are bad-signature.
+	for name, o := range map[string]risor.OpaqueType{
+		"Handle.BadArg":       risor.Methods[opHandle]("Handle"),
+		"Session.BadRet":      risor.Methods[*opSession]("Session", risor.Skip("BadDeepArg")),
+		"Session.BadDeepArg":  risor.Methods[*opSession]("Session", risor.Skip("BadRet")),
+		"Methods[**Handle]":   risor.Methods[**opHandle]("Handle"),
+		"Methods[**Session]":  risor.Methods[**opSession]("Session"),
+	} {
+		_, err := risor.NewEnv(o)
+		var e *risor.Error
+		assert.True(t, errors.As(err, &e), "%s: expected error, got nil", name)
+		assert.Equal(t, e.Phase(), risor.PhaseDeclare, name)
+		assert.Equal(t, e.Diagnostics[0].Code, "bad-signature", name)
+	}
+	// Skipping the bad methods leaves GoodArg valid.
+	_, err = risor.NewEnv(risor.Methods[*opSession]("Session", risor.Skip("BadRet", "BadDeepArg")))
+	assert.NoError(t, err)
+}

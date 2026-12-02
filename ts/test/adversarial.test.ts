@@ -8,6 +8,7 @@ import {
   conformAll,
   createEnv,
   decode,
+  Env,
   format,
   formatTemplate,
   HostError,
@@ -800,5 +801,146 @@ describe("adversarial: the cost of a check", () => {
     const [got3, took3] = checkTimed("{s: string, m: map<any>}", src.replace("const r = {", "const r = {...m, "));
     assert.equal(got3, "any");
     assert.ok(took3 < 1_500, `a read of 20,000 literal fields and a rest took ${took3} ms`);
+  });
+});
+
+describe("adversarial: R439 host map keys normalized on every key path", () => {
+  test("keys, values, entries, spreads, rest, mapValues, json.stringify, JSONText, ==, conform, decode", () => {
+    const env = createEnv({ varRecord: "{ m: map<int>, m2: map<int> }", groups: ["json"] });
+    const m = { "\uD800": 1 };
+    const ma = { "\uD800a": 1 };
+    const ordered = { "\uD800": 1, "\uFFFE": 2 };
+
+    // keys() returned directly and indexed: well-formed U+FFFD, len 1, ordered by well-formed code points.
+    assert.deepEqual(env.compile(parse("m.keys()")).run({ m, m2: ordered }), ["\uFFFD"]);
+    assert.deepEqual(
+      env.compile(parse('const k = m.keys()[0]; [k == "\\u{FFFD}", len(k)]')).run({ m, m2: ordered }),
+      [true, 1],
+    );
+    assert.deepEqual(
+      env.compile(parse('const k = m.keys()[0]; [k == "\\u{FFFD}a", k[0] == "\\u{FFFD}", len(k)]')).run({ m: ma, m2: ordered }),
+      [true, true, 2],
+    );
+    // Ordering: well-formed "\uFFFD" sorts before "\uFFFE" (raw "\uD800" sorted after "\uFFFE").
+    assert.deepEqual(env.compile(parse("m2.keys()")).run({ m, m2: ordered }), ["\uFFFD", "\uFFFE"]);
+    assert.deepEqual(env.compile(parse("m2.values()")).run({ m, m2: ordered }), [1, 2]);
+    // entries() returns normalized key and preserves value.
+    assert.deepEqual(
+      env.compile(parse('const e = m.entries()[0]; [e.key == "\\u{FFFD}", len(e.key), e.value]')).run({ m, m2: ordered }),
+      [true, 1, 1],
+    );
+    assert.equal((env.compile(parse("m.entries()")).run({ m, m2: ordered }) as Map<string, unknown>[])[0].get("key"), "\uFFFD");
+    // mapValues passes well-formed key to callback (not raw "\uD800" with len 0 or 2-unit "\uD800a").
+    assert.deepEqual(
+      env.compile(parse('m.mapValues((_, k) => [k == "\\u{FFFD}", len(k)])?.["\\u{FFFD}"]')).run({ m, m2: ordered }),
+      [true, 1],
+    );
+    assert.deepEqual(
+      env.compile(parse('m.mapValues((_, k) => [k[0] == "\\u{FFFD}", len(k)])?.["\\u{FFFD}a"]')).run({ m: ma, m2: ordered }),
+      [true, 2],
+    );
+    // mapValues on a host map with an ill-formed key of length >= 256 must NOT poison Run.wellFormedIn (#758).
+    const longBadKey = "\uD800" + "a".repeat(300);
+    const longGoodKey = "\uFFFD" + "a".repeat(300);
+    const mLong = { [longBadKey]: 1 };
+    const mapped = env.compile(parse("const r = m.mapValues((_, k) => k); const v = r.values()[0]; [v == r.keys()[0], len(v), v[0]]")).run({ m: mLong, m2: ordered });
+    assert.deepEqual(mapped, [true, 301, "\uFFFD"]);
+    const mapValuesOut = env.compile(parse("m.mapValues((_, k) => k)")).run({ m: mLong, m2: ordered }) as Map<string, unknown>;
+    assert.equal(mapValuesOut.get(longGoodKey), longGoodKey);
+
+    // Spreads and rest patterns normalize keys.
+    assert.deepEqual(env.compile(parse('({...m})?.["\\u{FFFD}"]')).run({ m, m2: ordered }), 1);
+    assert.deepEqual(env.compile(parse('const {...rest} = m; rest?.["\\u{FFFD}"]')).run({ m, m2: ordered }), 1);
+
+    // json.stringify and JSONText agree and emit well-formed U+FFFD in well-formed code-point order.
+    assert.equal(env.compile(parse("json.stringify(m)")).run({ m, m2: ordered }), '{"\uFFFD":1}');
+    assert.equal(jsonText(m), '{"\uFFFD":1}');
+    assert.equal(env.compile(parse("json.stringify(m2)")).run({ m, m2: ordered }), '{"\uFFFD":1,"\uFFFE":2}');
+    assert.equal(jsonText(ordered), '{"\uFFFD":1,"\uFFFE":2}');
+
+    // Equality is symmetric between host map with lone surrogate key and map with U+FFFD key.
+    assert.equal(env.compile(parse('m == {"\\u{FFFD}": 1}')).run({ m, m2: ordered }), true);
+    assert.equal(env.compile(parse('{"\\u{FFFD}": 1} == m')).run({ m, m2: ordered }), true);
+    assert.equal(env.compile(parse("m == m2")).run({ m: { "\uD800": 1 }, m2: { "\uD801": 1 } }), true);
+
+    // Conformance normalizes extra/rest keys and orders by well-formed key.
+    const exactEmpty = env.parseType("{}");
+    const c1 = conform(ordered, exactEmpty);
+    assert.ok(c1 !== null);
+    assert.deepEqual(c1.path, ["\uFFFD"]);
+    const cAll = conformAll(ordered, exactEmpty, 10);
+    assert.deepEqual(cAll.map((d) => d.path), [["\uFFFD"], ["\uFFFE"]]);
+    const cRest = conform({ "\uD800": "bad" }, env.parseType("map<int>"));
+    assert.ok(cRest !== null);
+    assert.deepEqual(cRest.path, ["\uFFFD"]);
+
+    // decode normalizes host map keys.
+    assert.deepEqual(decode(m), { "\uFFFD": 1 });
+    assert.deepEqual(decode(new Map([["\uD800", 1]])), { "\uFFFD": 1 });
+  });
+});
+
+describe("adversarial: prototype-safe name tables (#14.2)", () => {
+  test("host functions and opaque methods named __proto__ survive createEnv, with, describe, and fromDescription", () => {
+    const fnMap: Record<string, HostFunction> = Object.create(null);
+    fnMap["__proto__"] = { type: "() => int", call: () => 42 };
+    const methodMap: Record<string, HostFunction> = Object.create(null);
+    methodMap["__proto__"] = { type: "() => int", call: () => 99 };
+    class Box {}
+    const env = createEnv({
+      vars: { b: "Box" },
+      functions: fnMap,
+      opaque: { Box: { test: (v) => v instanceof Box, methods: methodMap } },
+    });
+    assert.equal(env.compile(parse("__proto__()")).run({ b: new Box() }), 42);
+    assert.equal(env.compile(parse("b.__proto__()")).run({ b: new Box() }), 99);
+
+    const child = env.with({ vars: { x: "int" } });
+    assert.equal(child.compile(parse("__proto__() + b.__proto__() + x")).run({ b: new Box(), x: 1 }), 142);
+
+    const desc = child.describe();
+    assert.equal(Object.hasOwn(desc.functions, "__proto__"), true);
+    assert.equal(desc.functions["__proto__"], "() => int");
+    assert.equal(Object.hasOwn(desc.opaque.Box, "__proto__"), true);
+    assert.equal(desc.opaque.Box["__proto__"], "() => int");
+
+    const restored = Env.fromDescription(desc);
+    assert.equal(restored.check(parse("__proto__() + b.__proto__()")).type.toString(), "int");
+    const desc2 = restored.describe();
+    assert.equal(Object.hasOwn(desc2.functions, "__proto__"), true);
+    assert.equal(Object.hasOwn(desc2.opaque.Box, "__proto__"), true);
+  });
+
+  test("env.with({ opaque: { constructor: { methods: {} } } }) reports bad-name cleanly", () => {
+    const env = createEnv({});
+    assert.equal(errorCode(() => env.with({ opaque: { constructor: { methods: {} } } })), "bad-name");
+    assert.equal(errorCode(() => createEnv({ opaque: { constructor: { test: () => false, methods: {} } } })), "bad-name");
+  });
+});
+
+describe("adversarial: completion prefix filter and 256-code-point detail cut (#6.3 / R440)", () => {
+  test("14-level shared record DAG across 200 bindings completes fast and cuts matching detail to 256 code points", () => {
+    const env = createEnv({ limits: { checkDeadlineMs: null } });
+    const lines: string[] = ['const d0 = {a: "\\u{0000}", b: "\\u{0000}"};'];
+    for (let i = 1; i <= 14; i++) lines.push(`const d${i} = {l: d${i - 1}, r: d${i - 1}};`);
+    for (let i = 0; i < 200; i++) lines.push(`const b${i} = d14;`);
+    const prefixSrc = lines.join("\n") + "\n";
+
+    // Non-matching prefix `z`: filters before formatting any detail, completes quickly without OOM.
+    const t0 = performance.now();
+    const miss = env.complete(prefixSrc + "z", { line: lines.length + 1, column: 2 });
+    const msMiss = performance.now() - t0;
+    assert.deepEqual(miss.items, []);
+    assert.ok(msMiss < 2_000, `non-matching completion took ${msMiss.toFixed(0)} ms`);
+
+    // Matching prefix `b0`: stops type printer at 256 code points (first 253 + "...").
+    const t1 = performance.now();
+    const hit = env.complete(prefixSrc + "b0", { line: lines.length + 1, column: 3 });
+    const msHit = performance.now() - t1;
+    const b0 = hit.items.find((it) => it.label === "b0");
+    assert.ok(b0 !== undefined && b0.detail !== null);
+    assert.equal(Array.from(b0.detail).length, 256);
+    assert.ok(b0.detail.endsWith("..."));
+    assert.ok(msHit < 2_000, `matching completion took ${msHit.toFixed(0)} ms`);
   });
 });

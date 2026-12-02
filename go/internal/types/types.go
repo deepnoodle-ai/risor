@@ -1873,7 +1873,16 @@ const CutLimit = 512
 // a code point. A message's cut of it is the cut of the whole text, and the
 // type is never written out whole, however large its text.
 func CutText(t *Type) string {
-	w := &textBuf{limit: CutLimit}
+	return CutTextBytes(t, CutLimit)
+}
+
+// CutTextBytes is the start of the printed text of t, stopping once limit
+// bytes have been written.
+func CutTextBytes(t *Type, limit int) string {
+	if limit <= 0 {
+		return ""
+	}
+	w := &textBuf{limit: limit}
 	t.writeText(w)
 	return string(w.b)
 }

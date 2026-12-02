@@ -161,6 +161,70 @@ export function mapKeys(m: object): string[] {
 }
 
 /**
+ * The keys of a map normalized to well-formed text (03 3.4.5 item 4, R439).
+ * When every key is already well formed (always true for RMap, and the common
+ * case for host maps), `raw` is `null` and `keys[i]` is both the well-formed
+ * key and the raw key to pass to `mapGet`. When any host key was ill formed,
+ * `raw` holds the raw host keys parallel to `keys`.
+ */
+export interface MapKeys {
+  readonly keys: string[];
+  readonly raw: string[] | null;
+}
+
+function normalizeKeys(m: object, raw: string[]): MapKeys {
+  if (m instanceof RMap) return { keys: raw, raw: null };
+  let bad = -1;
+  for (let i = 0; i < raw.length; i++) {
+    if (!raw[i].isWellFormed()) {
+      bad = i;
+      break;
+    }
+  }
+  if (bad < 0) return { keys: raw, raw: null };
+  const keys = raw.slice();
+  for (let i = bad; i < keys.length; i++) keys[i] = wellFormed(keys[i]);
+  return { keys, raw };
+}
+
+function orderMapKeys(mk: MapKeys): MapKeys {
+  if (mk.raw === null) {
+    sortKeys(mk.keys);
+    return mk;
+  }
+  const { keys, raw } = mk;
+  const idx = Array.from({ length: keys.length }, (_, i) => i);
+  idx.sort((a, b) => compareText(keys[a], keys[b]) || compareText(raw[a], raw[b]));
+  return { keys: idx.map((i) => keys[i]), raw: idx.map((i) => raw[i]) };
+}
+
+/** The normalized keys of a map, in no order (03 3.4.5 item 4). */
+export function mapKeysNormalized(m: object): MapKeys {
+  return normalizeKeys(m, mapKeys(m));
+}
+
+/** The normalized keys of a map, ordered by code point of their well-formed text (03 3.4.5 item 4). */
+export function sortedMapKeys(m: object): MapKeys {
+  return orderMapKeys(mapKeysNormalized(m));
+}
+
+/**
+ * A lookup from well-formed key to raw host key for the ill-formed keys of a
+ * host map, used lazily when a lookup for a key containing U+FFFD misses.
+ */
+export function hostLookupMap(m: object): Map<string, string> {
+  const out = new Map<string, string>();
+  if (m instanceof RMap) return out;
+  for (const raw of mapKeys(m)) {
+    if (!raw.isWellFormed()) {
+      const wf = raw.toWellFormed();
+      if (!out.has(wf)) out.set(wf, raw);
+    }
+  }
+  return out;
+}
+
+/**
  * The keys of a map, in no order, while their costs fit `room`: `cost(k)` is
  * what a key adds to a count, and the keys are read one at a time. Null as soon
  * as the costs pass `room`; the keys after that point are never read, so a
@@ -195,6 +259,18 @@ export function mapKeysWithin(m: object, room: number, cost: (k: string) => numb
     out.push(k);
   }
   return out;
+}
+
+/** As `mapKeysWithin`, with host map keys normalized to well-formed text (03 3.4.5 item 4). */
+export function mapKeysWithinNormalized(m: object, room: number, cost: (k: string) => number): MapKeys | null {
+  const raw = mapKeysWithin(m, room, cost);
+  return raw === null ? null : normalizeKeys(m, raw);
+}
+
+/** As `mapKeysWithinNormalized`, ordered by code point of the well-formed keys. */
+export function sortedMapKeysWithin(m: object, room: number, cost: (k: string) => number): MapKeys | null {
+  const mk = mapKeysWithinNormalized(m, room, cost);
+  return mk === null ? null : orderMapKeys(mk);
 }
 
 export function mapSize(m: object): number {
@@ -236,11 +312,11 @@ export function size(s: string): number {
 /** The most code points of a rendered message parameter (03 3.8.3 item 1). */
 export const PARAM_LIMIT = 64;
 
-/** A rendering cut as a message parameter is (03 3.8.3 item 1): one longer than 64 code points is its first 61 and `...`. */
-export function cutText(s: string): string {
-  if (s.length <= PARAM_LIMIT || cpLength(s) <= PARAM_LIMIT) return s;
+/** A rendering cut to `limit` code points (03 3.8.3 item 1, f12 3.12 item 1): one longer than `limit` code points is its first `limit - 3` and `...`. */
+export function cutText(s: string, limit: number = PARAM_LIMIT): string {
+  if (s.length <= limit || cpLength(s) <= limit) return s;
   const cps = Array.from(s);
-  return cps.slice(0, PARAM_LIMIT - 3).join("") + "...";
+  return cps.slice(0, limit - 3).join("") + "...";
 }
 
 /** The number of code points of a well-formed string. */
@@ -381,12 +457,20 @@ export function plainEqual(a: unknown, b: unknown, cls: Classifier = DEFAULT_CLA
       return true;
     }
     case "map": {
-      const kx = mapKeys(a as object);
-      if (kx.length !== mapSize(b as object)) return false;
+      const mka = mapKeysNormalized(a as object);
+      if (mka.keys.length !== mapSize(b as object)) return false;
       if (depth <= 0) return false;
-      for (const k of kx) {
-        const w = mapGet(b as object, k);
-        if (w === ABSENT || !plainEqual(mapGet(a as object, k), w, cls, depth - 1)) return false;
+      let bLookup: Map<string, string> | null = null;
+      for (let i = 0; i < mka.keys.length; i++) {
+        const k = mka.keys[i];
+        const ra = mka.raw === null ? k : mka.raw[i];
+        let w = mapGet(b as object, k);
+        if (w === ABSENT && !(b instanceof RMap) && k.indexOf("\uFFFD") >= 0) {
+          bLookup ??= hostLookupMap(b as object);
+          const rb = bLookup.get(k);
+          if (rb !== undefined) w = mapGet(b as object, rb);
+        }
+        if (w === ABSENT || !plainEqual(mapGet(a as object, ra), w, cls, depth - 1)) return false;
       }
       return true;
     }

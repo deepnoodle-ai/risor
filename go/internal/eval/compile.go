@@ -512,7 +512,7 @@ func (c *compiler) mapPat(p *syntax.MapPat) binder {
 			var keys []string
 			var w int64
 			value.ForEachKey(v, func(k string) {
-				if !named[k] {
+				if !named[value.Valid(k)] {
 					keys = append(keys, k)
 					w += value.Weight(k)
 				}
@@ -521,7 +521,7 @@ func (c *compiler) mapPat(p *syntax.MapPat) binder {
 			r.unit(1 + 2*int64(len(keys)))
 			m := make(map[string]any, len(keys))
 			for _, k := range keys {
-				m[k], _ = value.Get(v, k)
+				m[value.Valid(k)], _ = value.Get(v, k)
 			}
 			if rest >= 0 {
 				r.vals[r.base+rest] = m
@@ -1037,7 +1037,7 @@ func (c *compiler) mapLit(n *syntax.Map) code {
 			seen := make(map[string]struct{}, len(ws))
 			for _, e := range ws {
 				if e.spread {
-					value.ForEachKey(e.v, func(key string) { seen[key] = struct{}{} })
+					value.ForEachKey(e.v, func(key string) { seen[value.Valid(key)] = struct{}{} })
 				} else {
 					seen[e.key] = struct{}{}
 				}
@@ -1048,7 +1048,7 @@ func (c *compiler) mapLit(n *syntax.Map) code {
 		out := make(map[string]any, size)
 		for _, e := range ws {
 			if e.spread {
-				value.ForEachKey(e.v, func(key string) { out[key], _ = value.Get(e.v, key) })
+				value.ForEachKey(e.v, func(key string) { out[value.Valid(key)], _ = value.Get(e.v, key) })
 			} else {
 				out[e.key] = e.v
 			}

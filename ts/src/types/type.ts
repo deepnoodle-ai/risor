@@ -2498,49 +2498,71 @@ export function printType(t: Type): string {
   return parts.length === 0 ? "never" : parts.join(" | ");
 }
 
-// ---- Printing a message parameter (03 3.8.3 item 1) ---------------------------------
+// ---- Printing a bounded type (03 3.8.3 item 1, f12 3.12 item 1) ----------------------
 
-/** The writer of printCut has more than PARAM_LIMIT code points: the rest is not written. */
+/** The writer of printCut has more than its limit of code points: the rest is not written. */
 const FULL: unique symbol = Symbol("full");
 
-/** A piece longer than this many code units has more than PARAM_LIMIT + 1 code points: only its start is written. */
-const PIECE = 2 * (PARAM_LIMIT + 2);
-
-class CutWriter {
+export class CutWriter {
   out = "";
   private n = 0;
+  readonly limit: number;
+  /** A piece longer than this many code units has more than limit + 1 code points: only its start is written. */
+  private readonly piece: number;
+
+  constructor(limit: number = PARAM_LIMIT) {
+    this.limit = limit;
+    this.piece = 2 * (limit + 2);
+  }
 
   w(s: string): void {
     this.out += s;
     this.n += cpLength(s);
-    if (this.n > PARAM_LIMIT) throw FULL;
+    if (this.n > this.limit) throw FULL;
   }
 
   /** A string that may be long: no more of it than can stand before the cut. */
   long(s: string, write: (s: string) => string): void {
-    this.w(s.length > PIECE ? write(s.slice(0, PIECE)) : write(s));
+    if (s.length > this.piece) {
+      let end = this.piece;
+      const c = s.charCodeAt(end - 1);
+      if (c >= 0xd800 && c <= 0xdbff) end++;
+      this.w(write(s.slice(0, end)));
+    } else {
+      this.w(write(s));
+    }
+  }
+
+  /** Write the printed text of type `t`, stopping as soon as the cut is passed. */
+  type(t: Type): void {
+    cutType(this, t);
   }
 }
 
-/**
- * The printed text of a type (3.9) as a message parameter renders it: cut by
- * 03 3.8.3 item 1, the same as cutText(printType(t)). Only the text before
- * the cut is written, so a type whose expansion is large costs no more than
- * the few parts it prints (05 20.7).
- */
-export function printCut(t: Type): string {
-  const w = new CutWriter();
+/** Write into a bounded writer and cut the result to `limit` code points. */
+export function cutWith(limit: number, write: (w: CutWriter) => void): string {
+  const w = new CutWriter(limit);
   try {
-    cutType(w, t);
+    write(w);
   } catch (e) {
     if (e !== FULL) throw e;
   }
-  return cutText(w.out);
+  return cutText(w.out, limit);
+}
+
+/**
+ * The printed text of a type (3.9) cut to `limit` code points (default 64 for
+ * message parameters by 03 3.8.3 item 1, 256 for completion details by f12
+ * 3.12 item 1): the same as cutText(printType(t), limit). Only the text before
+ * the cut is written, so a type whose expansion is large costs no more than
+ * the few parts it prints (05 20.7, R440).
+ */
+export function printCut(t: Type, limit: number = PARAM_LIMIT): string {
+  return cutWith(limit, (w) => cutType(w, t));
 }
 
 /** The literals that can stand before the cut, in printing order: each prints at least `""` and ` | `. */
-function leastLits(s: ReadonlySet<string>): readonly string[] {
-  const keep = PARAM_LIMIT;
+function leastLits(s: ReadonlySet<string>, keep: number): readonly string[] {
   if (s.size <= keep) return [...s].sort(compareText);
   if (s instanceof LitSet) return s.least(keep);
   const out: string[] = [];
@@ -2585,7 +2607,7 @@ function cutType(w: CutWriter, t: Type): void {
     if (t.str === "string") {
       alt();
       w.w("string");
-    } else for (const x of leastLits(t.str)) {
+    } else for (const x of leastLits(t.str, w.limit)) {
       alt();
       w.long(x, jsonString);
     }

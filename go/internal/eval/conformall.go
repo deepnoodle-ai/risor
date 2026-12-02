@@ -217,10 +217,11 @@ func (a *allWalker) record(v any, r *types.Record, path []any, tag string, hasTa
 		return
 	}
 	// The other keys, charged as F4 4.3 steps 4 and 5 charge them.
-	keys := value.Keys(v)
+	keys := value.KeysValid(v)
 	var m, weight int64
 	for _, k := range keys {
-		if _, listed := r.Field(k); listed || (hasTag && k == tag) {
+		vk := value.Valid(k)
+		if _, listed := r.Field(vk); listed || (hasTag && vk == tag) {
 			continue
 		}
 		m++
@@ -235,14 +236,15 @@ func (a *allWalker) record(v any, r *types.Record, path []any, tag string, hasTa
 		if a.full() {
 			return
 		}
-		if _, listed := r.Field(k); listed || (hasTag && k == tag) {
+		vk := value.Valid(k)
+		if _, listed := r.Field(vk); listed || (hasTag && vk == tag) {
 			continue
 		}
 		if r.Rest.IsNever() {
-			a.add(cfail{path: extendPath(path, k), template: "extra", key: k})
+			a.add(cfail{path: extendPath(path, vk), template: "extra", key: vk})
 			continue
 		}
 		fv, _ := value.Get(v, k)
-		a.all(fv, r.Rest, extendPath(path, k))
+		a.all(fv, r.Rest, extendPath(path, vk))
 	}
 }

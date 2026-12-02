@@ -1719,3 +1719,112 @@ fn no_check_deadline_behaves_as_before() {
         assert_eq!(format!("{off:?}"), format!("{far:?}"), "{src}");
     }
 }
+
+/// F12 3.12 item 1 (R440): completion filters candidates by prefix before
+/// formatting any `detail`, and cuts every `detail` longer than 256 code
+/// points to 253 code points plus `...`, stopping the type printer at the cut.
+#[test]
+fn completion_filters_before_detail_and_bounds_detail_length() {
+    // A 14-level shared record DAG whose leaf is a 63-char string of `\u0000`
+    // escapes: its full printed type is ~6.2 MB per binding (~1.25 GB across
+    // 200 bindings). Run with no check deadline so a slow path cannot mask
+    // itself as an empty timed-out completion.
+    let mut lines = Vec::with_capacity(216);
+    lines.push(format!("const a0 = \"{}\";", "\\u0000".repeat(63)));
+    for i in 1..=14 {
+        lines.push(format!("const a{i} = {{ a: a{p}, b: a{p} }};", p = i - 1));
+    }
+    for i in 0..200 {
+        lines.push(format!("const v{i} = {{ x: a14 }};"));
+    }
+    let base = lines.join("\n");
+    let last_line = lines.len() as u32 + 1;
+
+    let env = Env::builder()
+        .limits(Limits {
+            check_deadline: None,
+            ..Limits::default()
+        })
+        .build()
+        .unwrap();
+
+    // Non-matching prefix `z`: filters before printing any `detail`, so zero
+    // bindings are formatted and completion finishes quickly with empty items.
+    let miss_src = format!("{base}\nz");
+    let t0 = Instant::now();
+    let miss = env.complete(
+        &miss_src,
+        Pos {
+            line: last_line,
+            column: 2,
+        },
+        &Expected::None,
+    );
+    assert!(
+        miss.items.is_empty(),
+        "expected no candidates, got {:?}",
+        miss.items
+    );
+    assert!(
+        t0.elapsed() < Duration::from_secs(2),
+        "non-matching completion took {:?}",
+        t0.elapsed()
+    );
+
+    // Matching a binding whose type exceeds 256 code points stops printing at
+    // the cut and yields 253 code points + `...` (256 code points total).
+    let hit_src = format!("{base}\nv199");
+    let t0 = Instant::now();
+    let hit = env.complete(
+        &hit_src,
+        Pos {
+            line: last_line,
+            column: 5,
+        },
+        &Expected::None,
+    );
+    assert_eq!(hit.items.len(), 1);
+    assert_eq!(hit.items[0].label, "v199");
+    assert_eq!(hit.items[0].kind, "name");
+    let detail = hit.items[0]
+        .detail
+        .as_deref()
+        .expect("v199 should have detail");
+    assert_eq!(detail.chars().count(), 256);
+    assert!(detail.ends_with("..."), "detail={detail}");
+    assert!(
+        detail.starts_with("{x: {a: {a: {a: {a: {a: {a: {a: {a: {a: {a: {a: {a: {a: {a: \"\\u0000"),
+        "detail={detail}"
+    );
+    assert!(
+        t0.elapsed() < Duration::from_secs(2),
+        "matching completion took {:?}",
+        t0.elapsed()
+    );
+
+    // Matching a field whose type is the 14-level DAG also stops at 256 code points.
+    let field_src = format!("{base}\nv0.x");
+    let t0 = Instant::now();
+    let field = env.complete(
+        &field_src,
+        Pos {
+            line: last_line,
+            column: 5,
+        },
+        &Expected::None,
+    );
+    assert_eq!(field.items.len(), 1);
+    assert_eq!(field.items[0].label, "x");
+    assert_eq!(field.items[0].kind, "field");
+    let fdetail = field.items[0]
+        .detail
+        .as_deref()
+        .expect("x should have detail");
+    assert_eq!(fdetail.chars().count(), 256);
+    assert!(fdetail.ends_with("..."), "fdetail={fdetail}");
+    assert!(
+        t0.elapsed() < Duration::from_secs(2),
+        "field completion took {:?}",
+        t0.elapsed()
+    );
+}

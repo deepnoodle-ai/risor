@@ -3,7 +3,7 @@
 import { searcher } from "../library/text.ts";
 import type { Span } from "../syntax/source.ts";
 import { isWhole, norm, numberToText } from "../value/number.ts";
-import { ABSENT, compareText, jsonString, lcpWeight, mapGet, mapKeys, size, sortKeys, div64 } from "../value/value.ts";
+import { ABSENT, RMap, compareText, hostLookupMap, jsonString, lcpWeight, mapGet, size, sortedMapKeys, div64 } from "../value/value.ts";
 import { RunFailure } from "./failure.ts";
 import type { Run } from "./run.ts";
 
@@ -182,16 +182,28 @@ export function equal(r: Run, a: unknown, b: unknown, span: Span, level = 0): bo
         return false;
       }
       r.testDepth(r.depth + level + 1);
-      const keys = sortKeys(mapKeys(a as object));
-      r.charge(n + sizeTogether(keys));
+      const mka = sortedMapKeys(a as object);
+      r.charge(n + sizeTogether(mka.keys));
       let same = true;
-      for (const k of keys) {
-        const w = mapGet(b as object, k);
+      let bLookup: Map<string, string> | null = null;
+      for (let i = 0; i < mka.keys.length; i++) {
+        const k = mka.keys[i];
+        const ra = mka.raw === null ? k : mka.raw[i];
+        let rb = k;
+        let w = mapGet(b as object, k);
+        if (w === ABSENT && !(b instanceof RMap) && k.indexOf("\uFFFD") >= 0) {
+          bLookup ??= hostLookupMap(b as object);
+          const found = bLookup.get(k);
+          if (found !== undefined) {
+            rb = found;
+            w = mapGet(b as object, rb);
+          }
+        }
         if (w === ABSENT) {
           same = false;
           continue;
         }
-        if (!equal(r, r.readAt(a as object, k, mapGet(a as object, k), span), r.readAt(b as object, k, w, span), span, level + 1)) same = false;
+        if (!equal(r, r.readAt(a as object, ra, mapGet(a as object, ra), span), r.readAt(b as object, rb, w, span), span, level + 1)) same = false;
       }
       return same;
     }
@@ -392,16 +404,18 @@ function jsonForm(r: Run, v: unknown, span: Span, level: number, out: Rendering,
     }
     case "map": {
       if (!out.paid) r.testDepth(r.depth + level + 1);
-      const keys = sortKeys(mapKeys(v as object));
-      const n = keys.length;
-      if (!out.paid) r.charge(n + L(n) * (n + sizeTogether(keys)));
+      const mk = sortedMapKeys(v as object);
+      const n = mk.keys.length;
+      if (!out.paid) r.charge(n + L(n) * (n + sizeTogether(mk.keys)));
       out.add("{");
-      keys.forEach((k, i) => {
+      for (let i = 0; i < n; i++) {
         if (i > 0) out.add(",");
-        out.quote(k);
+        const wf = mk.keys[i];
+        const raw = mk.raw === null ? wf : mk.raw[i];
+        out.quote(wf);
         out.add(":");
-        jsonForm(r, r.readAt(v as object, k, mapGet(v as object, k), span), span, level + 1, out, opaqueTemplate);
-      });
+        jsonForm(r, r.readAt(v as object, raw, mapGet(v as object, raw), span), span, level + 1, out, opaqueTemplate);
+      }
       out.add("}");
       return;
     }

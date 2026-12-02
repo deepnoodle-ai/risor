@@ -85,6 +85,22 @@ func (m *Meter) Close() {
 	}
 }
 
+// Stopped returns the check-limit template ("cancelled" or "deadline") when
+// the meter has already stopped, or "".
+func (m *Meter) Stopped() string {
+	if m == nil {
+		return ""
+	}
+	switch m.stop.Load() {
+	case stopCancelled:
+		return "cancelled"
+	case stopDeadline:
+		return "deadline"
+	default:
+		return ""
+	}
+}
+
 // Tick is one test of the deadline and the signal: past either it panics
 // with *Stopped.
 func (m *Meter) Tick() {

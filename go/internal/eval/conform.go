@@ -287,21 +287,23 @@ func (w *walker) record(v any, r *types.Record, path []any, tag string, hasTag b
 	}
 	var others []string
 	var weight int64
-	for _, k := range value.Keys(v) {
-		if _, listed := r.Field(k); !listed {
+	for _, k := range value.KeysValid(v) {
+		if _, listed := r.Field(value.Valid(k)); !listed {
 			others = append(others, k)
 			weight += value.Weight(k)
 		}
 	}
 	if r.Rest.IsNever() {
 		w.step(int64(m) + weight/64)
-		return &cfail{path: w.extend(path, others[0]), template: "extra", key: others[0]}
+		vk := value.Valid(others[0])
+		return &cfail{path: w.extend(path, vk), template: "extra", key: vk}
 	}
 	w.step(weight / 64)
 	var first *cfail
 	for _, k := range others {
 		fv, _ := value.Get(v, k)
-		c := w.test(fv, r.Rest, w.extend(path, k), false)
+		vk := value.Valid(k)
+		c := w.test(fv, r.Rest, w.extend(path, vk), false)
 		if c == errDepth {
 			// Past the depth limit the conformance function ends, as a
 			// run's walk does (F17 12.7 item 3).

@@ -9,7 +9,8 @@
 import { RunFailure } from "../eval/failure.ts";
 import { L, Rendering, indexIn, render, renderedText, sizeTogether, textIndex } from "../eval/ops.ts";
 import { isWhole, norm, parseDecimal } from "../value/number.ts";
-import { ABSENT, LONG, RMap, compareText, cpLength, heldLong, mapGet, mapKeys, size, sortKeys, div64 } from "../value/value.ts";
+import { ABSENT, LONG, RMap, compareText, cpLength, heldLong, mapGet, size, sortedMapKeys, div64 } from "../value/value.ts";
+import type { MapKeys } from "../value/value.ts";
 import { orderedFailure } from "./args.ts";
 import { implement } from "./registry.ts";
 import type { Callback, CallContext } from "./registry.ts";
@@ -908,34 +909,35 @@ implement("list", "join", (c) => {
 
 // ---- 5.5 maps ------------------------------------------------------------------
 
-function sortedKeys(c: CallContext): string[] {
-  const keys = sortKeys(mapKeys(c.receiver as object));
-  const n = keys.length;
-  c.run.charge(n + L(n) * (n + sizeTogether(keys)));
-  return keys;
+function sortedKeys(c: CallContext): MapKeys {
+  const mk = sortedMapKeys(c.receiver as object);
+  const n = mk.keys.length;
+  c.run.charge(n + L(n) * (n + sizeTogether(mk.keys)));
+  return mk;
 }
 
 implement("map", "keys", (c) => {
-  const keys = sortedKeys(c);
-  c.run.alloc(1 + keys.length);
-  return keys;
+  const mk = sortedKeys(c);
+  c.run.alloc(1 + mk.keys.length);
+  return c.run.built(mk.keys, heldLong(mk.keys));
 });
 
 implement("map", "values", (c) => {
-  const keys = sortedKeys(c);
-  c.run.alloc(1 + keys.length);
+  const mk = sortedKeys(c);
+  c.run.alloc(1 + mk.keys.length);
   const m = c.receiver as object;
-  return c.run.built(keys.map((k) => mapGet(m, k)), c.run.copiedValues(m, keys));
+  const raw = mk.raw ?? mk.keys;
+  return c.run.built(raw.map((k) => mapGet(m, k)), c.run.copiedValues(m, raw));
 });
 
 implement("map", "entries", (c) => {
-  const keys = sortedKeys(c);
-  c.run.alloc(1 + 6 * keys.length);
+  const mk = sortedKeys(c);
+  c.run.alloc(1 + 6 * mk.keys.length);
   const m = c.receiver as object;
-  return keys.map((k) => {
-    // A key is a host key, checked here; sortedKeys charged for its weight.
-    const keyWhat = k.length < LONG ? 0 : k.isWellFormed() ? 1 : 2;
-    return c.run.built(new RMap([["key", k], ["value", mapGet(m, k)]]), Math.max(keyWhat, c.run.copiedValue(m, k)));
+  return mk.keys.map((wf, i) => {
+    const raw = mk.raw === null ? wf : mk.raw[i];
+    const keyWhat = wf.length >= LONG ? 1 : 0;
+    return c.run.built(new RMap([["key", wf], ["value", mapGet(m, raw)]]), Math.max(keyWhat, c.run.copiedValue(m, raw)));
   });
 });
 
@@ -1007,15 +1009,17 @@ implement(
 
 implement("map", "mapValues", (c) => {
   // f07 6.9: the keys in key order, charged first; then each entry: 2 steps, then f(value, key).
-  const keys = keysInOrder(c);
+  const mk = keysInOrder(c);
   const f = c.args[0] as Callback;
   const out: unknown[] = [];
-  for (let i = 0; i < keys.length; i++) {
+  for (let i = 0; i < mk.keys.length; i++) {
     c.run.charge(2);
-    const v = valueAt(c, keys[i]);
-    out.push(f.call2(v, keys[i]));
+    const wf = mk.keys[i];
+    const raw = mk.raw === null ? wf : mk.raw[i];
+    const v = valueAt(c, raw);
+    out.push(f.call2(v, wf));
   }
-  return mapOf(c, keys, out);
+  return mapOf(c, mk.keys, out);
 });
 
 /** The value under a key of the receiver map, read as a host value (03 3.4.4). */
@@ -1024,11 +1028,11 @@ function valueAt(c: CallContext, k: string): unknown {
 }
 
 /** mapValues: the receiver's keys in key order, and their charge. */
-function keysInOrder(c: CallContext): string[] {
-  const keys = sortKeys(mapKeys(c.receiver as object));
-  const n = keys.length;
-  c.run.charge(L(n) * (n + sizeTogether(keys)));
-  return keys;
+function keysInOrder(c: CallContext): MapKeys {
+  const mk = sortedMapKeys(c.receiver as object);
+  const n = mk.keys.length;
+  c.run.charge(L(n) * (n + sizeTogether(mk.keys)));
+  return mk;
 }
 
 /** mapValues: the map of each key to its result, after its units. */

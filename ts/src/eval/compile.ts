@@ -43,7 +43,8 @@
 
 import type * as A from "../syntax/ast.ts";
 import type { Span } from "../syntax/source.ts";
-import { ABSENT, LONG, RMap, mapGet, mapKeys, size, cpAt, cpLength, lcpWeight, div64 } from "../value/value.ts";
+import { ABSENT, LONG, RMap, mapGet, mapKeysNormalized, size, cpAt, cpLength, lcpWeight, div64 } from "../value/value.ts";
+import type { MapKeys } from "../value/value.ts";
 import { isWhole } from "../value/number.ts";
 import { conformWalk } from "./conform.ts";
 import { RunFailure, caught, messageOf } from "./failure.ts";
@@ -957,12 +958,22 @@ class Compiler {
         if (f.slot !== undefined) store(r, f.slot, val);
       }
       if (hasRest) {
-        const keys = mapKeys(v as object).filter((key) => !named.has(key));
+        const mk = mapKeysNormalized(v as object);
+        const keys: string[] = [];
+        const rawKeys: string[] = [];
+        for (let i = 0; i < mk.keys.length; i++) {
+          const wf = mk.keys[i];
+          const raw = mk.raw === null ? wf : mk.raw[i];
+          if (!named.has(raw)) {
+            keys.push(wf);
+            rawKeys.push(raw);
+          }
+        }
         r.charge(keys.length + sizeTogether(keys));
         r.alloc(1 + 2 * keys.length);
         const m = new RMap();
-        for (const key of keys) m.set(key, mapGet(v as object, key));
-        if (restSlot !== undefined) store(r, restSlot, r.built(m, r.copiedValues(v as object, keys)));
+        for (let i = 0; i < keys.length; i++) m.set(keys[i], mapGet(v as object, rawKeys[i]));
+        if (restSlot !== undefined) store(r, restSlot, r.built(m, r.copiedValues(v as object, rawKeys)));
       }
     };
   }
@@ -1319,7 +1330,7 @@ class Compiler {
       return { t: "key", key, keySize: size(key), code: this.expr(en.value) };
     });
     // An entry evaluated: a key and its value, or a spread's map and its keys.
-    type Written = { key: string; v: unknown } | { keys: string[]; m: object };
+    type Written = { key: string; v: unknown } | { mk: MapKeys; m: object };
     return (r) => {
       const ws: Written[] = [];
       let k = 0; // the keys written, at least the map's entries
@@ -1343,10 +1354,10 @@ class Compiler {
           const kind = r.kind(v);
           if (kind === "null") throw new RunFailure("null-operand", it.span, "spread");
           if (kind !== "map") throw new RunFailure("wrong-kind", it.span, "spread-map", { kind });
-          const keys = mapKeys(v as object);
-          r.charge(keys.length + sizeTogether(keys));
-          ws.push({ keys, m: v as object });
-          k += keys.length;
+          const mk = mapKeysNormalized(v as object);
+          r.charge(mk.keys.length + sizeTogether(mk.keys));
+          ws.push({ mk, m: v as object });
+          k += mk.keys.length;
         }
       }
       // The map's units come before the map (02 6.2 item 3). When k keys could
@@ -1357,7 +1368,7 @@ class Compiler {
       if (1 + 2 * k > r.unitLimit - r.units) {
         const seen = new Set<string>();
         for (const w of ws) {
-          if ("m" in w) for (const key of w.keys) seen.add(key);
+          if ("m" in w) for (const key of w.mk.keys) seen.add(key);
           else seen.add(w.key);
         }
         r.alloc(1 + 2 * seen.size);
@@ -1367,8 +1378,9 @@ class Compiler {
       let what = 0;
       for (const w of ws) {
         if ("m" in w) {
-          for (const key of w.keys) m.set(key, mapGet(w.m, key));
-          what = Math.max(what, r.copiedValues(w.m, w.keys));
+          const raw = w.mk.raw ?? w.mk.keys;
+          for (let i = 0; i < w.mk.keys.length; i++) m.set(w.mk.keys[i], mapGet(w.m, raw[i]));
+          what = Math.max(what, r.copiedValues(w.m, raw));
         } else {
           m.set(w.key, w.v);
           if (typeof w.v === "string" && w.v.length >= LONG && what === 0) what = 1;

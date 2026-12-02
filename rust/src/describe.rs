@@ -2,7 +2,7 @@
 //! and an environment built from a description
 //! (`spec/packages/f01-host-types.md` 5).
 
-use crate::check::ty::{print, sig_type};
+use crate::check::ty::{print, sig_type, Put, Text};
 use crate::diag::{code, Diagnostic, Error, Phase};
 use crate::env::{Env, Limits};
 use crate::json::{self, Json};
@@ -11,57 +11,87 @@ use std::fmt;
 
 /// A signature printed (5.2). `opaque` is the environment's opaque types.
 pub fn print_sig<N: crate::check::ty::TypeNames + ?Sized>(sig: &Sig, opaque: &N) -> String {
-    let ty = |t| print(&sig_type(t, opaque));
-    let params: Vec<String> = sig
-        .params
-        .iter()
-        .map(|p| {
-            let t = match &p.ty {
-                ParamType::Type(t) => ty(t),
-                // A host signature has no parameter of a function type
-                // (`03-host.md` 3.3.4); a library one is printed for
-                // completeness.
-                ParamType::Fn(f) => {
-                    let ps: Vec<String> = f
-                        .params
-                        .iter()
-                        .map(|(n, t)| format!("{n}: {}", ty(t)))
-                        .collect();
-                    match &f.result {
-                        Some(r) => format!("({}) => {}", ps.join(", "), ty(r)),
-                        None => format!("({}) => any", ps.join(", ")),
+    let mut out = Text::unlimited();
+    let _ = write_sig(sig, opaque, &mut out);
+    out.finish()
+}
+
+/// A signature printed up to `limit` code points, stopping once full (R440).
+pub(crate) fn print_sig_limit<N: crate::check::ty::TypeNames + ?Sized>(
+    sig: &Sig,
+    opaque: &N,
+    limit: usize,
+) -> String {
+    let mut out = Text::limited(limit);
+    let _ = write_sig(sig, opaque, &mut out);
+    out.finish()
+}
+
+fn write_sig<N: crate::check::ty::TypeNames + ?Sized>(
+    sig: &Sig,
+    opaque: &N,
+    out: &mut Text,
+) -> Put {
+    out.put("(")?;
+    for (i, p) in sig.params.iter().enumerate() {
+        if i > 0 {
+            out.put(", ")?;
+        }
+        if p.rest {
+            out.put("...")?;
+        }
+        out.put(&p.name)?;
+        if p.optional {
+            out.put("?")?;
+        }
+        out.put(": ")?;
+        match &p.ty {
+            ParamType::Type(t) => out.ty(&sig_type(t, opaque))?,
+            // A host signature has no parameter of a function type
+            // (`03-host.md` 3.3.4); a library one is printed for
+            // completeness.
+            ParamType::Fn(f) => {
+                out.put("(")?;
+                for (j, (n, t)) in f.params.iter().enumerate() {
+                    if j > 0 {
+                        out.put(", ")?;
                     }
+                    out.put(n)?;
+                    out.put(": ")?;
+                    out.ty(&sig_type(t, opaque))?;
                 }
-            };
-            format!(
-                "{}{}{}: {t}",
-                if p.rest { "..." } else { "" },
-                p.name,
-                if p.optional { "?" } else { "" }
-            )
-        })
-        .collect();
-    let mut out = format!("({}) => {}", params.join(", "), ty(&sig.result));
+                out.put(") => ")?;
+                match &f.result {
+                    Some(r) => out.ty(&sig_type(r, opaque))?,
+                    None => out.put("any")?,
+                }
+            }
+        }
+    }
+    out.put(") => ")?;
+    out.ty(&sig_type(&sig.result, opaque))?;
     if sig.fails {
-        out.push_str(" !");
+        out.put(" !")?;
     }
     if !sig.bounds.is_empty() {
         let mut bounds = sig.bounds.clone();
         bounds.sort_by_key(|b| b.0);
-        let bs: Vec<String> = bounds
-            .iter()
-            .map(|(v, b)| {
-                let name = match b {
-                    Bound::Ordered => "ordered",
-                    Bound::Number => "number",
-                };
-                format!("{v}: {name}")
-            })
-            .collect();
-        out.push_str(" where ");
-        out.push_str(&bs.join(", "));
+        out.put(" where ")?;
+        for (i, (v, b)) in bounds.iter().enumerate() {
+            if i > 0 {
+                out.put(", ")?;
+            }
+            let name = match b {
+                Bound::Ordered => "ordered",
+                Bound::Number => "number",
+            };
+            let mut buf = [0u8; 4];
+            out.put(v.encode_utf8(&mut buf))?;
+            out.put(": ")?;
+            out.put(name)?;
+        }
     }
-    out
+    Ok(())
 }
 
 fn obj(mut entries: Vec<(String, Json)>) -> Json {

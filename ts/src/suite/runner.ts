@@ -47,7 +47,7 @@ import { plainEqual, truthy } from "../value/value.ts";
 import { ANY, fromNode, typeEqual } from "../types/type.ts";
 import type { Ref, Type } from "../types/type.ts";
 import type { SigNode } from "../types/typetext.ts";
-import { compareText, jsonString, mapGet, mapKeys, readHost } from "../value/value.ts";
+import { compareText, jsonString, mapGet, readHost, sortedMapKeys } from "../value/value.ts";
 import { DEFAULT_SIZE_LIMIT, jsonFits, maxWeight } from "../value/bounded.ts";
 import type { JsonHooks } from "../value/bounded.ts";
 import { conformAllWalk, conformWalk, freeCtx } from "../eval/conform.ts";
@@ -1798,7 +1798,12 @@ export function programCaseFile(text: string, dir: string, readOpts?: ReadOption
         return (x as unknown[]).map(walk);
       case "map": {
         const out: JsonObject = Object.create(null);
-        for (const k of mapKeys(x as object)) out[k] = walk(mapGet(x as object, k));
+        const mk = sortedMapKeys(x as object);
+        for (let i = 0; i < mk.keys.length; i++) {
+          const wf = mk.keys[i];
+          const raw = mk.raw === null ? wf : mk.raw[i];
+          out[wf] = walk(mapGet(x as object, raw));
+        }
         return out;
       }
       default:

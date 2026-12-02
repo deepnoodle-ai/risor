@@ -99,10 +99,16 @@ type derivation struct {
 }
 
 // failDerived records an error of deriveIn: one of recursion fails only
-// the derived signature, like an interface type; any other always fails.
+// the derived signature, like an interface type; two or more pointer levels
+// over an opaque type fail with bad-signature (F1 6.2 item 8, R438); any
+// other always fails with bad-type.
 func (b *derivation) failDerived(err error, format string, args ...any) {
 	if errors.Is(err, errRecursive) {
 		b.ifaceErrs = append(b.ifaceErrs, bindErr{diag.CodeBadType, fmt.Sprintf(format, args...)})
+		return
+	}
+	if errors.Is(err, errOpaquePointer) {
+		b.fail(diag.CodeBadSignature, format, args...)
 		return
 	}
 	b.fail(diag.CodeBadType, format, args...)
@@ -307,6 +313,9 @@ func bindMethods[T any](name string, opts []MethodOption, useFast bool) OpaqueTy
 	switch {
 	case rt.Kind() == reflect.Interface:
 		ob.fail(diag.CodeBadType, "opaque type %s: %v is an interface type, not the Go type of opaque values", name, rt)
+		return o
+	case isOpaquePointerChain(rt):
+		ob.fail(diag.CodeBadSignature, "opaque type %s: %v: %v", name, rt, errOpaquePointer)
 		return o
 	case !rt.Implements(opaqueIface):
 		hint := ""

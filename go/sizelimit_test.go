@@ -329,3 +329,84 @@ func TestDecodeLongString(t *testing.T) {
 	err := risor.Decode(strings.Repeat("€", 7040), &n, risor.CopyLimit(10))
 	assert.Equal(t, limitDiag(t, err, "not-conforming").Code, "not-conforming")
 }
+
+type textCap struct{ n int }
+
+func (t textCap) MarshalText() ([]byte, error)  { return []byte("ok"), nil }
+func (t *textCap) UnmarshalText(b []byte) error { t.n = len(b); return nil }
+
+// Top-level arguments decoded via encoding.TextUnmarshaler or json.Unmarshaler
+// copy the string into bytes/JSON text, so they charge allocation units even
+// at depth == d.top (including variadic rest elements) and stop at the run's
+// allocation limit before allocating.
+func TestFuncTopLevelUnmarshalerCharges(t *testing.T) {
+	ctx := context.Background()
+	s := strings.Repeat("a", 6400) // weight 6400 -> 100 units
+
+	// TextUnmarshaler at top level (value, pointer, and variadic).
+	textCalls := 0
+	textFn := func(v textCap) int { textCalls++; return v.n }
+	textPtrFn := func(v *textCap) int { textCalls++; return v.n }
+	textVarFn := func(vs ...textCap) int { textCalls++; return len(vs) }
+	env := newEnv(t,
+		risor.Var("s", "string"),
+		risor.Func("ft", textFn),
+		risor.Func("ftp", textPtrFn),
+		risor.Func("ftv", textVarFn),
+		risor.Limits{Allocation: 250},
+	)
+	v, u, err := usageOf(t, env, ctx, `ft(s)`, risor.Map{"s": s})
+	assert.NoError(t, err)
+	assert.Equal(t, v, 6400.0)
+	assert.Equal(t, u.Allocated, int64(100))
+	assert.Equal(t, textCalls, 1)
+
+	_, u, err = usageOf(t, env, ctx, `ftp(s)`, risor.Map{"s": s})
+	assert.NoError(t, err)
+	assert.Equal(t, u.Allocated, int64(100))
+
+	_, u, err = usageOf(t, env, ctx, `ftv(s, s)`, risor.Map{"s": s})
+	assert.NoError(t, err)
+	assert.Equal(t, u.Allocated, int64(200))
+
+	// Over budget: refused with allocation-exceeded (class limit) before calling Go fn.
+	textCalls = 0
+	_, _, err = usageOf(t, env, ctx, `try { [ft(s), ft(s), ft(s)] } catch { -1 }`, risor.Map{"s": s})
+	assert.Equal(t, limitDiag(t, err, "allocation-exceeded").Class, "limit")
+	assert.Equal(t, textCalls, 2)
+
+	smallText := newEnv(t, risor.Var("s", "string"), risor.Func("ft", textFn), risor.Limits{Allocation: 50})
+	textCalls = 0
+	_, _, err = usageOf(t, smallText, ctx, `try { ft(s) } catch { -1 }`, risor.Map{"s": s})
+	assert.Equal(t, limitDiag(t, err, "allocation-exceeded").Class, "limit")
+	assert.Equal(t, textCalls, 0)
+
+	// json.Unmarshaler at top level (rawJSON).
+	jsonCalls := 0
+	jsonFn := func(r rawJSON) int { jsonCalls++; return len(r.text) }
+	jenv := newEnv(t,
+		risor.Var("s", "string"),
+		risor.Func("fj", jsonFn, risor.Signature("(x: string) => int")),
+		risor.Limits{Allocation: 250},
+	)
+	_, u, err = usageOf(t, jenv, ctx, `fj(s)`, risor.Map{"s": s})
+	assert.NoError(t, err)
+	assert.Equal(t, u.Allocated, int64(100))
+	assert.Equal(t, jsonCalls, 1)
+
+	// Repeated top-level calls accumulate allocation and hit limit.
+	jsonCalls = 0
+	_, _, err = usageOf(t, jenv, ctx, `try { [fj(s), fj(s), fj(s)] } catch { -1 }`, risor.Map{"s": s})
+	assert.Equal(t, limitDiag(t, err, "allocation-exceeded").Class, "limit")
+	assert.Equal(t, jsonCalls, 2)
+
+	smallJSON := newEnv(t,
+		risor.Var("s", "string"),
+		risor.Func("fj", jsonFn, risor.Signature("(x: string) => int")),
+		risor.Limits{Allocation: 50},
+	)
+	jsonCalls = 0
+	_, _, err = usageOf(t, smallJSON, ctx, `try { fj(s) } catch { -1 }`, risor.Map{"s": s})
+	assert.Equal(t, limitDiag(t, err, "allocation-exceeded").Class, "limit")
+	assert.Equal(t, jsonCalls, 0)
+}

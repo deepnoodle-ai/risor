@@ -18,23 +18,23 @@ import type { LineSpan, Position } from "../syntax/source.ts";
 import { arity, parseSignature } from "../types/typetext.ts";
 import { compileProgram, HostError } from "../eval/compile.ts";
 import type { CallHandle, CompiledEntry, CompileEnv, HostImpl, Remaining } from "../eval/compile.ts";
-import { LIMIT_CODES, RunFailure, messageOf, uncheckedClass } from "../eval/failure.ts";
+import { LIMIT_CODES, RunFailure, catalogMessage, messageOf, uncheckedClass } from "../eval/failure.ts";
 import { ABSENT_VAR, Run } from "../eval/run.ts";
 import type { VarSource } from "../eval/run.ts";
 import { isEntryConst, staticRules } from "../eval/static.ts";
-import type { Counts, Resolution, StaticEnv } from "../eval/static.ts";
+import type { Counts, Resolution, StaticEnv, StaticResult } from "../eval/static.ts";
 import { functionCounts, FUNCTIONS, GROUP_CONSTANTS, GROUP_FUNCTIONS } from "../library/registry.ts";
 import "../library/groups.ts";
 import "../library/math.ts";
 import "../library/core.ts";
-import { ABSENT, Classifier, DEFAULT_CLASSIFIER, div64, jsonString, mapGet, mapKeysWithin, readHost, truthy as truthyOf, BAD_NUMBER } from "../value/value.ts";
+import { ABSENT, Classifier, DEFAULT_CLASSIFIER, div64, jsonString, mapGet, readHost, sortedMapKeysWithin, truthy as truthyOf, BAD_NUMBER } from "../value/value.ts";
 import { boundedJson, DEFAULT_SIZE_LIMIT, maxWeight } from "../value/bounded.ts";
 import { declare, DEFAULT_LIMITS } from "./env.ts";
 import { check, spanKey } from "../types/check.ts";
 import type { SpanKey } from "../types/check.ts";
-import { withCheckBudget } from "../types/budget.ts";
+import { CheckStop, withCheckBudget } from "../types/budget.ts";
 import type { CheckEnv, CheckSig, Expected as CheckExpected, Site as InnerSite } from "../types/check.ts";
-import { depth, fromNode, isAny, kindCount, NEVER, printType, printUnfolded, opaque as opaqueType, record as recordInner, SIZE_LIMIT, soleRef, typeSize, unfold, variantsOver, withNull } from "../types/type.ts";
+import { cutWith, depth, fromNode, isAny, kindCount, NEVER, printType, printUnfolded, opaque as opaqueType, record as recordInner, SIZE_LIMIT, soleRef, typeSize, unfold, variantsOver, withNull } from "../types/type.ts";
 import type { Field as InnerField, Ref as InnerRef, Type as InnerType } from "../types/type.ts";
 import type * as A from "../syntax/ast.ts";
 import { CONFORM_STEPS, conformAllWalk, conformWalk, freeCtx } from "../eval/conform.ts";
@@ -389,13 +389,24 @@ export function createEnv<
   return buildEnv((options ?? {}) as EnvOptions) as Env<VarsOf<M, R, T, S, P>, P>;
 }
 
+/** A dictionary with no prototype, safe for names like `__proto__` and `constructor`. */
+function nullDict<T>(entries?: Iterable<[string, T]>): Record<string, T> {
+  const out: Record<string, T> = Object.create(null);
+  if (entries !== undefined) for (const [k, v] of entries) out[k] = v;
+  return out;
+}
+
+function checkStopDiagnostic(e: CheckStop): InnerDiagnostic {
+  return { phase: "check", code: "check-limit", message: catalogMessage("check-limit", e.template, {}) };
+}
+
 /** Internal: build an environment with the declarations only the runner and `with` give. */
 export function buildEnv(options: InternalEnvOptions = {}): Env {
-  const methods: Record<string, string> = {};
+  const methods = nullDict<string>();
   for (const [t, o] of Object.entries(options.opaque ?? {})) {
     for (const [m, f] of Object.entries(o.methods ?? {})) methods[`${t}.${m}`] = f.type;
   }
-  const functions: Record<string, string> = {};
+  const functions = nullDict<string>();
   for (const [k, f] of Object.entries(options.functions ?? {})) functions[k] = f.type;
   const limits = options.limits ?? {};
   const t = limits.deadlineMs;
@@ -407,7 +418,7 @@ export function buildEnv(options: InternalEnvOptions = {}): Env {
   if (ct !== undefined && ct !== null && (typeof ct !== "number" || !Number.isFinite(ct) || ct < 0)) {
     throw declareError("bad-limit", "the check deadline must be a number of milliseconds of 0 or more, or off");
   }
-  const varTypes = options.varTypes === undefined ? undefined : Object.fromEntries(Object.entries(options.varTypes).map(([k, v]) => [k, innerType(v)]));
+  const varTypes = options.varTypes === undefined ? undefined : nullDict(Object.entries(options.varTypes).map(([k, v]): [string, InnerType] => [k, innerType(v)]));
   const decls: Declarations = {
     version: options.version,
     env: options.varRecord,
@@ -762,13 +773,17 @@ export function tryDecode(value: unknown, cls: Classifier = DEFAULT_CLASSIFIER, 
         // 1 + n and the size of each key, charged as the keys are read: a map
         // that cannot fit is refused before the rest of its keys are read.
         charge(1);
-        const keys = mapKeysWithin(v as object, limit - count, (k) => 1 + div64(k.length));
-        if (keys === null) throw new Stop(sizeFailure(limit, cls));
-        let n = keys.length;
-        for (const k of keys) n += div64(k.length);
+        const mk = sortedMapKeysWithin(v as object, limit - count, (k) => 1 + div64(k.length));
+        if (mk === null) throw new Stop(sizeFailure(limit, cls));
+        let n = mk.keys.length;
+        for (const k of mk.keys) n += div64(k.length);
         charge(n);
         const out: Record<string, unknown> = {};
-        for (const k of keys) Object.defineProperty(out, k, { value: walk(mapGet(v as object, k), [...path, k]), enumerable: true, writable: true, configurable: true });
+        for (let i = 0; i < mk.keys.length; i++) {
+          const wf = mk.keys[i];
+          const raw = mk.raw === null ? wf : mk.raw[i];
+          Object.defineProperty(out, wf, { value: walk(mapGet(v as object, raw), [...path, wf]), enumerable: true, writable: true, configurable: true });
+        }
         return out;
       }
       default:
@@ -1050,22 +1065,22 @@ export class Env<V = any, N = any> {
     for (const k of Object.keys(d)) if (!keys.includes(k) && k !== "types" && k !== "groups" && k !== "facts") bad(`the key ${k}`);
     // f14 9.2: each entry of `facts` is an object {someNotNull: [names]}.
     let facts: string[][] | undefined;
-    if ("facts" in d) {
+    if (Object.hasOwn(d, "facts")) {
       const fs = d.facts;
       if (!Array.isArray(fs) || !fs.every((x) => isObj(x) && Object.keys(x).length === 1 && Array.isArray(x.someNotNull) && (x.someNotNull as unknown[]).every((n) => typeof n === "string"))) bad("facts");
       facts = (fs as { someNotNull: string[] }[]).map((x) => [...x.someNotNull]);
     }
-    for (const k of keys) if (!(k in d)) bad(`no key ${k}`);
+    for (const k of keys) if (!Object.hasOwn(d, k)) bad(`no key ${k}`);
     // f04 8 item 3: each entry of `types` is a named type by type text.
-    const groups = "groups" in d ? (Array.isArray(d.groups) && d.groups.every((x) => typeof x === "string") ? (d.groups as string[]) : bad("groups")) : undefined;
-    const types = "types" in d ? Object.entries(strings(d.types, "types")).map(([name, type]) => ({ name, type })) : undefined;
+    const groups = Object.hasOwn(d, "groups") ? (Array.isArray(d.groups) && d.groups.every((x) => typeof x === "string") ? (d.groups as string[]) : bad("groups")) : undefined;
+    const types = Object.hasOwn(d, "types") ? Object.entries(strings(d.types, "types")).map(([name, type]) => ({ name, type })) : undefined;
     if (typeof d.version !== "string") bad("version");
     const variables = strings(d.variables, "variables");
     const functions = strings(d.functions, "functions");
     if (!isObj(d.opaque)) bad("opaque");
-    const opaque: Record<string, OpaqueType> = {};
+    const opaque = nullDict<OpaqueType>();
     for (const [t, ms] of Object.entries(d.opaque as Record<string, unknown>)) {
-      const methods: Record<string, HostFunction> = {};
+      const methods = nullDict<HostFunction>();
       for (const [m, sig] of Object.entries(strings(ms, `the methods of ${t}`))) methods[m] = { type: sig, call: noImplementation };
       opaque[t] = { test: () => false, methods };
     }
@@ -1079,7 +1094,7 @@ export class Env<V = any, N = any> {
     const lim = d.limits as Record<string, unknown>;
     const lk = ["steps", "allocation", "depth", "chain", "variants", "merges"];
     for (const k of Object.keys(lim)) if (!lk.includes(k)) bad(`the limit ${k}`);
-    for (const k of lk) if (!(k in lim)) bad(`no limit ${k}`);
+    for (const k of lk) if (!Object.hasOwn(lim, k)) bad(`no limit ${k}`);
     const num = (v: unknown, nullable: boolean, what: string) => {
       if (v === null && nullable) return null;
       if (typeof v !== "number") bad(what);
@@ -1089,7 +1104,7 @@ export class Env<V = any, N = any> {
       version: d.version as string,
       vars: variables,
       opaque,
-      functions: Object.fromEntries(Object.entries(functions).map(([k, sig]) => [k, { type: sig, call: noImplementation }])),
+      functions: nullDict(Object.entries(functions).map(([k, sig]): [string, HostFunction] => [k, { type: sig, call: noImplementation }])),
       without: removed,
       reject,
       namedTypes: types,
@@ -1171,8 +1186,8 @@ export class Env<V = any, N = any> {
   describe(): Description {
     const e = this.#environment;
     const sorted = <T>(m: Iterable<[string, T]>) => Object.fromEntries([...m].sort((a, b) => compareText(a[0], b[0])));
-    const opaque: Record<string, Record<string, string>> = {};
-    for (const t of [...e.opaque].sort(compareText)) opaque[t] = {};
+    const opaqueAcc = nullDict<Record<string, string>>();
+    for (const t of [...e.opaque].sort(compareText)) opaqueAcc[t] = nullDict<string>();
     // f17 12.4: each named type, and each recursive type by its name, printed by its unfolding.
     const types = new Map<string, string>();
     for (const [k, t] of e.named) {
@@ -1180,8 +1195,8 @@ export class Env<V = any, N = any> {
       types.set(k, r !== null && r.name === k ? printUnfolded(t) : printType(t));
     }
     for (const [k, r] of e.recursive) if (!types.has(k) && r.def !== undefined) types.set(k, printType(r.def));
-    for (const m of e.methods.values()) opaque[m.type][m.name] = printSignature(m.sig, (m.scope ?? e).opaque, (m.scope ?? e).named);
-    for (const t of Object.keys(opaque)) opaque[t] = sorted(Object.entries(opaque[t]));
+    for (const m of e.methods.values()) opaqueAcc[m.type][m.name] = printSignature(m.sig, (m.scope ?? e).opaque, (m.scope ?? e).named);
+    const opaque = sorted(Object.keys(opaqueAcc).map((t): [string, Record<string, string>] => [t, sorted(Object.entries(opaqueAcc[t]))]));
     return {
       version: e.version,
       variables: sorted([...e.variableTypes].map(([k, t]) => [k, printType(t)])),
@@ -1274,11 +1289,19 @@ export class Env<V = any, N = any> {
         if (!names.has(name)) throw declareError("bad-name", `${name} is not an entry point of the program`);
       }
     }
-    const s = staticRules(prog, this.#staticEnv, src);
-    const c = withCheckBudget(this.#checkDeadlineMs, options.signal, () => check(prog, s.resolution, this.#checkEnv, exp, s.diagnostics, src, entryExp.size > 0 ? entryExp : undefined));
-    if (c.diagnostics.length > 0) throw failure(c.diagnostics, src);
-    const entries = buildEntries(prog, s.resolution, this.#classifier, c.entryTypes).map((m) => m.entry);
-    return { type: typeOf(c.type, this.#classifier), sites: sitesOf(c.sites, src), entries };
+    const out = withCheckBudget(this.#checkDeadlineMs, options.signal, () => {
+      try {
+        const s = staticRules(prog, this.#staticEnv, src);
+        const c = check(prog, s.resolution, this.#checkEnv, exp, s.diagnostics, src, entryExp.size > 0 ? entryExp : undefined);
+        return { s, c };
+      } catch (e) {
+        if (e instanceof CheckStop) return { s: null, c: { diagnostics: [checkStopDiagnostic(e)] } };
+        throw e;
+      }
+    });
+    if (out.s === null || out.c.diagnostics.length > 0) throw failure(out.c.diagnostics, src);
+    const entries = buildEntries(prog, out.s.resolution, this.#classifier, out.c.entryTypes).map((m) => m.entry);
+    return { type: typeOf(out.c.type, this.#classifier), sites: sitesOf(out.c.sites, src), entries };
   }
 
   /**
@@ -1372,26 +1395,35 @@ export function childEnv(parent: Env, options: InternalWithOptions = {}): Env {
   }
   const inherited = new Map<string, { node: TypeNode; type: InnerType | undefined }>();
   for (const [n, node] of pe.variables) if (!valueNames.has(n)) inherited.set(n, { node, type: pe.variableTypes.get(n) });
-  const functions: Record<string, HostFunction> = {};
+  const functions = nullDict<HostFunction>();
   for (const [k, f] of Object.entries(p.functions ?? {})) if (!valueNames.has(k)) functions[k] = { ...f, doc: envDocOfFn(parent, "function", k) ?? undefined };
   Object.assign(functions, options.functions ?? {});
   // Opaque types: the parent's, less those the child declares.
   const childTypes = new Set(options.opaqueNames ?? Object.entries(options.opaque ?? {}).filter(([, o]) => o.test !== undefined).map(([k]) => k));
   const opaqueNames = [...pe.opaque].filter((t) => !childTypes.has(t));
-  const opaque: Record<string, OpaqueType> = {};
+  const opaque = nullDict<OpaqueType>();
   // f16 11.6 item 4: what the child inherits keeps the Doc the parent copied.
-  const inheritedMethods = (t: string): Record<string, HostFunction> =>
-    Object.fromEntries(Object.entries(p.opaque?.[t]?.methods ?? {}).map(([m, f]) => [m, { ...f, doc: envDocOfFn(parent, "method", `${t}.${m}`) ?? undefined }]));
-  for (const t of opaqueNames) opaque[t] = { test: p.opaque?.[t]?.test ?? (() => false), methods: inheritedMethods(t), doc: envDocOfFn(parent, "opaque", t) ?? undefined };
+  const parentOpaque = p.opaque;
+  const inheritedMethods = (t: string): Record<string, HostFunction> => {
+    const ms = parentOpaque !== undefined && Object.hasOwn(parentOpaque, t) ? parentOpaque[t].methods : undefined;
+    return nullDict(Object.entries(ms ?? {}).map(([m, f]): [string, HostFunction] => [m, { ...f, doc: envDocOfFn(parent, "method", `${t}.${m}`) ?? undefined }]));
+  };
+  for (const t of opaqueNames) {
+    const test = parentOpaque !== undefined && Object.hasOwn(parentOpaque, t) ? parentOpaque[t].test : (() => false);
+    opaque[t] = { test, methods: inheritedMethods(t), doc: envDocOfFn(parent, "opaque", t) ?? undefined };
+  }
   for (const [t, o] of Object.entries(options.opaque ?? {})) {
     // f16 11.6 item 4: a replacement brings its own Doc; a type kept keeps its parent's.
-    if (childTypes.has(t)) opaque[t] = { test: o.test ?? (() => false), methods: { ...(o.methods ?? {}) }, doc: o.doc };
-    else if (opaque[t] !== undefined) {
+    if (childTypes.has(t)) opaque[t] = { test: o.test ?? (() => false), methods: nullDict(Object.entries(o.methods ?? {})), doc: o.doc };
+    else if (Object.hasOwn(opaque, t)) {
       Object.assign(opaque[t].methods!, o.methods ?? {});
       if (o.doc !== undefined) opaque[t].doc = o.doc;
+    } else {
+      // A method of a type neither declares: declare reports it (bad-signature),
+      // and an invalid opaque type name with no methods reports bad-name as createEnv does.
+      opaque[t] = { test: () => false, methods: nullDict(Object.entries(o.methods ?? {})), doc: o.doc };
+      if (!/^[A-Z][A-Za-z0-9_]+$/.test(t)) opaqueNames.push(t);
     }
-    // A method of a type neither declares: declare reports it (bad-signature).
-    else opaque[t] = { test: () => false, methods: { ...(o.methods ?? {}) }, doc: o.doc };
   }
   for (const t of childTypes) if (!opaqueNames.includes(t)) opaqueNames.push(t);
   // f04 3.4 item 1: an inherited signature keeps the types it had in the parent, whatever names the child declares.
@@ -1476,25 +1508,38 @@ export function tryCompile(env: Env, input: string | Expr, options: CompileOptio
   }
   const internals = envCompileParts(env);
   const cls = envClassifierFn(env);
-  // 03 3.6.1 item 7: a program compiled without a check is held to the defaults of the three counts.
-  const s = staticRules(xProg, checked ? internals.staticEnv : internals.defaultStaticEnv, xSrc);
+  let s: StaticResult;
   let dynamicSpans: Set<SpanKey> | null = null;
   let hostSpans: Set<SpanKey> | null = null;
   let valueSpans: Set<SpanKey> | null = null;
   let result: CheckResult | null = null;
   let entryResultTypes: ReadonlyMap<string, InnerType> | null = null;
   if (checked) {
-    // 05 20.8: the check has the environment's check deadline and the caller's signal.
-    const c = withCheckBudget(envCheckDeadlineMsFn(env), options.signal, () => check(xProg, s.resolution, internals.checkEnv, exp, s.diagnostics, xSrc, entryExp.size > 0 ? entryExp : undefined));
-    if (c.diagnostics.length > 0) return { ok: false, diagnostics: c.diagnostics, source: xSrc };
-    dynamicSpans = c.dynamicSpans;
-    hostSpans = c.hostSpans;
-    valueSpans = c.valueSpans;
-    entryResultTypes = c.entryTypes;
-    const entries = buildEntries(xProg, s.resolution, cls, c.entryTypes).map((m) => m.entry);
-    const type = typeOf(c.type, cls);
-    result = lazySites ? lazyCheckResult(type, c.sites, xSrc, entries) : { type, sites: sitesOf(c.sites, xSrc), entries };
-  } else if (s.diagnostics.length > 0) return { ok: false, diagnostics: s.diagnostics, source: xSrc };
+    // 05 20.8: staticRules and check both run under the environment's check deadline and the caller's signal.
+    const out = withCheckBudget(envCheckDeadlineMsFn(env), options.signal, () => {
+      try {
+        const sr = staticRules(xProg, internals.staticEnv, xSrc);
+        const cr = check(xProg, sr.resolution, internals.checkEnv, exp, sr.diagnostics, xSrc, entryExp.size > 0 ? entryExp : undefined);
+        return { s: sr, c: cr };
+      } catch (e) {
+        if (e instanceof CheckStop) return { s: null, c: { diagnostics: [checkStopDiagnostic(e)] } };
+        throw e;
+      }
+    });
+    if (out.s === null || out.c.diagnostics.length > 0) return { ok: false, diagnostics: out.c.diagnostics, source: xSrc };
+    s = out.s;
+    dynamicSpans = out.c.dynamicSpans;
+    hostSpans = out.c.hostSpans;
+    valueSpans = out.c.valueSpans;
+    entryResultTypes = out.c.entryTypes;
+    const entries = buildEntries(xProg, s.resolution, cls, out.c.entryTypes).map((m) => m.entry);
+    const type = typeOf(out.c.type, cls);
+    result = lazySites ? lazyCheckResult(type, out.c.sites, xSrc, entries) : { type, sites: sitesOf(out.c.sites, xSrc), entries };
+  } else {
+    // 03 3.6.1 item 7: a program compiled without a check is held to the defaults of the three counts.
+    s = staticRules(xProg, internals.defaultStaticEnv, xSrc);
+    if (s.diagnostics.length > 0) return { ok: false, diagnostics: s.diagnostics, source: xSrc };
+  }
   const entryMetas = buildEntries(xProg, s.resolution, cls, entryResultTypes);
   const c = compileProgram(xProg, s.resolution, internals.compileEnv);
   const prog = newProgram(env, xSrc, c.run, s.resolution.slotCount, c.missing, result, xProg.span, dynamicSpans, hostSpans, valueSpans, c.varCount, entryMetas, c.entries);
@@ -1829,6 +1874,48 @@ export function printSignature(sig: SigNode, opaqueNames: ReadonlySet<string>, n
     out += " where " + [...sig.bounds].sort((a, b) => compareText(a.name, b.name)).map((b) => `${b.name}: ${b.bound}`).join(", ");
   }
   return out;
+}
+
+/** Internal: print a signature cut to `limit` code points, stopping type printing at the cut (f12 3.12 item 1, R440). */
+export function printSignatureCut(sig: SigNode, opaqueNames: ReadonlySet<string>, named: ReadonlyMap<string, InnerType> | undefined, limit: number): string {
+  const ctx = { opaque: opaqueNames, named, variable: (v: string) => opaqueType("\uffff" + v) };
+  return cutWith(limit, (w) => {
+    w.w("(");
+    for (let i = 0; i < sig.params.length; i++) {
+      const p = sig.params[i];
+      if (i > 0) w.w(", ");
+      if (p.rest) w.w("...");
+      w.w(p.name);
+      if (p.optional) w.w("?");
+      w.w(": ");
+      if (p.type.t === "fn") {
+        w.w("(");
+        for (let j = 0; j < p.type.params.length; j++) {
+          const q = p.type.params[j];
+          if (j > 0) w.w(", ");
+          w.w(q.name);
+          w.w(": ");
+          w.type(fromNode(q.type, ctx));
+        }
+        w.w(") => ");
+        if (p.type.result === "unknown") w.w("unknown");
+        else w.type(fromNode(p.type.result, ctx));
+      } else {
+        w.type(fromNode(p.type, ctx));
+      }
+    }
+    w.w(") => ");
+    w.type(fromNode(sig.result, ctx));
+    if (sig.canFail) w.w(" !");
+    if (sig.bounds.length > 0) {
+      w.w(" where ");
+      const bs = [...sig.bounds].sort((a, b) => compareText(a.name, b.name));
+      for (let i = 0; i < bs.length; i++) {
+        if (i > 0) w.w(", ");
+        w.w(`${bs[i].name}: ${bs[i].bound}`);
+      }
+    }
+  });
 }
 
 // ---- Conformance (package F4, f04 7; F8, f08 6.1) --------------------------------------

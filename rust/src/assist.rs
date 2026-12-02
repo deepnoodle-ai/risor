@@ -5,10 +5,10 @@
 //! (3.3). The repaired program is checked for the types of its nodes and of
 //! the names in scope at the hole; its diagnostics are not kept.
 
-use crate::check::ty::{from_text, join, print, Strs, Ty, TypeNames};
+use crate::check::ty::{from_text, join, print, print_limit, Put, Strs, Text, Ty, TypeNames};
 use crate::check::{check_probe, Probe, Want};
 use crate::compile::Res;
-use crate::describe::print_sig;
+use crate::describe::{print_sig, print_sig_limit};
 use crate::env::Env;
 use crate::library;
 use crate::source::{Range, Source, Span};
@@ -460,24 +460,44 @@ impl<'a> Tree<'a> {
     /// `Param`: each listed parameter as its word, `: ` and its type, then
     /// `) => ` and the result, or `unknown`. A type with a static diagnostic
     /// prints as `never`.
-    fn fn_type_text(&self, p: NodeId) -> Option<String> {
+    fn write_fn_type(&self, p: NodeId, out: &mut Text) -> Option<()> {
         let NodeKind::Param { fn_: Some(f), .. } = self.kind(p) else {
             return None;
         };
-        let ty = |t: &PType| {
-            let r = self.probe.annots.get(&t.span.start).cloned().flatten();
-            print(&r.unwrap_or_else(Ty::never))
-        };
-        let params: Vec<String> = f
-            .params
-            .iter()
-            .map(|(w, _, t)| format!("{w}: {}", ty(t)))
-            .collect();
-        let result = match &f.result {
-            Some(r) => ty(r),
-            None => "unknown".to_string(),
-        };
-        Some(format!("({}) => {result}", params.join(", ")))
+        let _ = (|| -> Put {
+            out.put("(")?;
+            for (i, (w, _, t)) in f.params.iter().enumerate() {
+                if i > 0 {
+                    out.put(", ")?;
+                }
+                out.put(w)?;
+                out.put(": ")?;
+                let r = self.probe.annots.get(&t.span.start).cloned().flatten();
+                out.ty(&r.unwrap_or_else(Ty::never))?;
+            }
+            out.put(") => ")?;
+            match &f.result {
+                Some(r) => {
+                    let rt = self.probe.annots.get(&r.span.start).cloned().flatten();
+                    out.ty(&rt.unwrap_or_else(Ty::never))?;
+                }
+                None => out.put("unknown")?,
+            }
+            Ok(())
+        })();
+        Some(())
+    }
+
+    fn fn_type_text(&self, p: NodeId) -> Option<String> {
+        let mut out = Text::unlimited();
+        self.write_fn_type(p, &mut out)?;
+        Some(out.finish())
+    }
+
+    fn fn_type_detail(&self, p: NodeId) -> Option<String> {
+        let mut out = Text::limited(DETAIL_LIMIT + 1);
+        self.write_fn_type(p, &mut out)?;
+        Some(cut_detail(out.finish()))
     }
 
     /// The span of the name of a function parameter's `Param`.
@@ -569,15 +589,20 @@ impl<'a> Tree<'a> {
     }
 
     /// 3.6 items 1 to 3: the names in scope at a node, innermost first.
-    fn scope_names(&self, id: NodeId) -> Vec<Candidate> {
+    /// F12 3.12 item 1 (R440): filter by `prefix` before formatting any
+    /// `detail`, and cut each `detail` to at most 256 code points.
+    fn scope_names(&self, id: NodeId, prefix: &str, seen: &mut HashSet<String>) -> Vec<Candidate> {
+        struct Entry {
+            name: String,
+            slot: Option<u32>,
+            lambda: bool,
+            fn_param: Option<NodeId>,
+        }
         let path = self.path(id);
-        let mut scopes: Vec<Vec<Candidate>> = Vec::new();
+        let mut scopes: Vec<Vec<Entry>> = Vec::new();
         for w in path.windows(2) {
             let (a, c) = (w[0], w[1]);
-            let mut names: Vec<(String, Option<u32>, bool)> = Vec::new();
-            // F17 13.7 item 2: each function parameter, by its place in
-            // `names`, with its printed function type.
-            let mut fn_types: Vec<(usize, String)> = Vec::new();
+            let mut names: Vec<Entry> = Vec::new();
             match self.kind(a) {
                 NodeKind::Program { consts, .. } | NodeKind::Block { consts, .. } => {
                     for &k in consts {
@@ -593,7 +618,12 @@ impl<'a> Tree<'a> {
                                 ) = (self.kind(*pattern), self.kind(*value))
                                 {
                                     if path.contains(value) {
-                                        names.push((n.clone(), None, true));
+                                        names.push(Entry {
+                                            name: n.clone(),
+                                            slot: None,
+                                            lambda: true,
+                                            fn_param: None,
+                                        });
                                     }
                                 }
                             }
@@ -602,8 +632,13 @@ impl<'a> Tree<'a> {
                         if let NodeKind::Const { pattern, value, .. } = self.kind(k) {
                             let lambda = matches!(self.kind(*value), NodeKind::Lambda { .. })
                                 && matches!(self.kind(*pattern), NodeKind::NamePat { .. });
-                            for (n, s, _) in self.pattern_names(*pattern) {
-                                names.push((n, s, lambda));
+                            for (name, slot, _) in self.pattern_names(*pattern) {
+                                names.push(Entry {
+                                    name,
+                                    slot,
+                                    lambda,
+                                    fn_param: None,
+                                });
                             }
                         }
                     }
@@ -613,12 +648,18 @@ impl<'a> Tree<'a> {
                         if p == c {
                             break;
                         }
-                        if let NodeKind::Param { pattern, .. } = self.kind(p) {
-                            for (n, s, _) in self.pattern_names(*pattern) {
-                                if let Some(t) = self.fn_type_text(p) {
-                                    fn_types.push((names.len(), t));
-                                }
-                                names.push((n, s, false));
+                        if let NodeKind::Param { pattern, fn_, .. } = self.kind(p) {
+                            // F17 13.7 item 2: a function parameter carries
+                            // its `Param` node so its function type is printed
+                            // only if the label matches `prefix`.
+                            let fn_param = fn_.as_ref().map(|_| p);
+                            for (name, slot, _) in self.pattern_names(*pattern) {
+                                names.push(Entry {
+                                    name,
+                                    slot,
+                                    lambda: false,
+                                    fn_param,
+                                });
                             }
                         }
                     }
@@ -629,7 +670,12 @@ impl<'a> Tree<'a> {
                     for (i, f) in fields.iter().enumerate() {
                         if f.default == Some(c) {
                             for (n, s, _) in all.iter().take(i) {
-                                names.push((n.clone(), *s, false));
+                                names.push(Entry {
+                                    name: n.clone(),
+                                    slot: *s,
+                                    lambda: false,
+                                    fn_param: None,
+                                });
                             }
                             break;
                         }
@@ -639,8 +685,13 @@ impl<'a> Tree<'a> {
                     for (i, e) in elems.iter().enumerate() {
                         if e.default == Some(c) {
                             for e2 in &elems[..i] {
-                                for (n, s, _) in self.pattern_names(e2.pat) {
-                                    names.push((n, s, false));
+                                for (name, slot, _) in self.pattern_names(e2.pat) {
+                                    names.push(Entry {
+                                        name,
+                                        slot,
+                                        lambda: false,
+                                        fn_param: None,
+                                    });
                                 }
                             }
                             break;
@@ -652,52 +703,46 @@ impl<'a> Tree<'a> {
                     handler,
                     ..
                 } if *handler == c => {
-                    let s = match self.res(a) {
+                    let slot = match self.res(a) {
                         Res::Catch(s) => *s,
                         _ => None,
                     };
-                    names.push((n.name.clone(), s, false));
+                    names.push(Entry {
+                        name: n.name.clone(),
+                        slot,
+                        lambda: false,
+                        fn_param: None,
+                    });
                 }
                 _ => {}
             }
-            let cands = names
-                .into_iter()
-                .enumerate()
-                .map(|(i, (n, s, lambda))| {
-                    // F17 13.7 item 2: a function parameter is a candidate
-                    // of kind `lambda`, its detail its printed function type.
-                    let fn_type = fn_types
-                        .iter()
-                        .find(|(j, _)| *j == i)
-                        .map(|(_, t)| t.clone());
-                    Candidate {
-                        insert: n.clone(),
-                        label: n,
-                        kind: if lambda || fn_type.is_some() {
-                            "lambda"
-                        } else {
-                            "name"
-                        },
-                        detail: if lambda {
-                            None
-                        } else if fn_type.is_some() {
-                            fn_type
-                        } else {
-                            s.map(|s| print(&self.slot_ty(s, true)))
-                        },
-                    }
-                })
-                .collect();
-            scopes.push(cands);
+            scopes.push(names);
         }
         let mut out: Vec<Candidate> = Vec::new();
-        // The labels so far, so that a scope of many names is linear.
-        let mut seen: HashSet<String> = HashSet::new();
         for scope in scopes.into_iter().rev() {
-            for c in scope {
-                if seen.insert(c.label.clone()) {
-                    out.push(c);
+            for e in scope {
+                if !e.name.starts_with(prefix) || !seen.insert(e.name.clone()) {
+                    continue;
                 }
+                // F17 13.7 item 2: a function parameter is a candidate of kind
+                // `lambda`, its detail its printed function type.
+                let detail = if e.lambda {
+                    None
+                } else if let Some(p) = e.fn_param {
+                    self.fn_type_detail(p)
+                } else {
+                    e.slot.map(|s| print_detail(&self.slot_ty(s, true)))
+                };
+                out.push(Candidate {
+                    insert: e.name.clone(),
+                    label: e.name,
+                    kind: if e.lambda || e.fn_param.is_some() {
+                        "lambda"
+                    } else {
+                        "name"
+                    },
+                    detail,
+                });
             }
         }
         out
@@ -786,47 +831,101 @@ impl<'a> Tree<'a> {
 
 // ---- completion ----------------------------------------------------------------
 
-fn env_names(env: &Env) -> Vec<Candidate> {
+/// F12 3.12 item 1 (R440): a completion `detail` is at most 256 code points;
+/// longer text is cut to its first 253 code points followed by `...`.
+const DETAIL_LIMIT: usize = 256;
+const DETAIL_KEEP: usize = 253;
+
+fn cut_detail(s: String) -> String {
+    if s.chars().count() > DETAIL_LIMIT {
+        let mut t: String = s.chars().take(DETAIL_KEEP).collect();
+        t.push_str("...");
+        t
+    } else {
+        s
+    }
+}
+
+fn print_detail(t: &Ty) -> String {
+    cut_detail(print_limit(t, DETAIL_LIMIT + 1))
+}
+
+fn print_sig_detail<N: TypeNames + ?Sized>(sig: &crate::types::text::Sig, opaque: &N) -> String {
+    cut_detail(print_sig_limit(sig, opaque, DETAIL_LIMIT + 1))
+}
+
+enum FnCand<'a> {
+    Lib(&'a str, &'a str),
+    Host(&'a str, usize),
+}
+
+impl<'a> FnCand<'a> {
+    fn name(&self) -> &'a str {
+        match *self {
+            FnCand::Lib(n, _) | FnCand::Host(n, _) => n,
+        }
+    }
+}
+
+fn env_names(env: &Env, prefix: &str, seen: &mut HashSet<String>) -> Vec<Candidate> {
     let d = env.data();
     let mut out: Vec<Candidate> = Vec::new();
-    let mut vars: Vec<(String, String)> = d
+    let mut vars: Vec<(&str, &Ty)> = d
         .vars
         .iter()
         .zip(&d.var_types)
-        .map(|(n, t)| (n.clone(), print(t)))
+        .filter(|(n, _)| n.starts_with(prefix) && !seen.contains(n.as_str()))
+        .map(|(n, t)| (n.as_str(), t))
         .collect();
-    vars.sort();
+    vars.sort_by_key(|(n, _)| *n);
     for (n, t) in vars {
-        out.push(cand(&n, "variable", Some(t)));
+        if seen.insert(n.to_string()) {
+            out.push(cand(n, "variable", Some(print_detail(t))));
+        }
     }
-    let mut fns: Vec<(String, String)> = Vec::new();
+    let mut fns: Vec<FnCand<'_>> = Vec::new();
     for (i, r) in library::records().iter().enumerate() {
-        if r.receiver.is_none() && r.group.is_none() && env.lib_function(&r.name) == Some(i) {
-            fns.push((r.name.clone(), r.signature.clone()));
+        if r.receiver.is_none()
+            && r.group.is_none()
+            && r.name.starts_with(prefix)
+            && !seen.contains(&r.name)
+            && env.lib_function(&r.name) == Some(i)
+        {
+            fns.push(FnCand::Lib(&r.name, &r.signature));
         }
     }
-    for f in &d.functions {
-        if f.namespace.is_none() {
-            fns.push((f.name.clone(), print_sig(&f.sig, f.names(&d.names))));
+    for (i, f) in d.functions.iter().enumerate() {
+        if f.namespace.is_none() && f.name.starts_with(prefix) && !seen.contains(&f.name) {
+            fns.push(FnCand::Host(&f.name, i));
         }
     }
-    fns.sort();
-    for (n, s) in fns {
-        if !out.iter().any(|o| o.label == n) {
-            out.push(cand(&n, "function", Some(s)));
+    fns.sort_by_key(FnCand::name);
+    for f in fns {
+        let name = f.name();
+        if !seen.insert(name.to_string()) {
+            continue;
         }
+        let detail = match f {
+            FnCand::Lib(_, sig) => cut_detail(sig.to_string()),
+            FnCand::Host(_, idx) => {
+                let hf = &d.functions[idx];
+                print_sig_detail(&hf.sig, hf.names(&d.names))
+            }
+        };
+        out.push(cand(name, "function", Some(detail)));
     }
-    let mut ns: Vec<String> = d.groups.clone();
-    for f in &d.functions {
-        if let Some(n) = &f.namespace {
-            ns.push(n.clone());
-        }
-    }
-    ns.sort();
+    let mut ns: Vec<&str> = d
+        .groups
+        .iter()
+        .map(String::as_str)
+        .chain(d.functions.iter().filter_map(|f| f.namespace.as_deref()))
+        .filter(|n| n.starts_with(prefix) && !seen.contains(*n))
+        .collect();
+    ns.sort_unstable();
     ns.dedup();
     for n in ns {
-        if !out.iter().any(|o| o.label == n) {
-            out.push(cand(&n, "namespace", None));
+        if seen.insert(n.to_string()) {
+            out.push(cand(n, "namespace", None));
         }
     }
     out
@@ -841,7 +940,7 @@ fn cand(label: &str, kind: &'static str, detail: Option<String>) -> Candidate {
     }
 }
 
-fn members(env: &Env, r: &Ty) -> Vec<Candidate> {
+fn members(env: &Env, r: &Ty, prefix: &str) -> Vec<Candidate> {
     // F17 12.5: the members of a recursive type are its unfolding's.
     let r = r.nonnull().view().into_owned();
     if r.any || r.is_never() {
@@ -850,7 +949,7 @@ fn members(env: &Env, r: &Ty) -> Vec<Candidate> {
     let mut fields: std::collections::BTreeMap<String, Ty> = Default::default();
     for rec in r.variants() {
         for (k, f) in &rec.fields {
-            if is_word(k) {
+            if is_word(k) && k.starts_with(prefix) {
                 let t = match fields.get(k) {
                     Some(x) => join(x, &f.ty),
                     None => f.ty.clone(),
@@ -861,7 +960,7 @@ fn members(env: &Env, r: &Ty) -> Vec<Candidate> {
     }
     let mut out: Vec<Candidate> = fields
         .iter()
-        .map(|(k, t)| cand(k, "field", Some(print(t))))
+        .map(|(k, t)| cand(k, "field", Some(print_detail(t))))
         .collect();
     let mut methods: std::collections::BTreeMap<String, String> = Default::default();
     let kinds = [
@@ -874,45 +973,58 @@ fn members(env: &Env, r: &Ty) -> Vec<Candidate> {
             continue;
         }
         for (i, rec) in library::records().iter().enumerate() {
-            if rec.receiver == Some(kind) && env.lib_method(kind, &rec.name) == Some(i) {
+            if rec.receiver == Some(kind)
+                && rec.name.starts_with(prefix)
+                && env.lib_method(kind, &rec.name) == Some(i)
+            {
                 methods
                     .entry(rec.name.clone())
-                    .or_insert_with(|| rec.signature.clone());
+                    .or_insert_with(|| cut_detail(rec.signature.clone()));
             }
         }
     }
     let d = env.data();
     for o in &r.opaque {
-        for m in d.methods.iter().filter(|m| m.type_name == *o) {
+        for m in d
+            .methods
+            .iter()
+            .filter(|m| m.type_name == *o && m.name.starts_with(prefix))
+        {
             methods
                 .entry(m.name.clone())
-                .or_insert_with(|| print_sig(&m.sig, m.names(&d.names)));
+                .or_insert_with(|| print_sig_detail(&m.sig, m.names(&d.names)));
         }
     }
     out.extend(
         methods
-            .iter()
-            .map(|(k, s)| cand(k, "method", Some(s.clone()))),
+            .into_iter()
+            .map(|(k, s)| cand(&k, "method", Some(s))),
     );
     out
 }
 
-fn namespace_entries(env: &Env, ns: &str) -> Vec<Candidate> {
+fn namespace_entries(env: &Env, ns: &str, prefix: &str) -> Vec<Candidate> {
     let mut v: Vec<(String, &'static str, Option<String>)> = Vec::new();
     let pre = format!("{ns}.");
     if env.group_on(ns) {
         for r in library::records() {
             if r.group.as_deref() == Some(ns) && env.lib_function(&r.name).is_some() {
                 if let Some(b) = r.name.strip_prefix(&pre) {
-                    v.push((b.to_string(), "function", Some(r.signature.clone())));
+                    if b.starts_with(prefix) {
+                        v.push((
+                            b.to_string(),
+                            "function",
+                            Some(cut_detail(r.signature.clone())),
+                        ));
+                    }
                 }
             }
         }
         for c in library::constants() {
             if c.group == ns {
                 if let Some(b) = c.name.strip_prefix(&pre) {
-                    if env.constant(ns, b).is_some() {
-                        v.push((b.to_string(), "constant", Some(c.ty.clone())));
+                    if b.starts_with(prefix) && env.constant(ns, b).is_some() {
+                        v.push((b.to_string(), "constant", Some(cut_detail(c.ty.clone()))));
                     }
                 }
             }
@@ -920,11 +1032,11 @@ fn namespace_entries(env: &Env, ns: &str) -> Vec<Candidate> {
     }
     let d = env.data();
     for f in &d.functions {
-        if f.namespace.as_deref() == Some(ns) {
+        if f.namespace.as_deref() == Some(ns) && f.base.starts_with(prefix) {
             v.push((
                 f.base.clone(),
                 "function",
-                Some(print_sig(&f.sig, f.names(&d.names))),
+                Some(print_sig_detail(&f.sig, f.names(&d.names))),
             ));
         }
     }
@@ -932,19 +1044,19 @@ fn namespace_entries(env: &Env, ns: &str) -> Vec<Candidate> {
     v.into_iter().map(|(l, k, d)| cand(&l, k, d)).collect()
 }
 
-fn type_words(env: &Env) -> Vec<Candidate> {
+fn type_words(env: &Env, prefix: &str) -> Vec<Candidate> {
     let d = env.data();
-    let mut v: Vec<String> = [
+    let mut v: Vec<&str> = [
         "any", "bool", "float", "int", "map", "never", "null", "string",
     ]
-    .iter()
-    .map(|s| s.to_string())
+    .into_iter()
+    .chain(d.names.named.iter().map(|(n, _)| n.as_str()))
+    .chain(d.opaque.iter().map(String::as_str))
+    .filter(|n| n.starts_with(prefix))
     .collect();
-    v.extend(d.names.named.iter().map(|(n, _)| n.clone()));
-    v.extend(d.opaque.iter().cloned());
-    v.sort();
+    v.sort_unstable();
     v.dedup();
-    v.into_iter().map(|n| cand(&n, "type", None)).collect()
+    v.into_iter().map(|n| cand(n, "type", None)).collect()
 }
 
 /// A string written as the content of a one-line string in the quote q
@@ -1038,12 +1150,6 @@ fn complete_timed(
     }
     let pspan = Range::new(p, offset);
     let prefix: String = ch[p..offset].iter().collect();
-    let filter = |items: Vec<Candidate>, pre: &str| -> Vec<Candidate> {
-        items
-            .into_iter()
-            .filter(|c| c.label.starts_with(pre))
-            .collect()
-    };
     let cut_src = Source::raw(&ch[..offset].iter().collect::<String>());
     match lex_before(ch, p, true) {
         // A cut inside a comment or a literal has no prefix (3.2 item 2).
@@ -1070,11 +1176,8 @@ fn complete_timed(
                 source: cut_src.clone(),
                 ast,
             };
-            let items = strings_at(env, &parsed, expected, hole_span, q);
-            RawCompletion {
-                span: sspan,
-                items: filter(items, &value),
-            }
+            let items = strings_at(env, &parsed, expected, hole_span, q, &value);
+            RawCompletion { span: sspan, items }
         }
         Lexed::Ok(pre, post) => {
             let fallback = |pre: &[Token]| {
@@ -1084,7 +1187,7 @@ fn complete_timed(
                 {
                     Vec::new()
                 } else {
-                    env_names(env)
+                    env_names(env, &prefix, &mut HashSet::new())
                 }
             };
             let mut toks = pre.clone();
@@ -1100,7 +1203,7 @@ fn complete_timed(
                 Err(NoRepair::Failed) => {
                     return RawCompletion {
                         span: pspan,
-                        items: filter(fallback(&pre), &prefix),
+                        items: fallback(&pre),
                     }
                 }
             };
@@ -1108,17 +1211,14 @@ fn complete_timed(
                 source: cut_src.clone(),
                 ast,
             };
-            let items = word_hole(env, &parsed, expected);
-            RawCompletion {
-                span: pspan,
-                items: filter(items, &prefix),
-            }
+            let items = word_hole(env, &parsed, expected, &prefix);
+            RawCompletion { span: pspan, items }
         }
     }
 }
 
 /// The candidates where the hole is a word (3.5).
-fn word_hole(env: &Env, parsed: &Expr, expected: &Want) -> Vec<Candidate> {
+fn word_hole(env: &Env, parsed: &Expr, expected: &Want, prefix: &str) -> Vec<Candidate> {
     let ast = &parsed.ast;
     let find = |f: &dyn Fn(&NodeKind) -> bool| {
         ast.nodes
@@ -1135,19 +1235,15 @@ fn word_hole(env: &Env, parsed: &Expr, expected: &Want) -> Vec<Candidate> {
             } = tree.kind(e)
             {
                 if let Some(m) = tree.parent[e.index()] {
-                    if let Some(k) = keys(&tree, m, e) {
+                    if let Some(k) = keys(&tree, m, e, prefix) {
                         return k;
                     }
                 }
             }
         }
-        let mut out = tree.scope_names(id);
-        let mut seen: HashSet<String> = out.iter().map(|o| o.label.clone()).collect();
-        for c in env_names(env) {
-            if seen.insert(c.label.clone()) {
-                out.push(c);
-            }
-        }
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut out = tree.scope_names(id, prefix, &mut seen);
+        out.extend(env_names(env, prefix, &mut seen));
         return out;
     }
     let member = find(&|k| match k {
@@ -1167,13 +1263,13 @@ fn word_hole(env: &Env, parsed: &Expr, expected: &Want) -> Vec<Candidate> {
                 Res::Slot(_) | Res::Var(_) | Res::LambdaRef(_) | Res::SelfRef(_)
             );
             if !bound && env.is_namespace(name) {
-                return namespace_entries(env, name);
+                return namespace_entries(env, name, prefix);
             }
         }
-        return members(env, &tree.ty(x));
+        return members(env, &tree.ty(x), prefix);
     }
     if find(&|k| matches!(k, NodeKind::As { ty, .. } if has_type_hole(ty))).is_some() {
-        return type_words_at(env, ast);
+        return type_words_at(env, ast, prefix);
     }
     // F16 7.2 item 1: an annotation, a function type or a type line's type.
     let annotated = ast.nodes.iter().any(|n| match &n.kind {
@@ -1190,7 +1286,7 @@ fn word_hole(env: &Env, parsed: &Expr, expected: &Want) -> Vec<Candidate> {
         _ => false,
     });
     if annotated {
-        return type_words_at(env, ast);
+        return type_words_at(env, ast, prefix);
     }
     Vec::new()
 }
@@ -1199,8 +1295,8 @@ fn word_hole(env: &Env, parsed: &Expr, expected: &Want) -> Vec<Candidate> {
 /// before the hole (F16 7.2 item 1). F17 12.8 item 3: in a type line's type,
 /// every type line of the repaired program, the line's own name included;
 /// the repaired program ends at the hole.
-fn type_words_at(env: &Env, ast: &Ast) -> Vec<Candidate> {
-    let mut v = type_words(env);
+fn type_words_at(env: &Env, ast: &Ast, prefix: &str) -> Vec<Candidate> {
+    let mut v = type_words(env, prefix);
     let hole = ast.nodes.iter().find_map(|n| hole_span(&n.kind));
     let Some(hole) = hole else {
         return v;
@@ -1209,6 +1305,9 @@ fn type_words_at(env: &Env, ast: &Ast) -> Vec<Candidate> {
         let in_line = types.iter().any(|t| type_hole_span(&t.ty).is_some());
         let mut seen: HashSet<String> = v.iter().map(|c| c.label.clone()).collect();
         for t in types {
+            if !t.name.starts_with(prefix) {
+                continue;
+            }
             let listed = if in_line {
                 t.span.start <= hole.start
             } else {
@@ -1259,7 +1358,7 @@ fn type_hole_span(t: &PType) -> Option<Range> {
 }
 
 /// The keys context (3.9 item 1), when the map has an expected record.
-fn keys(tree: &Tree<'_>, map: NodeId, hole_entry: NodeId) -> Option<Vec<Candidate>> {
+fn keys(tree: &Tree<'_>, map: NodeId, hole_entry: NodeId, prefix: &str) -> Option<Vec<Candidate>> {
     let NodeKind::Map { entries } = tree.kind(map) else {
         return None;
     };
@@ -1284,7 +1383,7 @@ fn keys(tree: &Tree<'_>, map: NodeId, hole_entry: NodeId) -> Option<Vec<Candidat
     let mut ks: std::collections::BTreeMap<String, Ty> = Default::default();
     for r in recs {
         for (k, f) in &r.fields {
-            if written.contains(k) {
+            if !k.starts_with(prefix) || written.contains(k) {
                 continue;
             }
             let t = match ks.get(k) {
@@ -1304,7 +1403,7 @@ fn keys(tree: &Tree<'_>, map: NodeId, hole_entry: NodeId) -> Option<Vec<Candidat
                 },
                 label: k,
                 kind: "key",
-                detail: Some(print(&t)),
+                detail: Some(print_detail(&t)),
             })
             .collect(),
     )
@@ -1312,14 +1411,21 @@ fn keys(tree: &Tree<'_>, map: NodeId, hole_entry: NodeId) -> Option<Vec<Candidat
 
 /// The strings context (3.11), where the hole is the string literal at
 /// `span`.
-fn strings_at(env: &Env, parsed: &Expr, expected: &Want, span: Range, q: char) -> Vec<Candidate> {
+fn strings_at(
+    env: &Env,
+    parsed: &Expr,
+    expected: &Want,
+    span: Range,
+    q: char,
+    prefix: &str,
+) -> Vec<Candidate> {
     let ast = &parsed.ast;
     let tree = Tree::new(env, parsed, expected, None);
     let lits = |t: &Ty, skip: &[String]| -> Vec<Candidate> {
         match &t.str {
             Some(Strs::Lits(set)) => set
                 .iter()
-                .filter(|s| !skip.iter().any(|k| k == s))
+                .filter(|s| s.starts_with(prefix) && !skip.iter().any(|k| k == s))
                 .map(|s| Candidate {
                     label: s.to_string(),
                     kind: "literal",
