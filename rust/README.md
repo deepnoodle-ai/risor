@@ -18,14 +18,14 @@ Add `risor` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-risor = "3.0.0-rc.2"
+risor = "3.0.0-rc.3"
 ```
 
 Enable the `derive` feature to use `#[derive(risor::Host)]` on Rust structs:
 
 ```toml
 [dependencies]
-risor = { version = "3.0.0-rc.2", features = ["derive"] }
+risor = { version = "3.0.0-rc.3", features = ["derive"] }
 ```
 
 ## Run a program
