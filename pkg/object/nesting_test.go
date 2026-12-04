@@ -122,7 +122,8 @@ func TestCycleEquals(t *testing.T) {
 
 	// Ordinary nested equality is unaffected
 	assert.True(t, NewList([]Object{NewMap(map[string]Object{"a": NewList([]Object{NewInt(1)})})}).Equals(
-		NewList([]Object{NewMap(map[string]Object{"a": NewList([]Object{NewInt(1)})})})))
+		NewList([]Object{NewMap(map[string]Object{"a": NewList([]Object{NewInt(1)})})}),
+	))
 }
 
 func TestCycleCompare(t *testing.T) {
