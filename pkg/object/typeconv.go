@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/bits"
 	"reflect"
 	"sync"
 	"time"
@@ -801,52 +802,92 @@ func toNumeric(obj Object, target reflect.Type) (any, error) {
 	switch target.Kind() {
 	case reflect.Int:
 		if isFloat {
-			return int(floatVal), nil
+			n, err := floatToSignedInt(floatVal, bits.UintSize, target)
+			if err != nil {
+				return nil, err
+			}
+			return int(n), nil
 		}
 		return int(intVal), nil
 	case reflect.Int8:
 		if isFloat {
-			return int8(floatVal), nil
+			n, err := floatToSignedInt(floatVal, 8, target)
+			if err != nil {
+				return nil, err
+			}
+			return int8(n), nil
 		}
 		return int8(intVal), nil
 	case reflect.Int16:
 		if isFloat {
-			return int16(floatVal), nil
+			n, err := floatToSignedInt(floatVal, 16, target)
+			if err != nil {
+				return nil, err
+			}
+			return int16(n), nil
 		}
 		return int16(intVal), nil
 	case reflect.Int32:
 		if isFloat {
-			return int32(floatVal), nil
+			n, err := floatToSignedInt(floatVal, 32, target)
+			if err != nil {
+				return nil, err
+			}
+			return int32(n), nil
 		}
 		return int32(intVal), nil
 	case reflect.Int64:
 		if isFloat {
-			return int64(floatVal), nil
+			n, err := floatToSignedInt(floatVal, 64, target)
+			if err != nil {
+				return nil, err
+			}
+			return n, nil
 		}
 		return intVal, nil
 	case reflect.Uint:
 		if isFloat {
-			return uint(floatVal), nil
+			n, err := floatToUnsignedInt(floatVal, bits.UintSize, target)
+			if err != nil {
+				return nil, err
+			}
+			return uint(n), nil
 		}
 		return uint(intVal), nil
 	case reflect.Uint8:
 		if isFloat {
-			return uint8(floatVal), nil
+			n, err := floatToUnsignedInt(floatVal, 8, target)
+			if err != nil {
+				return nil, err
+			}
+			return uint8(n), nil
 		}
 		return uint8(intVal), nil
 	case reflect.Uint16:
 		if isFloat {
-			return uint16(floatVal), nil
+			n, err := floatToUnsignedInt(floatVal, 16, target)
+			if err != nil {
+				return nil, err
+			}
+			return uint16(n), nil
 		}
 		return uint16(intVal), nil
 	case reflect.Uint32:
 		if isFloat {
-			return uint32(floatVal), nil
+			n, err := floatToUnsignedInt(floatVal, 32, target)
+			if err != nil {
+				return nil, err
+			}
+			return uint32(n), nil
 		}
 		return uint32(intVal), nil
 	case reflect.Uint64:
 		if isFloat {
-			return uint64(floatVal), nil
+			n, err := floatToUnsignedInt(floatVal, 64, target)
+			if err != nil {
+				return nil, err
+			}
+			return n, nil
 		}
 		return uint64(intVal), nil
 	case reflect.Float32:
@@ -862,6 +903,64 @@ func toNumeric(obj Object, target reflect.Type) (any, error) {
 	default:
 		return nil, fmt.Errorf("cannot convert to numeric type %s", target)
 	}
+}
+
+// floatToSignedInt truncates f toward zero and checks that the result fits in
+// a signed integer of bitSize bits (8, 16, 32, or 64). Go leaves out-of-range
+// float-to-integer conversion to the platform, so NaN, ±Inf, and out-of-range
+// values raise a value error instead.
+func floatToSignedInt(f float64, bitSize int, target reflect.Type) (int64, error) {
+	if math.IsNaN(f) || math.IsInf(f, 0) {
+		return 0, newValueErrorf("cannot convert %v to %s", f, target)
+	}
+	t := math.Trunc(f)
+	switch bitSize {
+	case 8:
+		if t < math.MinInt8 || t > math.MaxInt8 {
+			return 0, newValueErrorf("float %v is out of range for %s", f, target)
+		}
+	case 16:
+		if t < math.MinInt16 || t > math.MaxInt16 {
+			return 0, newValueErrorf("float %v is out of range for %s", f, target)
+		}
+	case 32:
+		if t < math.MinInt32 || t > math.MaxInt32 {
+			return 0, newValueErrorf("float %v is out of range for %s", f, target)
+		}
+	case 64:
+		if t < -(1<<63) || t >= 1<<63 {
+			return 0, newValueErrorf("float %v is out of range for %s", f, target)
+		}
+	}
+	return int64(t), nil
+}
+
+// floatToUnsignedInt truncates f toward zero and checks that the result fits in
+// an unsigned integer of bitSize bits (8, 16, 32, or 64).
+func floatToUnsignedInt(f float64, bitSize int, target reflect.Type) (uint64, error) {
+	if math.IsNaN(f) || math.IsInf(f, 0) {
+		return 0, newValueErrorf("cannot convert %v to %s", f, target)
+	}
+	t := math.Trunc(f)
+	switch bitSize {
+	case 8:
+		if t < 0 || t > math.MaxUint8 {
+			return 0, newValueErrorf("float %v is out of range for %s", f, target)
+		}
+	case 16:
+		if t < 0 || t > math.MaxUint16 {
+			return 0, newValueErrorf("float %v is out of range for %s", f, target)
+		}
+	case 32:
+		if t < 0 || t > math.MaxUint32 {
+			return 0, newValueErrorf("float %v is out of range for %s", f, target)
+		}
+	case 64:
+		if t < 0 || t >= 1<<64 {
+			return 0, newValueErrorf("float %v is out of range for %s", f, target)
+		}
+	}
+	return uint64(t), nil
 }
 
 func toBool(obj Object) (bool, error) {
