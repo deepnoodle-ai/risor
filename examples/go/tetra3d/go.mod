@@ -5,7 +5,7 @@ go 1.26.0
 replace github.com/deepnoodle-ai/risor/v2 => ../../..
 
 require (
-	github.com/deepnoodle-ai/risor/v2 v2.2.0
+	github.com/deepnoodle-ai/risor/v2 v2.3.0-rc.1
 	github.com/solarlune/tetra3d v0.18.0
 )
 

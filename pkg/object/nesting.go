@@ -16,7 +16,8 @@ const MaxNestingDepth = 128
 // MaxNestingDepth or contains a reference cycle. Use errors.Is to detect it.
 var ErrNestingDepth error = newValueErrorf(
 	"maximum nesting depth of %d exceeded (value is too deeply nested or contains a cycle)",
-	MaxNestingDepth)
+	MaxNestingDepth,
+)
 
 // nestPath holds the containers on the current traversal path, outermost
 // first. It is local to a single traversal, so concurrent traversals of the
