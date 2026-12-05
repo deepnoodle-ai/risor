@@ -166,3 +166,39 @@ func TestByteFromFloat(t *testing.T) {
 		assert.Contains(t, err.Error(), "value error: "+tc.msg, tc.src)
 	}
 }
+
+// int(float) truncates toward zero. A float with no int64 value must raise a
+// value error rather than return a platform-dependent integer.
+func TestIntFromFloat(t *testing.T) {
+	ctx := context.Background()
+	cases := []struct {
+		src  string
+		want int64
+	}{
+		{`int(0.0)`, 0},
+		{`int(1.9)`, 1},
+		{`int(-1.9)`, -1},
+		{`int(float("9223372036854774784"))`, 9223372036854774784}, // largest float64 below 2^63
+		{`int(float("-9223372036854775808"))`, -9223372036854775808},
+	}
+	for _, tc := range cases {
+		result, err := Eval(ctx, tc.src, WithEnv(Builtins()))
+		assert.Nil(t, err, tc.src)
+		assert.Equal(t, result, tc.want, tc.src)
+	}
+
+	for _, src := range []string{
+		`int(math.nan)`,
+		`int(math.inf)`,
+		`int(-math.inf)`,
+		`int(float("9223372036854775808"))`, // 2^63
+		`int(float("1e300"))`,
+		`int(float("-1e300"))`,
+	} {
+		_, err := Eval(ctx, src, WithEnv(Builtins()))
+		assert.NotNil(t, err, src)
+		if err != nil {
+			assert.Contains(t, err.Error(), "value error", src)
+		}
+	}
+}

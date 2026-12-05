@@ -56,6 +56,10 @@ is `byte(0)`.
 
 **No implicit narrowing:** Float values are never implicitly converted to int.
 
+**Converting to int:** `int(x)` with a float truncates toward zero, so
+`int(-1.9)` is `-1`. `int(math.nan)`, `int(math.inf)`, `int(-math.inf)` and a
+float outside the int64 range raise a value error.
+
 **Converting to byte:** `byte(x)` with an int wraps modulo 256, so
 `byte(300)` is `byte(44)` and `byte(-1)` is `byte(255)`. A float is truncated
 toward zero and then wraps the same way: `byte(300.7)` is `byte(44)` and

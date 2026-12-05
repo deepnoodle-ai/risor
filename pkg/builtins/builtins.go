@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -498,7 +499,16 @@ func Int(ctx context.Context, args ...object.Object) (object.Object, error) {
 	case *object.Byte:
 		return object.NewInt(int64(obj.Value())), nil
 	case *object.Float:
-		return object.NewInt(int64(obj.Value())), nil
+		f := obj.Value()
+		// Go leaves out-of-range float-to-integer conversion to the
+		// platform, so reject values that have no int64 representation.
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return nil, object.ValueErrorf("cannot convert %v to int", f)
+		}
+		if f >= 1<<63 || f < -(1<<63) {
+			return nil, object.ValueErrorf("float %v is out of range for int", f)
+		}
+		return object.NewInt(int64(f)), nil
 	case *object.String:
 		if i, err := strconv.ParseInt(obj.Value(), 0, 64); err == nil {
 			return object.NewInt(i), nil
