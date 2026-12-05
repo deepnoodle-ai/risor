@@ -838,7 +838,11 @@ func toNumeric(obj Object, target reflect.Type) (any, error) {
 		return int32(intVal), nil
 	case reflect.Int64:
 		if isFloat {
-			return floatToSignedInt(floatVal, 64, target)
+			n, err := floatToSignedInt(floatVal, 64, target)
+			if err != nil {
+				return nil, err
+			}
+			return n, nil
 		}
 		return intVal, nil
 	case reflect.Uint:
@@ -879,7 +883,11 @@ func toNumeric(obj Object, target reflect.Type) (any, error) {
 		return uint32(intVal), nil
 	case reflect.Uint64:
 		if isFloat {
-			return floatToUnsignedInt(floatVal, 64, target)
+			n, err := floatToUnsignedInt(floatVal, 64, target)
+			if err != nil {
+				return nil, err
+			}
+			return n, nil
 		}
 		return uint64(intVal), nil
 	case reflect.Float32:
