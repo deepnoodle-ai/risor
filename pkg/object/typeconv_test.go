@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"reflect"
 	"strings"
 	"testing"
@@ -994,4 +995,96 @@ func TestDefaultRegistrySingleton(t *testing.T) {
 	r1 := DefaultRegistry()
 	r2 := DefaultRegistry()
 	assert.True(t, r1 == r2) // Same instance
+}
+
+func TestToGoFloatToInteger(t *testing.T) {
+	ctx := context.Background()
+	reg := DefaultRegistry()
+
+	okCases := []struct {
+		name   string
+		in     float64
+		target reflect.Type
+		want   any
+	}{
+		{"int truncate", 1.9, reflect.TypeOf(int(0)), int(1)},
+		{"int neg truncate", -1.9, reflect.TypeOf(int(0)), int(-1)},
+		{"int8 max frac", 127.9, reflect.TypeOf(int8(0)), int8(127)},
+		{"int8 min frac", -128.9, reflect.TypeOf(int8(0)), int8(-128)},
+		{"int16 max", 32767.0, reflect.TypeOf(int16(0)), int16(32767)},
+		{"int16 min", -32768.0, reflect.TypeOf(int16(0)), int16(-32768)},
+		{"int32 max", 2147483647.9, reflect.TypeOf(int32(0)), int32(2147483647)},
+		{"int32 min", -2147483648.9, reflect.TypeOf(int32(0)), int32(-2147483648)},
+		{"int64 max float", 9223372036854774784.0, reflect.TypeOf(int64(0)), int64(9223372036854774784)},
+		{"int64 min", -9223372036854775808.0, reflect.TypeOf(int64(0)), int64(-9223372036854775808)},
+		{"uint truncate", 42.9, reflect.TypeOf(uint(0)), uint(42)},
+		{"uint neg zero frac", -0.9, reflect.TypeOf(uint(0)), uint(0)},
+		{"uint8 max frac", 255.9, reflect.TypeOf(uint8(0)), uint8(255)},
+		{"uint16 max", 65535.0, reflect.TypeOf(uint16(0)), uint16(65535)},
+		{"uint32 max", 4294967295.9, reflect.TypeOf(uint32(0)), uint32(4294967295)},
+		{"uint64 max float", 18446744073709549568.0, reflect.TypeOf(uint64(0)), uint64(18446744073709549568)},
+	}
+	for _, tc := range okCases {
+		t.Run("ok/"+tc.name, func(t *testing.T) {
+			got, err := reg.ToGo(ctx, NewFloat(tc.in), tc.target)
+			assert.Nil(t, err)
+			assert.Equal(t, got, tc.want)
+		})
+	}
+
+	intTypes := []reflect.Type{
+		reflect.TypeOf(int(0)),
+		reflect.TypeOf(int8(0)),
+		reflect.TypeOf(int16(0)),
+		reflect.TypeOf(int32(0)),
+		reflect.TypeOf(int64(0)),
+		reflect.TypeOf(uint(0)),
+		reflect.TypeOf(uint8(0)),
+		reflect.TypeOf(uint16(0)),
+		reflect.TypeOf(uint32(0)),
+		reflect.TypeOf(uint64(0)),
+	}
+	for _, typ := range intTypes {
+		for _, bad := range []float64{math.NaN(), math.Inf(1), math.Inf(-1)} {
+			t.Run(fmt.Sprintf("nonfinite/%s/%v", typ, bad), func(t *testing.T) {
+				_, err := reg.ToGo(ctx, NewFloat(bad), typ)
+				assert.NotNil(t, err)
+				assert.Contains(t, err.Error(), "value error")
+			})
+		}
+	}
+
+	rangeCases := []struct {
+		name   string
+		in     float64
+		target reflect.Type
+	}{
+		{"int high", 1e300, reflect.TypeOf(int(0))},
+		{"int low", -1e300, reflect.TypeOf(int(0))},
+		{"int8 high", 128.0, reflect.TypeOf(int8(0))},
+		{"int8 low", -129.0, reflect.TypeOf(int8(0))},
+		{"int16 high", 32768.0, reflect.TypeOf(int16(0))},
+		{"int16 low", -32769.0, reflect.TypeOf(int16(0))},
+		{"int32 high", 2147483648.0, reflect.TypeOf(int32(0))},
+		{"int32 low", -2147483649.0, reflect.TypeOf(int32(0))},
+		{"int64 high", 1 << 63, reflect.TypeOf(int64(0))},
+		{"int64 low", -9223372036854777856.0, reflect.TypeOf(int64(0))},
+		{"uint neg", -1.0, reflect.TypeOf(uint(0))},
+		{"uint high", 1e300, reflect.TypeOf(uint(0))},
+		{"uint8 neg", -1.0, reflect.TypeOf(uint8(0))},
+		{"uint8 high", 256.0, reflect.TypeOf(uint8(0))},
+		{"uint16 neg", -1.0, reflect.TypeOf(uint16(0))},
+		{"uint16 high", 65536.0, reflect.TypeOf(uint16(0))},
+		{"uint32 neg", -1.0, reflect.TypeOf(uint32(0))},
+		{"uint32 high", 4294967296.0, reflect.TypeOf(uint32(0))},
+		{"uint64 neg", -1.0, reflect.TypeOf(uint64(0))},
+		{"uint64 high", 1 << 64, reflect.TypeOf(uint64(0))},
+	}
+	for _, tc := range rangeCases {
+		t.Run("range/"+tc.name, func(t *testing.T) {
+			_, err := reg.ToGo(ctx, NewFloat(tc.in), tc.target)
+			assert.NotNil(t, err)
+			assert.Contains(t, err.Error(), "value error")
+		})
+	}
 }
