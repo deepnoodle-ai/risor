@@ -62,6 +62,8 @@ archives:
           - zip
 checksum:
   name_template: "checksums.txt"
+release:
+  prerelease: auto
 snapshot:
   version_template: "{{ incpatch .Version }}-next"
 changelog:
@@ -77,7 +79,7 @@ homebrew_casks:
     binaries:
       - risor
       - risor-lsp
-    skip_upload: false
+    skip_upload: auto
     repository:
       owner: deepnoodle-ai
       name: homebrew-risor
@@ -85,16 +87,14 @@ homebrew_casks:
       name: Curtis Myzie
       email: info@cmds.dev
     directory: Casks
-    url:
-      verified: github.com/deepnoodle-ai/risor/
     homepage: "https://github.com/deepnoodle-ai/risor"
     description: "An embedded scripting language for Go projects"
     hooks:
       post:
-        install: |
-          if OS.mac?
-            system_command "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "#{staged_path}/risor"]
-            system_command "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "#{staged_path}/risor-lsp"]
+        install_steps: |
+          on_macos do
+            run "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "#{staged_path}/risor"]
+            run "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "#{staged_path}/risor-lsp"]
           end
 # The lines beneath this are called `modelines`. See `:help modeline`
 # Feel free to remove those if you don't want/use them.
