@@ -4,7 +4,8 @@
 Risor's own lexer, errors as you type, completion, hover, format
 (Shift-Alt-F) and a run key (Mod-Enter). Works in any framework.
 
-> Risor v3 is a release candidate. Until 3.0, only fixes change this API.
+> Within 3.x, releases only add to this API. See the
+> [versioning policy](https://github.com/deepnoodle-ai/risor/blob/main/docs/versioning.md).
 
 ```sh
 npm install @deepnoodle/risor-codemirror @codemirror/state @codemirror/view @codemirror/autocomplete @codemirror/lint

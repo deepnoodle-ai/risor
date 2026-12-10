@@ -1,8 +1,9 @@
 # Risor v3 for Go
 
 The Go implementation of [Risor v3](https://github.com/deepnoodle-ai/risor),
-a small expression language that a host program embeds. This is a release
-candidate: until 3.0.0, only fixes change the language and this API.
+a small expression language that a host program embeds. Within 3.x, releases
+only add to the language and this API. See the
+[versioning policy](https://github.com/deepnoodle-ai/risor/blob/main/docs/versioning.md).
 
 ```bash
 go get github.com/deepnoodle-ai/risor/go/v3@latest

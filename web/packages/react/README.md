@@ -2,9 +2,10 @@
 
 React components for [Risor](https://github.com/deepnoodle-ai/risor): an editor
 with errors as you type, completion and hover, and a view of a run's result.
-Unstyled except for one optional CSS file. A Mantine package, `@deepnoodle/risor-mantine`, is planned (#634).
+Unstyled except for one optional CSS file. For Mantine, use `@deepnoodle/risor-mantine`.
 
-> Risor v3 is a release candidate. Until 3.0, only fixes change this API.
+> Within 3.x, releases only add to this API. See the
+> [versioning policy](https://github.com/deepnoodle-ai/risor/blob/main/docs/versioning.md).
 
 ```sh
 npm install @deepnoodle/risor-react

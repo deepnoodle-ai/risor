@@ -8,8 +8,8 @@ memory.**
 [![Go Reference](https://pkg.go.dev/badge/github.com/deepnoodle-ai/risor/go/v3.svg)](https://pkg.go.dev/github.com/deepnoodle-ai/risor/go/v3)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-> **Risor v3 is a release candidate.** Until 3.0.0, only fixes change the
-> language, the specification and the APIs.
+> **Risor v3 is stable.** Within 3.x, releases only add to the language, the
+> specification and the APIs. See the [versioning policy](docs/versioning.md).
 > Looking for Risor v2? It is released and maintained on the
 > [`v2` branch](https://github.com/deepnoodle-ai/risor/tree/v2). Existing
 > imports of `github.com/deepnoodle-ai/risor/v2` keep working.
@@ -189,13 +189,12 @@ Env::builder().limits(Limits { steps: Some(10_000), allocation: Some(10_000),
 | Implementation | Where | Package |
 | --- | --- | --- |
 | Go | [`go/`](go) | `github.com/deepnoodle-ai/risor/go/v3` |
-| TypeScript | [`ts/`](ts) | not yet on npm |
-| Rust | [`rust/`](rust) | not yet on crates.io |
+| TypeScript | [`ts/`](ts) | [`@deepnoodle/risor`](https://www.npmjs.com/package/@deepnoodle/risor) on npm |
+| Rust | [`rust/`](rust) | [`risor`](https://crates.io/crates/risor) on crates.io |
 
 ## The CLI
 
 ```bash
-# After the first CLI release tag (go/cmd/risor/vX.Y.Z):
 go install github.com/deepnoodle-ai/risor/go/cmd/risor@latest
 
 # From a clone of this repository:
@@ -213,14 +212,14 @@ risor                                       # the REPL
 All three implementations pass the Core specification with the type
 checker, and offer the same follow-on packages from
 [`spec/packages/`](spec/packages): JSON Schema, config files, templates,
-queries and others. The newest additions are type annotations and `type`
-lines, guards on `match` arms, `walk` for trees, typed lambdas that call
-themselves, and helpers that take a function as a parameter. Recursive named
-types and `export const` entry points are next.
+queries and others. They include type annotations and `type` lines, guards on
+`match` arms, `walk` for trees, typed lambdas that call themselves, helpers
+that take a function as a parameter, recursive named types and `export const`
+entry points.
 
 ## Request for comment
 
-We want to hear what works and what does not before 3.0. Open an
+We want to hear what works and what does not. Open an
 [issue](https://github.com/deepnoodle-ai/risor/issues) about the language,
 the specification or an implementation.
 
