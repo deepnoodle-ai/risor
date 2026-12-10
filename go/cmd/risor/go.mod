@@ -1,4 +1,4 @@
-module github.com/deepnoodle-ai/risor/go/cmd/risor
+module github.com/deepnoodle-ai/risor/go/cmd/risor/v3
 
 go 1.26.0
 

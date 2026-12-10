@@ -195,7 +195,7 @@ Env::builder().limits(Limits { steps: Some(10_000), allocation: Some(10_000),
 ## The CLI
 
 ```bash
-go install github.com/deepnoodle-ai/risor/go/cmd/risor@latest
+go install github.com/deepnoodle-ai/risor/go/cmd/risor/v3@latest
 
 # From a clone of this repository:
 cd go/cmd/risor && go install .

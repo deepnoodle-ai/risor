@@ -24,7 +24,7 @@ v3 is defined by a specification (`spec/`) and a conformance suite (`suite/`),
 and it ships in three implementations that pass the same suite:
 
 - Go: the module `github.com/deepnoodle-ai/risor/go/v3`, with no external
-  dependencies, and the CLI `github.com/deepnoodle-ai/risor/go/cmd/risor`.
+  dependencies, and the CLI `github.com/deepnoodle-ai/risor/go/cmd/risor/v3`.
 - TypeScript: `@deepnoodle/risor` on npm, with `@deepnoodle/risor-codemirror`,
   `-react`, `-mantine` and `-service`.
 - Rust: the `risor` and `risor-derive` crates.

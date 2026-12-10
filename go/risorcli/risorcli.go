@@ -1,5 +1,5 @@
 // Package risorcli is a CLI-only support package for the risor command-line
-// program (module github.com/deepnoodle-ai/risor/go/cmd/risor). It exists so
+// program (module github.com/deepnoodle-ai/risor/go/cmd/risor/v3). It exists so
 // that the CLI module can stay separate from github.com/deepnoodle-ai/risor/go/v3
 // without importing go/internal/, keeping go/v3 dependency-free.
 //
