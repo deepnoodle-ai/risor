@@ -28,6 +28,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"runtime/debug"
 	"strings"
 
 	"github.com/deepnoodle-ai/wonton/cli"
@@ -58,8 +59,40 @@ With no command, risor starts the REPL.`
 const envHelp = "ENV: --var NAME=TEXT, --vars FILE.json, --env NAME, --description FILE,\n" +
 	"     --group NAME, --steps N, --allocation N, --depth N"
 
-// version is the version of the language this program implements.
-const version = "risor 3.0"
+// defaultVersion is the fallback version string when neither -ldflags nor Go
+// module build info provides a release version.
+const defaultVersion = "risor 3.0"
+
+// version is optionally set at build time with -ldflags "-X main.version=...".
+var version string
+
+// versionString returns the CLI version line printed by `risor version` and
+// `risor --version`. Precedence: -ldflags main.version, Go module build info
+// (populated by `go install ...@vX.Y.Z`), then defaultVersion.
+func versionString() string {
+	var buildVer string
+	if info, ok := debug.ReadBuildInfo(); ok {
+		buildVer = info.Main.Version
+	}
+	return formatVersion(version, buildVer)
+}
+
+func formatVersion(injected, buildVer string) string {
+	v := strings.TrimSpace(injected)
+	if v == "" {
+		v = strings.TrimSpace(buildVer)
+		if v == "(devel)" {
+			v = ""
+		}
+	}
+	if v == "" {
+		return defaultVersion
+	}
+	if strings.HasPrefix(v, "risor ") {
+		return v
+	}
+	return "risor " + strings.TrimPrefix(v, "v")
+}
 
 // boolFlags are the flags that take no value.
 var boolFlags = map[string]bool{
@@ -140,7 +173,7 @@ func newApp(stdin io.Reader, stdout, stderr io.Writer, status *int) *cli.App {
 		// --no-color, --no-colour, --colour and --force-color are unknown
 		// flags (F12 4.9); --color is each command's own (4.2 item 4).
 		ColorFlags(false).
-		VersionFunc(func(w io.Writer) { fmt.Fprintln(w, version) })
+		VersionFunc(func(w io.Writer) { fmt.Fprintln(w, versionString()) })
 	app.SetStdin(stdin).SetStdout(stdout).SetStderr(stderr)
 	// The colour of help follows the rule of F12 4.2 item 4 for auto.
 	help := colorFlag{"auto"}
@@ -191,7 +224,7 @@ func newApp(stdin io.Reader, stdout, stderr io.Writer, status *int) *cli.App {
 		Description("Write the version").
 		NoArgs().
 		Run(handle(func(ctx *cli.Context) int {
-			fmt.Fprintln(ctx.Stdout(), version)
+			fmt.Fprintln(ctx.Stdout(), versionString())
 			return 0
 		}))
 	app.AddCompletionCommand()

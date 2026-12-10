@@ -256,7 +256,11 @@ v3 releases of the Go module are tagged `go/v3.x.y` on `main`: the Go module in
 `v3.*` tag.** With no `go.mod` at the root, Go lists such a tag as a broken
 version of the old path `github.com/deepnoodle-ai/risor/v3`, and `go list -m
 -versions` and `@latest` fail there. The GitHub release is made from the
-`go/` tag.
+`go/` tag and is the **only** release marked `Latest`: `homebrew-core`'s
+`risor` formula tracks GitHub's `Latest` release (`strategy :github_latest`)
+to auto-bump from `go/v3.x.y`. Always create `npm-v*`, `rust-v*`, and `v2.*`
+GitHub releases with `--latest=false` (as `.github/workflows/release-npm.yml`
+does) so they do not displace `go/v3.x.y`.
 
 CLI releases (`module github.com/deepnoodle-ai/risor/go/cmd/risor/v3` in
 `go/cmd/risor/`) are tagged `go/cmd/risor/v3.x.y`. The `/v3` in the module

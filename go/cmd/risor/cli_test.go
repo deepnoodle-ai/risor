@@ -213,8 +213,14 @@ func TestHelpAndVersion(t *testing.T) {
 	for _, args := range [][]string{{"version"}, {"--version"}} {
 		code, out, _ := runCLI(args...)
 		assert.Equal(t, code, 0, args)
-		assert.Equal(t, out, version+"\n", args)
+		assert.Equal(t, out, versionString()+"\n", args)
 	}
+	assert.Equal(t, formatVersion("", ""), "risor 3.0")
+	assert.Equal(t, formatVersion("", "(devel)"), "risor 3.0")
+	assert.Equal(t, formatVersion("", "v3.0.1"), "risor 3.0.1")
+	assert.Equal(t, formatVersion("3.0.1", "(devel)"), "risor 3.0.1")
+	assert.Equal(t, formatVersion("v3.0.1", "v3.0.0"), "risor 3.0.1")
+	assert.Equal(t, formatVersion("risor 3.0.1", ""), "risor 3.0.1")
 	code, out, _ := runCLI("completion", "bash")
 	assert.Equal(t, code, 0)
 	assert.True(t, strings.Contains(out, "eval"))
