@@ -2,7 +2,8 @@
 
 ## Prerequisites
 
-- `goreleaser` installed (`brew install goreleaser`)
+- `goreleaser` v2.19 or later (`brew install goreleaser`). Older versions
+  reject the `install_steps` cask hook in `.goreleaser.yaml`.
 - `GITHUB_TOKEN` env var with repo access (used by GoReleaser to create the
   GitHub release and push the Homebrew cask)
 - Docker with `buildx` (only needed for Docker image publishing)
@@ -75,9 +76,14 @@ This runs `goreleaser release --clean -p 2`, which:
 
 Configuration: `.goreleaser.yaml`
 
-Verify the published GitHub release is neither a draft nor a prerelease, its
-archives match `checksums.txt`, an extracted binary reports the release version,
-and the Homebrew cask points to the new tag and checksums.
+Verify the published GitHub release is not a draft, its archives match
+`checksums.txt`, and an extracted binary reports the release version.
+
+A tag with a prerelease suffix, such as `v2.3.0-rc.1`, is published as a
+GitHub prerelease, and GoReleaser does not update the Homebrew cask for it
+(`prerelease: auto` and `skip_upload: auto` in `.goreleaser.yaml`). For a
+final release, verify that the release is not a prerelease and that the
+Homebrew cask points to the new tag and checksums.
 
 ### 4. Publish Docker images (optional)
 
