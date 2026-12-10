@@ -1,7 +1,7 @@
 # risor
 
-> **Risor v3 is a release candidate.** Until 3.0.0, only fixes change the
-> language and this API.
+> Within 3.x, releases only add to the language and this API. See the
+> [versioning policy](https://github.com/deepnoodle-ai/risor/blob/main/docs/versioning.md).
 
 Risor is a small expression language that a host program embeds. The host
 gives it data and gets a value back. Typical uses are a condition in a

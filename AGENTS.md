@@ -5,8 +5,8 @@ repository.
 
 ## This is Risor v3
 
-`main` holds Risor v3, published as an alpha and a request for comment. Risor
-v2 is released and is maintained on the `v2` branch.
+`main` holds Risor v3, released as 3.0.0. Within 3.x, releases only add
+(`docs/versioning.md`). Risor v2 is maintained on the `v2` branch.
 
 v3 is a new language and a new code base. It is not a revision of v2.
 
@@ -206,7 +206,7 @@ library are built on rules that might not hold in three languages.
 
 | Branch | Holds |
 | --- | --- |
-| `main` | Risor v3, the alpha. |
+| `main` | Risor v3. 3.x releases are cut from it. |
 | `v2` | Risor v2. v2 releases are cut from it. |
 | `v1` | Risor v1, kept for reference. |
 
@@ -251,7 +251,7 @@ Instead, describe the user-visible change in the PR title and description.
 
 ## Releasing
 
-v3 alpha releases are tagged `go/v3.0.0-alpha.N` on `main`: the Go module in
+v3 releases of the Go module are tagged `go/v3.x.y` on `main`: the Go module in
 `go/` takes its versions from tags with that prefix (R200). **Never push a bare
 `v3.*` tag.** With no `go.mod` at the root, Go lists such a tag as a broken
 version of the old path `github.com/deepnoodle-ai/risor/v3`, and `go list -m

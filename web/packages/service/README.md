@@ -4,7 +4,8 @@ Check, complete, hover, format and run [Risor](https://github.com/deepnoodle-ai/
 off the page's main thread. Framework-free: `@deepnoodle/risor-codemirror` is built on it,
 and `@deepnoodle/risor-react` (#633) and `@deepnoodle/risor-mantine` (#634) follow.
 
-> Risor v3 is a release candidate. Until 3.0, only fixes change this API.
+> Within 3.x, releases only add to this API. See the
+> [versioning policy](https://github.com/deepnoodle-ai/risor/blob/main/docs/versioning.md).
 
 ```sh
 npm install @deepnoodle/risor-service

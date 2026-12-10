@@ -4,7 +4,8 @@
 expression input with a label, a description and an error, and a preview of
 the result against sample data. Mantine 7.17 or later.
 
-> Risor v3 is a release candidate. Until 3.0, only fixes change this API.
+> Within 3.x, releases only add to this API. See the
+> [versioning policy](https://github.com/deepnoodle-ai/risor/blob/main/docs/versioning.md).
 
 ```sh
 npm install @deepnoodle/risor-mantine
