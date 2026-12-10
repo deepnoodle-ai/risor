@@ -52,5 +52,5 @@ if git rev-parse --verify --quiet "refs/tags/$VERSION" >/dev/null; then
     exit 1
 fi
 
-git tag "$VERSION"
+git tag -a -m "$VERSION" "$VERSION"
 git push origin "refs/tags/$VERSION"
