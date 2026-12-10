@@ -212,14 +212,14 @@ risor                                       # the REPL
 All three implementations pass the Core specification with the type
 checker, and offer the same follow-on packages from
 [`spec/packages/`](spec/packages): JSON Schema, config files, templates,
-queries and others. The newest additions are type annotations and `type`
-lines, guards on `match` arms, `walk` for trees, typed lambdas that call
-themselves, and helpers that take a function as a parameter. Recursive named
-types and `export const` entry points are next.
+queries and others. They include type annotations and `type` lines, guards on
+`match` arms, `walk` for trees, typed lambdas that call themselves, helpers
+that take a function as a parameter, recursive named types and `export const`
+entry points.
 
 ## Request for comment
 
-We want to hear what works and what does not before 3.0. Open an
+We want to hear what works and what does not. Open an
 [issue](https://github.com/deepnoodle-ai/risor/issues) about the language,
 the specification or an implementation.
 

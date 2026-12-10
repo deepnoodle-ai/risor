@@ -17,7 +17,8 @@ Risor v3 is a new language and a new code base, not a revision of v2. It is a
 small, typed expression language that a host program embeds: the host gives it
 data and gets a value back. A program is `const` bindings followed by one
 expression. It is checked before it runs, and steps, allocation, a deadline
-and depth are limited, with counts that are exact in every implementation.
+and depth are limited. Step and allocation counts are exact, so a program
+reaches a limit at the same point in every implementation.
 
 v3 is defined by a specification (`spec/`) and a conformance suite (`suite/`),
 and it ships in three implementations that pass the same suite:
