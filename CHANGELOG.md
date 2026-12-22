@@ -11,6 +11,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 Risor v2 is maintained on the `v2` branch. Its releases from 2.3.0 on are
 recorded in `CHANGELOG.md` on that branch.
 
+## [3.0.1] - 2026-12-22
+
+A patch release of the Go command-line program. The language, the
+specification and the Go library's behavior do not change, and the npm
+packages and Rust crates stay at 3.0.0.
+
+### Fixed
+
+- `risor version` and `risor --version` report the exact release, such as
+  `risor 3.0.1`, when the CLI is installed with `go install ...@<version>` or
+  built with `-ldflags "-X main.version=<version>"`. Before, every build
+  printed `risor 3.0`. A build with no version information still does (#788).
+
 ## [3.0.0] - 2026-12-10
 
 Risor v3 is a new language and a new code base, not a revision of v2. It is a
