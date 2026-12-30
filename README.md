@@ -238,6 +238,12 @@ the specification or an implementation.
 | Stability promise and versioning | [`docs/versioning.md`](docs/versioning.md) |
 | Benchmarks against expr | [`docs/benchmarks.md`](docs/benchmarks.md) |
 
+## Who makes Risor
+
+Risor is built by [Deep Noodle](https://deepnoodle.ai). We also make
+[Mobius](https://mobiusops.com), where teams put AI agents to work on recurring
+business jobs. Mobius workflows use Risor for their expressions.
+
 ## License
 
 [Apache-2.0](LICENSE)
